@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Set, Tuple
 
 import cv2
 import numpy as np
@@ -168,6 +168,33 @@ def _split_touching_component(
             full[y0:y1, x0:x1] = part_sub
             out_masks.append(full)
     return out_masks if len(out_masks) >= 2 else [comp_mask]
+
+
+_MAT_KEYS: Tuple[str, ...] = ("paper", "vinyl", "plastic", "other")
+
+
+def _calibrate_id_mat_conf(
+    probs_mat: Mapping[str, float],
+    mat: str,
+    fallback: float,
+    temp: float = 0.35,
+) -> float:
+    """ID로 승인된 4클래스 softmax 분포에 온도 스케일링(T=0.35)을 적용해 직관적 신뢰도를 산출한다."""
+    if not probs_mat or mat not in probs_mat:
+        return round(min(0.99, max(0.0, float(fallback))), 4)
+    inv_t = 1.0 / max(float(temp), 1e-3)
+    scaled: Dict[str, float] = {}
+    total = 0.0
+    for key in _MAT_KEYS:
+        val = max(0.0, float(probs_mat.get(key, 0.0)))
+        if val > 0.0:
+            s_val = val ** inv_t
+            scaled[key] = s_val
+            total += s_val
+    if total <= 0.0 or mat not in scaled:
+        return round(min(0.99, max(0.0, float(fallback))), 4)
+    p_cal = scaled[mat] / total
+    return round(min(0.99, max(0.0, p_cal)), 4)
 
 
 class OpenWorldTabletopBackend:
@@ -850,7 +877,7 @@ class OpenWorldTabletopBackend:
                     max_target_prob = max(p_targets) if p_targets else 0.0
                     if not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
                         mat = lat_res.material
-                        mat_conf = round(float(lat_res.probs_mat.get(mat, p.confidence)), 4)
+                        mat_conf = _calibrate_id_mat_conf(lat_res.probs_mat, mat, float(p.confidence))
                     else:
                         # 존재 신뢰도 vs 재질 신뢰도 분리: OOD/other는 항상 낮은 재질 신뢰도로 내려 VLM 에스컬레이션 보장
                         mat = "other"

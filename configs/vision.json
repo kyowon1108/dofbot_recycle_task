@@ -22,11 +22,11 @@
   "latent": {
     "mode": "shadow",
     "model_dir": "models/latent_distill_v2_vitb14_lora",
-    "ood_gate_mode": "softmax_maha",
+    "ood_gate_mode": "mahalanobis",
     "ood_maha_threshold": -10.37719,
     "ood_softmax_threshold": 0.44351,
     "ood_energy_threshold": 1.47321,
-    "_promoted_v2_basis": "2026-12-09 P1 파레토 1위 dinov2_vitb14__lora_last2 + 완전 이차형식 Mahalanobis 5-fold OOF 재보정 승격. M4 Pro MPS 31.3ms, real_33 100%, real_33_rot8 100%(오거절 9.47%), lying_cup_78 100%, nine_9 100%, sheet_fp_267 100%, tools_r8_block 100%(maha AUROC 0.9897, FPR95 0.0%). 롤백: model_dir='models/latent_distill', ood_gate_mode='energy' 또는 git checkout main. 근거: experiments/20261208_colab_a100/outputs_v2/p1_pareto_summary.json, recalibration_summary.json.",
+    "_promoted_v2_basis": "2026-12-09 P1 파레토 1위 dinov2_vitb14__lora_last2 + 완전 이차형식 Mahalanobis 5-fold OOF 재보정 승격. M4 Pro MPS 31.3ms, real_33 100%, real_33_rot8 100%(오거절 9.47%), lying_cup_78 100%, nine_9 100%, sheet_fp_267 100%, tools_r8_block 100%(maha AUROC 0.9897, FPR95 0.0%). 롤백: model_dir='models/latent_distill', ood_gate_mode='energy' 또는 git checkout main. 근거: experiments/20261208_colab_a100/outputs_v2/p1_pareto_summary.json, recalibration_summary.json. 2026-12-09 추가 전환: ood_gate_mode를 softmax_maha→mahalanobis로 전환 (r33_rot8 오거절 6.64%→2.73%, sheet_fp_rot8 bg_fp_rate=1.0, tools_rot8 OOD 100% 유지, 파란 색종이 위 paper softmax=0.413 오거절 해소).",
     "_basis": "2026-12-08 잠재 분류기 연결(scripts/run_real_round.py --latent, dashboard/server.py 공용 팩토리 build_latent_classifier). mode: off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙. 기본 shadow 근거: .omc/handoffs/solutions-merged-20261208.md 3절 채택안(실기 2판 shadow 로그 확인 후 assist). OOD 정책 is_ood = pred_other OR energy_target < ood_energy_threshold, kNN은 정보용(회전만으로 아는 물체 kNN 0.71~0.73). ood_energy_threshold 1.47321: experiments/20261208_latent_distill/recalibrate_ood.py 실측(recalibrate_ood_result.json) — 번들 도메인 3재질 585크롭 x 회전·반전 8종 LOEO 오거절 ≤2% 동작점(93/4680=1.99%). 같은 조건 기존 thr95_energy 1.95131(ood_stats.npz)은 10.8%, 기존 에너지 AND kNN은 27.3%. 빈 색종이 오검출 2136/2136 차단 유지, 공구 6개 x8 차단은 47/48→12/48로 감소(위험). null이면 ood_stats.npz thr95_energy. is_bg_fp는 이 값과 무관(thr95_energy 기준 유지)."
   }
 }

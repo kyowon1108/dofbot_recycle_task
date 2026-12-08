@@ -724,3 +724,32 @@ def test_continuous_loop_materials_stop_pipe_timeout_and_moge_cleanup(tmp_path, 
         moge_surface._WORKERS.update(saved_workers)
 
 
+def test_open_world_ood_gate_and_id_confidence_calibration() -> None:
+    from dofbot_hybrid.perception.open_world_engine import _calibrate_id_mat_conf
+
+    vision_cfg = load_json_config("vision.json")
+    assert vision_cfg["latent"]["ood_gate_mode"] == "mahalanobis"
+
+    c_vinyl = _calibrate_id_mat_conf(
+        {"vinyl": 0.4794, "paper": 0.1913, "plastic": 0.1738, "other": 0.1555},
+        "vinyl",
+        0.5,
+    )
+    assert 0.78 <= c_vinyl <= 0.90
+
+    c_paper = _calibrate_id_mat_conf(
+        {"paper": 0.4125, "vinyl": 0.1865, "plastic": 0.1954, "other": 0.2056},
+        "paper",
+        0.5,
+    )
+    assert 0.68 <= c_paper <= 0.80
+
+    c_ambig = _calibrate_id_mat_conf(
+        {"paper": 0.28, "vinyl": 0.26, "plastic": 0.24, "other": 0.22},
+        "paper",
+        0.5,
+    )
+    assert c_ambig < 0.55
+
+
+
