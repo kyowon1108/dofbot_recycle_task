@@ -131,7 +131,7 @@ def _evaluate_after_pick(
     prev_batch: Optional[DetectionBatch],
 ) -> Tuple[bool, str]:
     """놓기 후 목표 색종이 위 안착 및 원래 자리 이탈 여부를 판정한다(인접 동종 이웃 제외)."""
-    drop_objs = [o for o in v_batch.objects if float(o.confidence) >= DROP_VERIFY_MIN_CONF]
+    drop_objs = [o for o in v_batch.objects if float(o.confidence) >= DROP_VERIFY_MIN_CONF or o.source == "open_world"]
     tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
     gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
     prior_same_xy = _prior_same_xy_for(prev_batch, plan.target)
@@ -581,6 +581,7 @@ def main() -> int:
                 frame_bgr,
                 latent_classifier=latent_clf,
                 fast_only=fast_only,
+                occupied_sheets=occupied_set,
             )
         return detector.detect_frame(
             frame_bgr,

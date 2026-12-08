@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 import cv2
 import numpy as np
@@ -212,8 +212,13 @@ class OpenWorldTabletopBackend:
         return h_p90, h_p50, h_p90 >= 0.7
 
     def _max_individual_sheet_iou(self, mask: np.ndarray) -> float:
+        return self._max_unoccupied_sheet_iou(mask, None)
+
+    def _max_unoccupied_sheet_iou(self, mask: np.ndarray, occupied_sheets: Optional[Set[str]]) -> float:
         best = 0.0
-        for sm in self.projector.sheet_masks.values():
+        for mat_name, sm in self.projector.sheet_masks.items():
+            if occupied_sheets and mat_name in occupied_sheets:
+                continue
             inter = int((mask & sm).sum())
             if inter == 0:
                 continue
@@ -221,7 +226,13 @@ class OpenWorldTabletopBackend:
             best = max(best, float(inter) / float(max(1, union)))
         return best
 
-    def propose(self, frame_bgr: np.ndarray, *, fast_only: bool = False) -> Tuple[List[Proposal], Dict[str, Any]]:
+    def propose(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        fast_only: bool = False,
+        occupied_sheets: Optional[Set[str]] = None,
+    ) -> Tuple[List[Proposal], Dict[str, Any]]:
         t0 = time.perf_counter()
         nadir_bgr = self.projector.warp_to_nadir(frame_bgr)
         remap_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -258,10 +269,18 @@ class OpenWorldTabletopBackend:
             ind_iou = self._max_individual_sheet_iou(m)
             h90, _, h_valid = self._mask_height_p90_p50(m, height_map if scene_depth_valid else None, k_erode)
             if scene_depth_valid and h90 is not None:
-                if (sheet_ov > 0.65 and h90 < 0.65) or (sheet_ov > 0.35 and h90 < 0.40 and area > 7500):
+                if (
+                    (sheet_ov > 0.65 and h90 < 0.65)
+                    or (sheet_ov > 0.35 and h90 < 0.40 and area > 7500)
+                    or (float(ry.confidence) < 0.35 and sheet_ov >= 0.25 and h90 < 0.45)
+                ):
                     continue
-            elif ind_iou > 0.62:
-                continue
+            else:
+                unocc_iou = self._max_unoccupied_sheet_iou(m, occupied_sheets)
+                if (float(ry.confidence) >= 0.35 and unocc_iou > 0.62) or (
+                    float(ry.confidence) < 0.35 and ind_iou > 0.62
+                ):
+                    continue
             yoloe_stage1.append((m, float(ry.confidence), h90, h_valid))
             if float(ry.confidence) >= 0.35:
                 high_conf_union |= m
@@ -460,7 +479,14 @@ class OpenWorldTabletopBackend:
                         if inter > 0 and (float(inter) / float(max(1, int((refined | fm).sum())))) > 0.50:
                             dup_sam = True
                             break
-                    if (not dup_sam) and (not (scene_depth_valid and h90 is not None and s_ov > 0.65 and h90 < 0.65)):
+                    flat_sheet_sam = bool(
+                        scene_depth_valid
+                        and h90 is not None
+                        and ((s_ov > 0.65 and h90 < 0.65) or (raw_conf < 0.35 and s_ov >= 0.25 and h90 < 0.45))
+                    )
+                    if flat_sheet_sam and raw_conf < 0.35:
+                        continue
+                    if (not dup_sam) and (not flat_sheet_sam):
                         inst = refined
                         src = f"{src}+sam"
             final_items.append((inst, src, raw_conf))
@@ -554,9 +580,10 @@ class OpenWorldTabletopBackend:
         latent_classifier: Optional[Any] = None,
         fast_only: bool = False,
         mask_latent_crop: bool = False,
+        occupied_sheets: Optional[Set[str]] = None,
     ) -> Tuple[DetectionBatch, Dict[str, Any]]:
         """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> 공통 DetectionBatch 생성."""
-        proposals, debug = self.propose(frame_bgr, fast_only=fast_only)
+        proposals, debug = self.propose(frame_bgr, fast_only=fast_only, occupied_sheets=occupied_sheets)
         objects: List[DetectedObject] = []
         boxes_px: Dict[int, Tuple[int, int, int, int]] = {}
         crops_bgr: Dict[int, np.ndarray] = {}
@@ -671,6 +698,7 @@ class OpenWorldTabletopBackend:
         latent_classifier: Optional[Any] = None,
         fast_only: bool = False,
         mask_latent_crop: bool = False,
+        occupied_sheets: Optional[Set[str]] = None,
     ) -> DetectionBatch:
         """기존 LiveRibbonDetector.detect_frame()과 동일한 DetectionBatch 계약으로 검출 결과를 반환한다."""
         batch, _ = self._evaluate_scene(
@@ -678,6 +706,7 @@ class OpenWorldTabletopBackend:
             latent_classifier=latent_classifier,
             fast_only=fast_only,
             mask_latent_crop=mask_latent_crop,
+            occupied_sheets=occupied_sheets,
         )
         return batch
 

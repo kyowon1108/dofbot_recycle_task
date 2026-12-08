@@ -182,3 +182,30 @@ class TestAstraP0Fixes(unittest.TestCase):
         self.assertEqual(args_ow.proposal_backend, "open_world")
         self.assertTrue(args_ow.open_world_fast)
         self.assertEqual(args_ow.vlm_prompt, "OPEN_WORLD_JSON_PROMPT")
+
+    def test_evaluate_after_pick_accepts_low_conf_open_world_object_at_drop(self) -> None:
+        from types import SimpleNamespace
+        from dofbot_hybrid.live_detector import DetectionBatch
+
+        target = DetectedObject(
+            track_id=1, material="plastic", confidence=0.56,
+            x_cm=-15.5, y_cm=15.7, width_cm=4.1, length_cm=7.6, height_cm=4.2,
+            source="open_world", posture="lying", grasp_yaw_deg=-148.0,
+        )
+        plan = SimpleNamespace(target=target, drop=SimpleNamespace(target_xy_cm=(-13.13, 8.34)))
+        low_conf_ow = DetectedObject(
+            track_id=2, material="other", confidence=0.28,
+            x_cm=-12.45, y_cm=8.60, width_cm=4.2, length_cm=6.0, height_cm=4.0,
+            source="open_world", posture="lying", grasp_yaw_deg=-140.0,
+        )
+        low_conf_yolo = DetectedObject(
+            track_id=2, material="other", confidence=0.28,
+            x_cm=-12.45, y_cm=8.60, width_cm=4.2, length_cm=6.0, height_cm=4.0,
+            source="yolo", posture="lying", grasp_yaw_deg=-140.0,
+        )
+        v_batch_ow = DetectionBatch(objects=[low_conf_ow], boxes_px={}, crops_bgr={})
+        v_batch_yolo = DetectionBatch(objects=[low_conf_yolo], boxes_px={}, crops_bgr={})
+        ok_ow, reason_ow = _RRR._evaluate_after_pick(v_batch_ow, plan, None)
+        ok_yolo, reason_yolo = _RRR._evaluate_after_pick(v_batch_yolo, plan, None)
+        self.assertTrue(ok_ow, reason_ow)
+        self.assertFalse(ok_yolo, reason_yolo)
