@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from .arm_masker import ArmMaskConfig, ArmMaskResult, RobotArmMasker
 from .base import PROPOSAL_BACKENDS, ProposalBackendType, SceneDetector
 from .detectors import DetectorFactory, OpenWorldSceneDetector, YoloSceneDetector
+from .ghost_filter import GhostFilterConfig, ProposalGhostFilter, RunStateTrustPolicy
 from .nadir_geometry import NADIR_H, NADIR_W, VirtualNadirProjector
+from .object_splitter import LatentSplitVerifier, SplitterConfig, TouchingObjectSplitter, VinylProposalMerger
 from .open_world_engine import OpenWorldTabletopBackend, Proposal, YoloV10Backend
 
 __all__ = [
@@ -20,4 +23,14 @@ __all__ = [
     "VirtualNadirProjector",
     "NADIR_H",
     "NADIR_W",
+    "RobotArmMasker",
+    "ArmMaskConfig",
+    "ArmMaskResult",
+    "ProposalGhostFilter",
+    "GhostFilterConfig",
+    "RunStateTrustPolicy",
+    "TouchingObjectSplitter",
+    "LatentSplitVerifier",
+    "VinylProposalMerger",
+    "SplitterConfig",
 ]

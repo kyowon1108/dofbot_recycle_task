@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import get_arm_profile
+from .drop_orientation import HeldObjectFootprint
 from .grasp_strategy import GraspTargetSpec, select_grasp_strategy
 from .kinematics import (
     IKSolution,
@@ -1004,6 +1005,8 @@ def _evaluate_candidate(
     ]
     pre_cand = _solve_pregrasp(s, open_cand, j5_deg, open_off, tilts)
 
+    # 집기 시점 물체 기하(장·단변, grasp_yaw, 중심↔집기점 오프셋)를 넘겨 놓인 뒤 OBB 기준으로 놓기 J5를 고른다.
+    held = HeldObjectFootprint.from_detected(s.target, grasp_servo_deg=grasp_closed_c, grasp_xy_cm=(s.tx, s.ty))
     drop_cand = plan_center_drop(
         s.target.material,
         grasp_closed_c,
@@ -1011,6 +1014,7 @@ def _evaluate_candidate(
         profile=s.profile,
         open_deg=s.open_deg,
         sheet_centers_cm=s.settings.sheet_centers_cm,
+        held_footprint=held,
     )
     if not drop_cand.ok:
         raise PlanError(f"놓기 계획 실패: {drop_cand.reason}")

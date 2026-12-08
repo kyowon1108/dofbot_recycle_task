@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
 
 import cv2
 import numpy as np
@@ -54,8 +54,19 @@ from .anomaly_fg import (
     compute_self_calibrated_anomaly_maps,
     load_dinov2_vits14_patch_extractor,
 )
+from .arm_masker import ArmMaskConfig, ArmMaskResult, RobotArmMasker
+from .ghost_filter import GhostFilterConfig, ProposalGhostFilter
 from .moge_surface import infer_nadir_surface
 from .nadir_geometry import NADIR_H, NADIR_W, VirtualNadirProjector
+from .object_splitter import (
+    LatentSplitVerifier,
+    SplitterConfig,
+    TouchingObjectSplitter,
+    VinylProposalMerger,
+    cm_per_nadir_px,
+    split_touching_component,
+)
+from .tuning import load_open_world_tuning, section
 from .yoloe_sam_backend import Sam2Refiner, YoloePromptFreeProposer
 
 
@@ -76,6 +87,10 @@ class Proposal:
     valid_depth: bool = False
     dino_peak: float = 0.0
     nadir_area_px: int = 0
+    # 거대 마스크 외관 분할 후보(잠재 분류 검증 전). `_evaluate_scene`에서 재질이 다르면 이 조각들로 교체한다.
+    split_alternatives: Optional[List["Proposal"]] = None
+    # 로봇팔 마스크와 겹친 비율(원 마스크 기준, 팔 마스크 미사용 시 0.0)
+    arm_overlap: float = 0.0
 
 
 class ProposalBackend(Protocol):
@@ -110,64 +125,8 @@ class YoloV10Backend:
         return proposals, {"latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "batch": batch}
 
 
-def _split_touching_component(
-    comp_mask: np.ndarray,
-    height_map: Optional[np.ndarray],
-    dino_boundary: Optional[np.ndarray],
-    *,
-    min_peak_dist_px: int = 44,
-    min_split_area_px: int = 2600,
-) -> List[np.ndarray]:
-    """거리 변환 + 높이 피크 마커 Watershed로 맞닿은 두 물체를 분리한다."""
-    area = int(comp_mask.sum())
-    if area < min_split_area_px:
-        return [comp_mask]
-
-    comp_u8 = comp_mask.astype(np.uint8)
-    dist = cv2.distanceTransform(comp_u8, cv2.DIST_L2, 5)
-    score_map = dist / max(1.0, float(dist.max()))
-    if height_map is not None:
-        h_pos = np.clip(height_map, 0.0, 12.0) / 8.0
-        # DINOv2 패치 경계에서는 피크 점수를 눌러 다중 봉우리 분리를 강화한다.
-        score_map = 0.65 * score_map + 0.35 * h_pos
-    if dino_boundary is not None:
-        score_map = score_map * np.clip(1.0 - 0.55 * dino_boundary, 0.3, 1.0)
-    score_smooth = cv2.GaussianBlur(score_map.astype(np.float32), (9, 9), 0.0)
-
-    k_nms = 2 * int(min_peak_dist_px // 2) + 1
-    local_max = score_smooth >= cv2.dilate(score_smooth, np.ones((k_nms, k_nms), np.float32)) - 1e-6
-    peaks = local_max & comp_mask & (dist >= 10.0) & (score_smooth >= 0.40)
-    # 1px 동률 고원이 생기지 않도록 작은 원으로 팽창해 인접 피크를 하나의 시드로 합친다.
-    peaks_u8 = cv2.dilate(peaks.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    n_peaks, peak_lbls = cv2.connectedComponents(peaks_u8)
-    if n_peaks <= 2:  # 배경 + 1개 피크 -> 분할 불필요
-        return [comp_mask]
-
-    # Watershed 입력용 3채널 에너지 영상 구성
-    ys, xs = np.where(comp_mask)
-    y0, y1 = max(0, int(ys.min()) - 4), min(comp_u8.shape[0], int(ys.max()) + 5)
-    x0, x1 = max(0, int(xs.min()) - 4), min(comp_u8.shape[1], int(xs.max()) + 5)
-    sub_mask = comp_u8[y0:y1, x0:x1]
-    sub_dist = dist[y0:y1, x0:x1]
-    norm_u8 = np.clip(255.0 * (1.0 - sub_dist / max(1.0, float(sub_dist.max()))), 0, 255).astype(np.uint8)
-    ws_img = cv2.cvtColor(norm_u8, cv2.COLOR_GRAY2BGR)
-
-    markers = np.zeros_like(sub_mask, dtype=np.int32)
-    markers[sub_mask == 0] = 1  # 확정 배경
-    for pid in range(1, n_peaks):
-        pm = peak_lbls[y0:y1, x0:x1] == pid
-        if pm.any():
-            markers[pm] = pid + 1
-    cv2.watershed(ws_img, markers)
-
-    out_masks: List[np.ndarray] = []
-    for pid in range(1, n_peaks):
-        part_sub = (markers == (pid + 1)) & (sub_mask > 0)
-        if int(part_sub.sum()) >= 160:
-            full = np.zeros_like(comp_mask, dtype=bool)
-            full[y0:y1, x0:x1] = part_sub
-            out_masks.append(full)
-    return out_masks if len(out_masks) >= 2 else [comp_mask]
+# 하위 호환: Watershed 분할은 `object_splitter.split_touching_component`로 이동했다.
+_split_touching_component = split_touching_component
 
 
 _MAT_KEYS: Tuple[str, ...] = ("paper", "vinyl", "plastic", "other")
@@ -246,6 +205,77 @@ class OpenWorldTabletopBackend:
             self._sheet_helper = helper
         return helper
 
+    # ------------------------------------------------------------------ 단일 책임 구성요소(지연 생성)
+    # `__new__`로 만든 테스트용 백엔드에서도 동작하도록 getattr 지연 생성 패턴을 쓴다.
+    def _tuning(self) -> Dict[str, Any]:
+        tun = getattr(self, "_tuning_cache", None)
+        if tun is None:
+            tun = load_open_world_tuning()
+            self._tuning_cache = tun
+        return tun
+
+    def _get_arm_masker(self) -> RobotArmMasker:
+        masker = getattr(self, "_arm_masker", None)
+        if masker is None:
+            masker = RobotArmMasker(self.projector, ArmMaskConfig.from_mapping(section("arm_mask", self._tuning())))
+            self._arm_masker = masker
+        return masker
+
+    def _get_ghost_filter(self) -> ProposalGhostFilter:
+        gf = getattr(self, "_ghost_filter", None)
+        if gf is None:
+            gf = ProposalGhostFilter(self.projector, GhostFilterConfig.from_mapping(section("ghost_filter", self._tuning())))
+            self._ghost_filter = gf
+        return gf
+
+    def _splitter_config(self) -> SplitterConfig:
+        cfg = getattr(self, "_splitter_cfg", None)
+        if cfg is None:
+            cfg = SplitterConfig.from_mapping(section("splitter", self._tuning()))
+            self._splitter_cfg = cfg
+        return cfg
+
+    def _get_splitter(self) -> TouchingObjectSplitter:
+        sp = getattr(self, "_splitter", None)
+        if sp is None:
+            sp = TouchingObjectSplitter(
+                self._splitter_config(),
+                vit=getattr(self, "vit", None),
+                device=getattr(self, "device", None),
+                cm_per_px=cm_per_nadir_px(self.projector),
+            )
+            self._splitter = sp
+        return sp
+
+    def _get_split_verifier(self) -> LatentSplitVerifier:
+        ver = getattr(self, "_split_verifier", None)
+        if ver is None:
+            ver = LatentSplitVerifier(self._splitter_config())
+            self._split_verifier = ver
+        return ver
+
+    def _get_vinyl_merger(self) -> VinylProposalMerger:
+        mg = getattr(self, "_vinyl_merger", None)
+        if mg is None:
+            mg = VinylProposalMerger(self._splitter_config())
+            self._vinyl_merger = mg
+        return mg
+
+    def _build_arm_mask(
+        self,
+        nadir_bgr: np.ndarray,
+        arm_joints_deg: Optional[Sequence[Optional[float]]],
+        arm_busy: bool,
+    ) -> ArmMaskResult:
+        """FK(관절각이 있으면) ∪ 베이스 연결 시각 보조 팔 마스크. 실패해도 검출은 계속한다."""
+        masker = self._get_arm_masker()
+        try:
+            return masker.build(nadir_bgr, arm_joints_deg=arm_joints_deg, arm_busy=arm_busy)
+        except Exception as exc:  # 팔 마스크 실패가 전체 인식을 멈추면 안 된다.
+            res = masker.empty_result()
+            res.notes = (f"팔 마스크 예외: {exc}",)
+            return res
+
     def _in_workspace_xy(self, x_cm: float, y_cm: float) -> bool:
         ax, ay = self.projector.arc_center
         return (
@@ -298,12 +328,25 @@ class OpenWorldTabletopBackend:
         *,
         fast_only: bool = False,
         occupied_sheets: Optional[Set[str]] = None,
+        arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
+        arm_busy: bool = False,
     ) -> Tuple[List[Proposal], Dict[str, Any]]:
         t0 = time.perf_counter()
         nadir_bgr = self.projector.warp_to_nadir(frame_bgr)
         remap_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        work = self.projector.work_mask
+        # 로봇팔 마스크(FK 투영 ∪ 베이스 연결 시각 보조) → 작업 마스크·이상 기준·제안에서 제외
+        t_arm = time.perf_counter()
+        arm_res = self._build_arm_mask(nadir_bgr, arm_joints_deg, arm_busy)
+        arm_mask = arm_res.mask
+        arm_any = bool(arm_mask.any())
+        arm_reject = float(self._get_arm_masker().cfg.reject_overlap)
+        arm_notes: List[str] = list(arm_res.notes)
+        arm_ms = round((time.perf_counter() - t_arm) * 1000.0, 2)
+
+        base_work = self.projector.work_mask
+        work = (base_work & ~arm_mask) if arm_any else base_work
+        splitter = self._get_splitter()
         sheet_union = self.projector.sheet_union_mask
         occ_set = set(occupied_sheets or ())
         unocc_sheet_union = np.zeros((NADIR_H, NADIR_W), dtype=bool)
@@ -314,7 +357,7 @@ class OpenWorldTabletopBackend:
 
         # Cue A: YOLOE-26m Prompt-Free (조명·색온도 불변 전경 제안)
         raw_yoloe, yoloe_ms = (
-            self.yoloe.propose(nadir_bgr, work, deadline_monotonic=self._deadline_monotonic)
+            self.yoloe.propose(nadir_bgr, base_work, deadline_monotonic=self._deadline_monotonic)
             if (self.use_yoloe and self.yoloe is not None)
             else ([], 0.0)
         )
@@ -334,6 +377,11 @@ class OpenWorldTabletopBackend:
         yoloe_stage1: List[Tuple[np.ndarray, float, Optional[float], bool]] = []
         high_conf_union = np.zeros((NADIR_H, NADIR_W), dtype=bool)
         for ry in sorted(raw_yoloe, key=lambda r: r.confidence, reverse=True):
+            if arm_any:
+                arm_ov = arm_res.overlap_ratio(ry.mask_nadir & base_work)
+                if arm_ov >= arm_reject:
+                    arm_notes.append(f"팔 겹침 기각(yoloe conf={float(ry.confidence):.2f}, 겹침 {arm_ov:.2f})")
+                    continue
             m = ry.mask_nadir & work
             area = int(m.sum())
             if area < self.min_area_nadir_px or area > 26000:
@@ -357,7 +405,7 @@ class OpenWorldTabletopBackend:
 
         # 자가보정 AnomalyDINO 사전 계산 (고신뢰 YOLOE + MoGe 3D 전경만 제외해 저신뢰 유령 마스크가 매트 기준을 가리지 않도록 방지)
         if self.use_self_cal_anomaly:
-            pre_exclude = cv2.dilate((high_conf_union | m_geo).astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
+            pre_exclude = cv2.dilate((high_conf_union | m_geo | arm_mask).astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
             ano = compute_self_calibrated_anomaly_maps(
                 nadir_bgr, self.vit, self.device, self.projector, exclude_mask=pre_exclude
             )
@@ -409,28 +457,20 @@ class OpenWorldTabletopBackend:
                     skip_dup = True
                     break
                 if small_contain > 0.65:
-                    # 거대 덩어리(km) 안에 또렷한 독립 물체(m)가 포함된 경우 km에서 m을 도려내고 단일 최대 연결성분만 유지
-                    if karea >= 9000 and area <= 0.65 * karea and raw_conf >= 0.18:
-                        rem_raw = km & (cv2.dilate(m.astype(np.uint8), np.ones((7, 7), np.uint8)) == 0)
-                        n_r, r_lbls, r_stats, _ = cv2.connectedComponentsWithStats(rem_raw.astype(np.uint8))
-                        rem_clean = np.zeros_like(km, dtype=bool)
-                        if n_r > 1:
-                            best_rcid = 1 + int(np.argmax(r_stats[1:, cv2.CC_STAT_AREA]))
-                            if int(r_stats[best_rcid, cv2.CC_STAT_AREA]) >= 3000:
-                                rem_clean = r_lbls == best_rcid
-                        if int(rem_clean.sum()) >= 3000:
-                            lab_diff = float(
-                                np.linalg.norm(
-                                    np.median(lab_nadir[m], axis=0) - np.median(lab_nadir[rem_clean], axis=0)
-                                )
-                            )
-                            h_rem, _, _ = self._mask_height_p90_p50(
-                                rem_clean, height_map if scene_depth_valid else None, k_erode
-                            )
-                            h_diff = abs((h90 or 0.0) - (h_rem or 0.0)) if (h90 is not None and h_rem is not None) else 0.0
-                            if lab_diff >= 22.0 or h_diff >= 1.5:
-                                cand_items[k_idx] = (rem_clean, ksrc, kconf)
-                                break
+                    # 거대 덩어리(km) 안에 또렷한 독립 물체(m)가 포함된 경우 km에서 m을 도려낸다(`TouchingObjectSplitter.carve_out`).
+                    rem_clean = splitter.carve_out(
+                        km,
+                        m,
+                        inner_conf=raw_conf,
+                        inner_h90=h90,
+                        lab_nadir=lab_nadir,
+                        height_of=lambda mm: self._mask_height_p90_p50(
+                            mm, height_map if scene_depth_valid else None, k_erode
+                        )[0],
+                    )
+                    if rem_clean is not None:
+                        cand_items[k_idx] = (rem_clean, ksrc, kconf)
+                        break
                     skip_dup = True
                     break
             if skip_dup:
@@ -453,7 +493,7 @@ class OpenWorldTabletopBackend:
                 if int(stats[cid, cv2.CC_STAT_AREA]) < self.min_area_nadir_px:
                     continue
                 comp = cc_lbls == cid
-                for part in _split_touching_component(comp, height_map, None):
+                for part in splitter.watershed_split(comp, height_map, None):
                     p_area = int(part.sum())
                     if p_area < self.min_area_nadir_px or p_area > 24000:
                         continue
@@ -480,7 +520,7 @@ class OpenWorldTabletopBackend:
                 if int(stats[cid, cv2.CC_STAT_AREA]) < self.min_area_nadir_px:
                     continue
                 comp = cc_lbls == cid
-                for part in _split_touching_component(comp, height_map if scene_depth_valid else None, dino_b):
+                for part in splitter.watershed_split(comp, height_map if scene_depth_valid else None, dino_b):
                     p_area = int(part.sum())
                     if p_area < self.min_area_nadir_px or p_area > 18000:
                         continue
@@ -517,7 +557,7 @@ class OpenWorldTabletopBackend:
                 if int(stats[cid, cv2.CC_STAT_AREA]) < self.min_area_nadir_px:
                     continue
                 comp = cc_lbls == cid
-                for part in _split_touching_component(comp, height_map if scene_depth_valid else None, dino_b):
+                for part in splitter.watershed_split(comp, height_map if scene_depth_valid else None, dino_b):
                     p_area = int(part.sum())
                     if p_area >= self.min_area_nadir_px:
                         ov = float((part & accepted_union).sum()) / float(max(1, p_area))
@@ -571,53 +611,77 @@ class OpenWorldTabletopBackend:
                         src = f"{src}+sam"
             final_items.append((inst, src, raw_conf))
 
-        # 5) 색종이 노출 경계 혼입 제거 + 어안 역투영 및 Proposal 구성
+        # 5) 팔 겹침 기각·색종이 노출 경계 혼입 제거 + 어안 역투영 및 Proposal 구성
         nadir_hsv = cv2.cvtColor(nadir_bgr, cv2.COLOR_BGR2HSV)
         proposals: List[Proposal] = []
         tid = 1
         h_img, w_img = frame_bgr.shape[:2]
         fg_total = np.zeros((NADIR_H, NADIR_W), dtype=bool)
-        for inst, src, raw_conf in final_items:
-            inst = self._trim_exposed_sheet_border(inst, nadir_hsv, height_map, scene_depth_valid)
-            area_px = int(inst.sum())
-            if area_px < self.min_area_nadir_px:
-                continue
-            fg_total |= inst
-            dino_peak = float(dino_d[inst].max()) if dino_d.size else 0.0
-            geo_frac = float(m_geo[inst].mean()) if scene_depth_valid else 0.0
-            h_p90, h_p50, obj_valid_depth = self._mask_height_p90_p50(
-                inst, height_map if scene_depth_valid else None, k_erode
-            )
+        hm_valid = height_map if scene_depth_valid else None
 
-            poly_box = self._mask_to_fisheye_poly_and_box(inst, h_img, w_img)
-            if poly_box is None:
-                continue
-            box_xyxy, mask_px_list = poly_box
-
-            if src.startswith("yoloe_pf"):
-                cue = src
-                conf = round(min(0.99, max(raw_conf, 0.35)), 4)
+        def _build(inst_mask: np.ndarray, src_name: str, conf_raw: float, track_id: int, arm_ov: float) -> Optional[Proposal]:
+            area_b = int(inst_mask.sum())
+            if area_b < self.min_area_nadir_px:
+                return None
+            dino_peak_b = float(dino_d[inst_mask].max()) if dino_d.size else 0.0
+            geo_frac_b = float(m_geo[inst_mask].mean()) if scene_depth_valid else 0.0
+            h_p90_b, h_p50_b, vd_b = self._mask_height_p90_p50(inst_mask, hm_valid, k_erode)
+            pb = self._mask_to_fisheye_poly_and_box(inst_mask, h_img, w_img)
+            if pb is None:
+                return None
+            if src_name.startswith("yoloe_pf"):
+                conf_b = round(min(0.99, max(conf_raw, 0.35)), 4)
             else:
-                cue = src
-                conf = round(min(0.99, max(0.35, 0.45 * min(1.0, dino_peak / 0.4) + 0.55 * max(geo_frac, 0.35))), 4)
-            proposals.append(
-                Proposal(
-                    track_id=tid,
-                    box_xyxy=box_xyxy,
-                    mask_px=mask_px_list,
-                    mask_nadir=inst,
-                    cue_source=cue,
-                    confidence=conf,
-                    raw_material="other",
-                    height_p90_cm=h_p90,
-                    height_p50_cm=h_p50,
-                    mat_mae_cm=round(mat_mae, 3) if scene_depth_valid else None,
-                    valid_depth=obj_valid_depth,
-                    dino_peak=round(dino_peak, 3),
-                    nadir_area_px=area_px,
+                conf_b = round(
+                    min(0.99, max(0.35, 0.45 * min(1.0, dino_peak_b / 0.4) + 0.55 * max(geo_frac_b, 0.35))), 4
                 )
+            return Proposal(
+                track_id=track_id,
+                box_xyxy=pb[0],
+                mask_px=pb[1],
+                mask_nadir=inst_mask,
+                cue_source=src_name,
+                confidence=conf_b,
+                raw_material="other",
+                height_p90_cm=h_p90_b,
+                height_p50_cm=h_p50_b,
+                mat_mae_cm=round(mat_mae, 3) if scene_depth_valid else None,
+                valid_depth=vd_b,
+                dino_peak=round(dino_peak_b, 3),
+                nadir_area_px=area_b,
+                arm_overlap=round(arm_ov, 3),
             )
+
+        split_ms = 0.0
+        for inst, src, raw_conf in final_items:
+            arm_ov = arm_res.overlap_ratio(inst) if arm_any else 0.0
+            if arm_ov >= arm_reject:
+                arm_notes.append(f"팔 겹침 기각({src}, 겹침 {arm_ov:.2f})")
+                continue
+            if arm_any:
+                inst = inst & ~arm_mask
+            inst = self._trim_exposed_sheet_border(inst, nadir_hsv, height_map, scene_depth_valid)
+            prop = _build(inst, src, raw_conf, tid, arm_ov)
+            if prop is None:
+                continue
+            # 거대 단일 마스크 → DINOv2 외관 2-군집 분할 후보(재질 검증은 `_evaluate_scene`)
+            t_sp = time.perf_counter()
+            try:
+                cand = splitter.appearance_split(nadir_bgr, inst)
+            except Exception as exc:
+                cand = None
+                arm_notes.append(f"외관 분할 예외: {exc}")
+            split_ms += (time.perf_counter() - t_sp) * 1000.0
+            if cand is not None:
+                alts = [_build(part, f"{src}+split", raw_conf, tid, arm_ov) for part in cand.parts]
+                if all(a is not None for a in alts):
+                    prop.split_alternatives = [a for a in alts if a is not None]
+            fg_total |= inst
+            proposals.append(prop)
             tid += 1
+
+        # 6) 약한 단서 평면 유령 기각(베이스 투명판·테이프·작업원 바깥 띠·빈 색종이)
+        proposals, ghost_notes = self._get_ghost_filter().filter(nadir_bgr, proposals)
 
         seg_ms = round((time.perf_counter() - t_seg) * 1000.0, 2)
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -627,8 +691,15 @@ class OpenWorldTabletopBackend:
             "dino_dist_map": dino_d,
             "fg_mask": fg_total,
             "mat_mae_cm": round(mat_mae, 3) if scene_depth_valid else None,
+            "arm_mask": arm_mask,
+            "arm_mask_source": arm_res.source,
+            "arm_busy": bool(arm_busy),
+            "arm_notes": arm_notes,
+            "ghost_filter_notes": ghost_notes,
             "timings_ms": {
                 "remap": remap_ms,
+                "arm_mask": arm_ms,
+                "appearance_split": round(split_ms, 2),
                 "yoloe": yoloe_ms,
                 "dino_patch": ano["dino_ms"],
                 "lab_edge": ano["lab_ms"],
@@ -743,86 +814,63 @@ class OpenWorldTabletopBackend:
         *,
         max_combined_area_px: int = 22000,
     ) -> List[Tuple[Proposal, str, float, Any]]:
-        """인접·맞닿은 비닐 조각(`vinyl` & `not is_ood`)을 단일 비닐 제안으로 병합한다."""
-        n = len(classified)
-        if n <= 1:
-            return classified
-        h_img, w_img = int(frame_shape[0]), int(frame_shape[1])
-        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-        is_vinyl = [
-            (mat == "vinyl" and lat is not None and not bool(getattr(lat, "is_ood", False)))
-            for _p, mat, _mc, lat in classified
-        ]
-        dilated: List[Optional[np.ndarray]] = [
-            cv2.dilate(p.mask_nadir.astype(np.uint8), dil_k) > 0 if (is_vinyl[i] and p.mask_nadir.size > 0) else None
-            for i, (p, _m, _mc, _l) in enumerate(classified)
-        ]
+        """인접·맞닿은 비닐 조각을 단일 비닐 제안으로 병합한다(`VinylProposalMerger` 위임, 하위 호환 진입점)."""
+        return self._get_vinyl_merger().merge(
+            classified,
+            frame_shape,
+            mask_to_poly=self._mask_to_fisheye_poly_and_box,
+            proposal_factory=Proposal,
+            work_mask=getattr(self.projector, "work_mask", None),
+            max_combined_area_px=max_combined_area_px,
+        )
 
-        parent = list(range(n))
+    @staticmethod
+    def _latent_crop(frame_bgr: np.ndarray, p: Proposal, use_masked_crop: bool) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """잠재 분류용 크롭(마스크 적용 여부 포함), 원 크롭, 크롭 내 마스크."""
+        x1, y1, x2, y2 = p.box_xyxy
+        crop_bgr = frame_bgr[y1:y2, x1:x2].copy()
+        poly_arr = np.asarray(p.mask_px, dtype=float)
+        mask_in_crop = np.zeros(crop_bgr.shape[:2], dtype=np.uint8)
+        cv2.fillPoly(mask_in_crop, [(poly_arr - np.array([float(x1), float(y1)])).astype(np.int32).reshape(-1, 1, 2)], 1)
+        lcrop = mask_crop_with_polygon(crop_bgr, mask_in_crop, dilate_px=2, pad_val=114) if use_masked_crop else crop_bgr
+        return lcrop, crop_bgr, mask_in_crop
 
-        def _find(x: int) -> int:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        for i in range(n):
-            if not is_vinyl[i] or dilated[i] is None:
+    def _apply_verified_splits(
+        self,
+        frame_bgr: np.ndarray,
+        proposals: List[Proposal],
+        latent_classifier: Optional[Any],
+        use_masked_crop: bool,
+    ) -> Tuple[List[Proposal], List[str]]:
+        """외관 분할 후보를 조각별 잠재 분류로 검증해 재질이 다르면 조각으로 교체, 같으면 원 제안 유지."""
+        notes: List[str] = []
+        if latent_classifier is None or not any(p.split_alternatives for p in proposals):
+            return proposals, notes
+        verifier = self._get_split_verifier()
+        next_id = max((p.track_id for p in proposals), default=0) + 1
+        out: List[Proposal] = []
+        for p in proposals:
+            alts = p.split_alternatives
+            if not alts:
+                out.append(p)
                 continue
-            for j in range(i + 1, n):
-                if not is_vinyl[j] or dilated[j] is None:
-                    continue
-                ri, rj = _find(i), _find(j)
-                if ri == rj:
-                    continue
-                if bool((dilated[i] & dilated[j]).any()):
-                    area_sum = sum(classified[k][0].nadir_area_px for k in range(n) if _find(k) in (ri, rj))
-                    if area_sum <= max_combined_area_px:
-                        parent[rj] = ri
-
-        groups: Dict[int, List[int]] = {}
-        for idx in range(n):
-            groups.setdefault(_find(idx), []).append(idx)
-
-        merged_out: List[Tuple[Proposal, str, float, Any]] = []
-        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
-        work_mask = getattr(self.projector, "work_mask", None)
-        for _root, idxs in groups.items():
-            if len(idxs) == 1:
-                merged_out.append(classified[idxs[0]])
+            try:
+                lats = [latent_classifier.classify(self._latent_crop(frame_bgr, a, use_masked_crop)[0]) for a in alts]
+            except Exception as exc:
+                notes.append(f"분할 검증 예외 #{p.track_id}: {exc}")
+                out.append(replace(p, split_alternatives=None))
                 continue
-            items = [classified[k] for k in idxs]
-            merged_nadir = np.zeros_like(items[0][0].mask_nadir, dtype=bool)
-            for p_k, _m, _mc, _l in items:
-                merged_nadir |= p_k.mask_nadir
-            bridged = cv2.morphologyEx(merged_nadir.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
-            if work_mask is not None and work_mask.shape == bridged.shape:
-                bridged &= work_mask
-            poly_box = self._mask_to_fisheye_poly_and_box(bridged, h_img, w_img)
-            if poly_box is None:
-                poly_box = (items[0][0].box_xyxy, items[0][0].mask_px)
-            box_xyxy, mask_px_list = poly_box
-            hs90 = [float(p_k.height_p90_cm) for p_k, _m, _mc, _l in items if p_k.height_p90_cm is not None]
-            hs50 = [float(p_k.height_p50_cm) for p_k, _m, _mc, _l in items if p_k.height_p50_cm is not None]
-            best_item = max(items, key=lambda it: it[2])
-            base_p = items[0][0]
-            merged_p = Proposal(
-                track_id=base_p.track_id,
-                box_xyxy=box_xyxy,
-                mask_px=mask_px_list,
-                mask_nadir=bridged,
-                cue_source=base_p.cue_source,
-                confidence=round(max(float(p_k.confidence) for p_k, _m, _mc, _l in items), 4),
-                raw_material=base_p.raw_material,
-                height_p90_cm=round(max(hs90), 2) if hs90 else None,
-                height_p50_cm=round(max(hs50), 2) if hs50 else None,
-                mat_mae_cm=base_p.mat_mae_cm,
-                valid_depth=any(bool(p_k.valid_depth) for p_k, _m, _mc, _l in items),
-                dino_peak=max(float(p_k.dino_peak) for p_k, _m, _mc, _l in items),
-                nadir_area_px=int(merged_nadir.sum()),
-            )
-            merged_out.append((merged_p, "vinyl", round(max(it[2] for it in items), 4), best_item[3]))
-        return merged_out
+            ok, why = verifier.accept(lats)
+            notes.append(f"분할 {'채택' if ok else '기각'} #{p.track_id}: {why}")
+            if not ok:
+                out.append(replace(p, split_alternatives=None))
+                continue
+            for k, a in enumerate(alts):
+                tid_k = p.track_id if k == 0 else next_id
+                if k > 0:
+                    next_id += 1
+                out.append(replace(a, track_id=tid_k, split_alternatives=None))
+        return out, notes
 
     def _evaluate_scene(
         self,
@@ -833,9 +881,20 @@ class OpenWorldTabletopBackend:
         fast_only: bool = False,
         mask_latent_crop: Optional[bool] = None,
         occupied_sheets: Optional[Set[str]] = None,
+        arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
+        arm_busy: bool = False,
     ) -> Tuple[DetectionBatch, Dict[str, Any]]:
-        """전단 Proposal -> P0/P1 재질·OOD·색종이 필터·맞닿은 비닐 병합·컵 마커·자세·시차 보정 -> 공통 DetectionBatch 생성."""
-        proposals, debug = self.propose(frame_bgr, fast_only=fast_only, occupied_sheets=occupied_sheets)
+        """전단 Proposal -> 외관 분할 검증 -> P0/P1 재질·OOD·색종이 필터·맞닿은 비닐 병합·컵 마커·자세·시차 보정 -> DetectionBatch."""
+        if arm_joints_deg is None and not arm_busy:
+            proposals, debug = self.propose(frame_bgr, fast_only=fast_only, occupied_sheets=occupied_sheets)
+        else:
+            proposals, debug = self.propose(
+                frame_bgr,
+                fast_only=fast_only,
+                occupied_sheets=occupied_sheets,
+                arm_joints_deg=arm_joints_deg,
+                arm_busy=arm_busy,
+            )
         eff_latent_mode = str(latent_mode or "assist")
         assist_latent = eff_latent_mode == "assist"
         helper = self._get_sheet_helper()
@@ -848,20 +907,21 @@ class OpenWorldTabletopBackend:
             use_masked_crop = bool(mask_latent_crop)
 
         latent_notes: List[str] = []
-        sheet_filter_notes: List[str] = []
+        sheet_filter_notes: List[str] = list(debug.get("ghost_filter_notes") or [])
+        latent_notes.extend(str(n) for n in (debug.get("arm_notes") or []))
+        # 외관 분할 후보 검증은 잠재 분류를 재질 결정에 쓰는 assist 모드에서만 적용한다(shadow 오염 금지).
+        split_clf = latent_classifier if (assist_latent and eff_latent_mode != "off") else None
+        proposals, split_notes = self._apply_verified_splits(frame_bgr, proposals, split_clf, use_masked_crop)
+        latent_notes.extend(split_notes)
         classified: List[Tuple[Proposal, str, float, Any]] = []
         for p in proposals:
-            x1, y1, x2, y2 = p.box_xyxy
-            crop_bgr = frame_bgr[y1:y2, x1:x2].copy()
+            lcrop, crop_bgr, mask_in_crop = self._latent_crop(frame_bgr, p, use_masked_crop)
             poly_arr = np.asarray(p.mask_px, dtype=float)
-            mask_in_crop = np.zeros(crop_bgr.shape[:2], dtype=np.uint8)
-            cv2.fillPoly(mask_in_crop, [(poly_arr - np.array([float(x1), float(y1)])).astype(np.int32).reshape(-1, 1, 2)], 1)
 
             mat = p.raw_material
             mat_conf = round(min(0.35, float(p.confidence)), 4)
             lat_res = None
             if latent_classifier is not None and eff_latent_mode != "off":
-                lcrop = mask_crop_with_polygon(crop_bgr, mask_in_crop, dilate_px=2, pad_val=114) if use_masked_crop else crop_bgr
                 try:
                     lat_res = latent_classifier.classify(lcrop)
                 except Exception as exc:
@@ -1209,6 +1269,8 @@ class OpenWorldTabletopBackend:
         fast_only: bool = False,
         mask_latent_crop: Optional[bool] = None,
         occupied_sheets: Optional[Set[str]] = None,
+        arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
+        arm_busy: bool = False,
     ) -> DetectionBatch:
         """기존 LiveRibbonDetector.detect_frame()과 동일한 DetectionBatch 계약으로 검출 결과를 반환한다."""
         batch, _ = self._evaluate_scene(
@@ -1218,6 +1280,8 @@ class OpenWorldTabletopBackend:
             fast_only=fast_only,
             mask_latent_crop=mask_latent_crop,
             occupied_sheets=occupied_sheets,
+            arm_joints_deg=arm_joints_deg,
+            arm_busy=arm_busy,
         )
         return batch
 

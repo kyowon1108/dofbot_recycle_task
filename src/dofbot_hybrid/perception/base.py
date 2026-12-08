@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, Final, Literal, Optional, Set, Tuple, Union
+from typing import Any, Dict, Final, Literal, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -16,6 +16,9 @@ PROPOSAL_BACKENDS: Final[Tuple[str, ...]] = ("open_world", "yolo")
 
 class SceneDetector(ABC):
     """탑뷰 장면에서 물체 후보와 마스크/치수/자세를 추출하는 공통 추상 인터페이스."""
+
+    #: 로봇팔 관절각 기반 팔 마스킹(`detect(..., arm_joints_deg=..., arm_busy=...)`) 지원 여부
+    supports_arm_mask: bool = False
 
     @property
     @abstractmethod
@@ -68,8 +71,14 @@ class SceneDetector(ABC):
         occupied_sheets: Optional[Set[str]] = None,
         use_state_judge: bool = True,
         fast_only: Optional[bool] = None,
+        arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
+        arm_busy: bool = False,
     ) -> DetectionBatch:
-        """단일 BGR 프레임을 분석해 `DetectionBatch` 계약을 반환한다."""
+        """단일 BGR 프레임을 분석해 `DetectionBatch` 계약을 반환한다.
+
+        `arm_joints_deg`(서보각 6개, 도)·`arm_busy`는 로봇팔 마스킹을 지원하는 구현(`supports_arm_mask=True`)만 사용한다.
+        기존 구현은 두 인자를 생략한 호출과 100% 동일하게 동작해야 한다.
+        """
 
     def set_deadline(self, deadline_monotonic: Optional[float]) -> None:
         """판 전역 마감 시각(`time.monotonic()`)을 설정한다(미지원 백엔드는 무시)."""

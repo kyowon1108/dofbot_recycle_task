@@ -241,14 +241,19 @@ function renderVision(data) {
   setBadge(badge, objs.length ? "ok" : "info", `${objs.length}개 검출`);
 
   const runTxt = run?.phase ? `실행상태: ${run.phase} (${run.updated_at || "-"}) · ` : "";
+  // 팔 이동 중(arm_busy)이면 팔 마스크로 가려진 영역이 있어 검출이 일시적으로 줄 수 있음을 알린다.
+  const armTxt = data.arm_busy ? "팔 이동 중(팔 영역 마스킹) · " : "";
+  const occTxt = Array.isArray(data.occupied_sheets_used) && data.occupied_sheets_used.length
+    ? `점유 색종이 ${data.occupied_sheets_used.join(",")} · `
+    : "";
   if (dec && dec.next_track_id != null) {
     decBox.className = dec.ik_ok ? "vision-decision num" : "vision-decision is-warn num";
     decBox.innerHTML =
       `<strong>다음 목표: #${escapeHtml(dec.next_track_id)} ${escapeHtml(dec.material)}</strong><br>` +
-      `${escapeHtml(runTxt)}${escapeHtml(dec.reason || "")}`;
+      `${escapeHtml(armTxt)}${escapeHtml(runTxt)}${escapeHtml(occTxt)}${escapeHtml(dec.reason || "")}`;
   } else {
     decBox.className = "vision-decision is-warn num";
-    decBox.textContent = runTxt + (dec?.reason || "대기 중");
+    decBox.textContent = armTxt + runTxt + occTxt + (dec?.reason || "대기 중");
   }
 
   const matKo = { paper: "종이", vinyl: "비닐", plastic: "플라스틱", other: "기타" };

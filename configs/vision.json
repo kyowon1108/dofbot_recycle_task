@@ -28,5 +28,48 @@
     "ood_energy_threshold": 1.47321,
     "_promoted_v2_basis": "2026-12-09 P1 파레토 1위 dinov2_vitb14__lora_last2 + 완전 이차형식 Mahalanobis 5-fold OOF 재보정 승격. M4 Pro MPS 31.3ms, real_33 100%, real_33_rot8 100%(오거절 9.47%), lying_cup_78 100%, nine_9 100%, sheet_fp_267 100%, tools_r8_block 100%(maha AUROC 0.9897, FPR95 0.0%). 롤백: model_dir='models/latent_distill', ood_gate_mode='energy' 또는 git checkout main. 근거: experiments/20261208_colab_a100/outputs_v2/p1_pareto_summary.json, recalibration_summary.json. 2026-12-09 추가 전환: ood_gate_mode를 softmax_maha→mahalanobis로 전환 (r33_rot8 오거절 6.64%→2.73%, sheet_fp_rot8 bg_fp_rate=1.0, tools_rot8 OOD 100% 유지, 파란 색종이 위 paper softmax=0.413 오거절 해소).",
     "_basis": "2026-12-08 잠재 분류기 연결(scripts/run_real_round.py --latent, dashboard/server.py 공용 팩토리 build_latent_classifier). mode: off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙. 기본 shadow 근거: .omc/handoffs/solutions-merged-20261208.md 3절 채택안(실기 2판 shadow 로그 확인 후 assist). OOD 정책 is_ood = pred_other OR energy_target < ood_energy_threshold, kNN은 정보용(회전만으로 아는 물체 kNN 0.71~0.73). ood_energy_threshold 1.47321: experiments/20261208_latent_distill/recalibrate_ood.py 실측(recalibrate_ood_result.json) — 번들 도메인 3재질 585크롭 x 회전·반전 8종 LOEO 오거절 ≤2% 동작점(93/4680=1.99%). 같은 조건 기존 thr95_energy 1.95131(ood_stats.npz)은 10.8%, 기존 에너지 AND kNN은 27.3%. 빈 색종이 오검출 2136/2136 차단 유지, 공구 6개 x8 차단은 47/48→12/48로 감소(위험). null이면 ood_stats.npz thr95_energy. is_bg_fp는 이 값과 무관(thr95_energy 기준 유지)."
+  },
+  "open_world_perception": {
+    "_basis": "2026-12-09 experiments/20261209_perception_drop_fix 실측(raw rest 31장 fast/full 264행, live_touching_vinyl_paper_raw, 211 raw 프레임 팔 오버레이). nadir 1px≈0.0743cm(z=0).",
+    "arm_mask": {
+      "_basis": "링크 반폭 2.4cm·손목 2.8cm는 DOFBOT 브래킷 실측 폭 절반, 지연 여유 1.8cm는 상태 폴링 0.8s 동안 끝단 이동 추정치. 핸드오프 요구 팽창 4.2~5.0cm = 2.4/2.8+1.8. 초록 HSV는 arm_diag 실측(팔 8.6%, 매트 0.13%).",
+      "link_half_width_cm": 2.4,
+      "wrist_half_width_cm": 2.8,
+      "latency_margin_cm": 1.8,
+      "reject_overlap": 0.3
+    },
+    "ghost_filter": {
+      "_basis": "유령 면적 1.5~5.7cm²·베이스 거리 7.2~8.6cm / 실물 최소 9.2cm·8cm²; 유령 dE 3.7~19.2·에지 16~85 / 실물 dE 최소 58.9; 작업원 바깥 띠 이탈 비율 1.0 / 실물 0.0.",
+      "base_fringe_max_area_cm2": 6.0,
+      "base_fringe_max_rbase_cm": 9.0,
+      "weak_contrast_max_de": 24.0,
+      "weak_contrast_max_edge": 60.0,
+      "rim_outside_margin_cm": 2.5,
+      "rim_outside_min_frac": 0.5,
+      "blank_sheet_min_overlap": 0.5,
+      "blank_sheet_max_de": 20.0
+    },
+    "splitter": {
+      "_basis": "DINOv2 크롭 2-군집 중심 코사인: 단일 비닐 0.92~0.97, 종이+비닐 0.88~0.93 → 0.975 이하만 후보. 조각 응집도: 단일 봉지 테두리 0.65~0.86 → 0.85. 잠재 검증 후 rest 31장 오분할 0건, 맞닿음 4건 모두 분할.",
+      "giant_min_area_px": 5500,
+      "giant_min_long_cm": 13.5,
+      "max_center_cos": 0.975,
+      "min_part_cm2": 10.0,
+      "min_part_coherence": 0.85,
+      "verify_min_part_prob": 0.3,
+      "carve_min_container_px": 4000,
+      "carve_min_remainder_px": 1500,
+      "carve_min_lab_diff": 18.0
+    },
+    "run_state_trust": {
+      "_basis": "run_real_round.py 활성 단계만 신뢰. 1판 실측 36.8s 대비 120s 초과는 오래된 상태로 간주.",
+      "active_phases": [
+        "starting",
+        "detect",
+        "placed",
+        "missed"
+      ],
+      "max_age_s": 120.0
+    }
   }
 }

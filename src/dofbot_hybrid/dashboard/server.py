@@ -47,6 +47,8 @@ from ..orchestrator import (
     select_candidates as _select_candidates,
 )
 from ..perception import DetectorFactory, SceneDetector
+from ..perception.ghost_filter import RunStateTrustPolicy
+from ..perception.tuning import dataclass_from_mapping, section as _tuning_section
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
 from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
 from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
@@ -195,6 +197,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return data
         return None
 
+    @staticmethod
+    def _run_state_policy(srv: DashboardHTTPServer) -> RunStateTrustPolicy:
+        policy = getattr(srv, "_run_state_policy", None)
+        if policy is None:
+            policy = dataclass_from_mapping(RunStateTrustPolicy, _tuning_section("run_state_trust"))
+            try:
+                srv._run_state_policy = policy  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        return policy
+
+    @staticmethod
+    def _arm_state_for_vision(srv: DashboardHTTPServer) -> Dict[str, Any]:
+        """비전 추론용 로봇 상태(관절각·busy). 오프라인이면 관절각 None(시각 보조 팔 마스크만 사용)."""
+        try:
+            robot = fetch_robot_state(srv.robot_base_url)
+        except Exception as exc:  # 상태 조회 실패가 비전 추론을 막으면 안 된다.
+            return {"online": False, "arm_joints_deg": None, "arm_busy": False, "error": str(exc)}
+        actual = robot.get("actual_deg")
+        joints: Optional[List[float]] = None
+        if (
+            robot.get("online")
+            and isinstance(actual, list)
+            and len(actual) >= 6
+            and all(v is not None for v in actual[:6])
+        ):
+            joints = [float(v) for v in actual[:6]]
+        return {"online": bool(robot.get("online")), "arm_joints_deg": joints, "arm_busy": bool(robot.get("busy", False))}
+
     def _vision_payload(self, srv: DashboardHTTPServer, *, force: bool = False) -> Dict[str, Any]:
         run_state = self._read_live_run_state()
         waiters_lock = getattr(srv, "_vision_waiters_lock", None)
@@ -266,10 +297,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             latent_mode=eff_latent_mode,
                             fast_only=fast_only_flag,
                         )
+                    arm_state = self._arm_state_for_vision(srv)
                     frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
-                    occ_sheets = set((run_state or {}).get("occupied_sheets") or ()) or None
+                    # 원인 A 차단: 활성 단계 + 신선한 실행 상태에서만 occupied_sheets를 신뢰한다(끝난 판·산포 중·오래된 상태 무시).
+                    policy = self._run_state_policy(srv)
+                    occ_trusted, occ_reason = policy.trust_reason(run_state)
+                    occ_sheets = policy.occupied_sheets(run_state) if occ_trusted else None
                     if isinstance(srv._detector, SceneDetector):
-                        batch = srv._detector.detect(frame, occupied_sheets=occ_sheets, fast_only=fast_only_flag)
+                        det_kwargs: Dict[str, Any] = dict(occupied_sheets=occ_sheets, fast_only=fast_only_flag)
+                        if getattr(srv._detector, "supports_arm_mask", False):
+                            det_kwargs["arm_joints_deg"] = arm_state["arm_joints_deg"]
+                            det_kwargs["arm_busy"] = arm_state["arm_busy"]
+                        batch = srv._detector.detect(frame, **det_kwargs)
                     else:
                         batch = srv._detector.detect_frame(frame)
                     bins = load_sheets_5cm().get("bins", {})
@@ -557,9 +596,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             or getattr(getattr(srv._detector, "detector", None), "latent_classifier", None) is not None
                         ),
                         "latent_notes": list(getattr(batch, "latent_notes", ()) or ()),
+                        "sheet_filter_notes": list(getattr(batch, "sheet_filter_notes", ()) or ()),
                         "objects": objects_out,
                         "decision": decision,
                         "run_state": run_state,
+                        "arm_busy": bool(arm_state["arm_busy"]),
+                        "arm_mask_mode": (
+                            ("fk+visual" if arm_state["arm_joints_deg"] is not None else "visual")
+                            if getattr(srv._detector, "supports_arm_mask", False)
+                            else "off"
+                        ),
+                        "occupied_sheets_used": sorted(occ_sheets) if occ_sheets else [],
+                        "occupied_sheets_trust": occ_reason,
                     }
                     srv._vision_cache = dict(payload)
                     srv._vision_ts = time.monotonic()

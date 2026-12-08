@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Set, Union, cast
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Union, cast
 
 import numpy as np
 
@@ -65,8 +65,11 @@ class YoloSceneDetector(SceneDetector):
         occupied_sheets: Optional[Set[str]] = None,
         use_state_judge: bool = True,
         fast_only: Optional[bool] = None,
+        arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
+        arm_busy: bool = False,
     ) -> DetectionBatch:
         del fast_only  # YOLO 경로는 단일 추론 경로만 사용한다.
+        del arm_joints_deg, arm_busy  # YOLO 경로는 팔 마스킹 미지원(기존 동작 유지).
         return self.detector.detect_frame(
             frame_bgr,
             occupied_sheets=occupied_sheets,
@@ -92,6 +95,8 @@ class YoloSceneDetector(SceneDetector):
 
 class OpenWorldSceneDetector(SceneDetector):
     """OpenWorld(YOLOE-26m-pf + MoGe-2 + SelfCalDINO + SAM 2.1) 어댑터."""
+
+    supports_arm_mask: bool = True
 
     def __init__(
         self,
@@ -149,16 +154,22 @@ class OpenWorldSceneDetector(SceneDetector):
         occupied_sheets: Optional[Set[str]] = None,
         use_state_judge: bool = True,
         fast_only: Optional[bool] = None,
+        arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
+        arm_busy: bool = False,
     ) -> DetectionBatch:
         del use_state_judge  # OpenWorld 경로에서는 YOLOE+MoGe+SelfCalDINO로 대체되며 state_judge는 미사용.
         effective_fast = self.default_fast_only if fast_only is None else bool(fast_only)
-        return self.backend.detect_batch(
-            frame_bgr,
+        kwargs: Dict[str, Any] = dict(
             latent_classifier=self.latent_classifier,
             latent_mode=self.latent_mode,
             fast_only=effective_fast,
             occupied_sheets=occupied_sheets,
         )
+        # 팔 인자는 주어졌을 때만 전달한다(구형 백엔드·테스트 대역의 기존 시그니처 호환).
+        if arm_joints_deg is not None or arm_busy:
+            kwargs["arm_joints_deg"] = arm_joints_deg
+            kwargs["arm_busy"] = bool(arm_busy)
+        return self.backend.detect_batch(frame_bgr, **kwargs)
 
     def close(self) -> None:
         close_surface_worker()

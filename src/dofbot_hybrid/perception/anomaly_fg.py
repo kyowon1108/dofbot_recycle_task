@@ -275,6 +275,7 @@ def compute_self_calibrated_anomaly_maps(
         "local_edge_map": local_edge_map,
         "lab_l_map": lab_cur[..., 0],
         "mat_l_median": l_med,
+        "patch_feats": feats,  # (21, 36, D) L2 정규화 DINOv2 패치 토큰(맞닿은 이종 물체 분할 판정용)
         "dino_ms": dino_ms,
         "lab_ms": lab_ms,
     }

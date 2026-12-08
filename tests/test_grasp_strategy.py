@@ -14,7 +14,7 @@ import numpy as np
 from dofbot_hybrid.depth_height import find_rim_point_from_height_map, fuse_height_cm
 from dofbot_hybrid.grasp_strategy import aligned_j5_candidates, load_external_strategies, select_grasp_strategy
 from dofbot_hybrid.hw_client import HardwareClient
-from dofbot_hybrid.kinematics import fk_frames, servo_to_real, solve_continuous_pitch
+from dofbot_hybrid.kinematics import OFFSETS_DEG, fk_frames, servo_to_real, solve_continuous_pitch
 from dofbot_hybrid.live_detector import analyze_cup_observation
 from dofbot_hybrid.orchestrator import PlanError, finger_gap_cm, load_orchestrator_settings, plan_pick, select_candidates
 from dofbot_hybrid.vision_bridge import DetectedObject
@@ -140,7 +140,20 @@ class TestGraspStrategy(unittest.TestCase):
         # 정렬 J5 후보(aligned 구간)를 dz 상향 뒤에도 끝까지 유지하고 drop/lift에도 -4° 점프 없이 동일 유지
         self.assertIn(round(plan.grasp.real_deg[4], 2), spec.j5_candidates[: spec.n_aligned_j5])
         self.assertAlmostEqual(plan.grasp.servo_deg[4], plan.drop.waypoints_servo[0][4], places=2)
-        self.assertAlmostEqual(plan.grasp.servo_deg[4], plan.drop.waypoints_servo[2][4], places=2)
+        # 2026-12-09 놓기 방위 최적화(drop_orientation): 놓기·후퇴 J5는 '선택된 놓기 J5'와 정확히 일치해야 하며(-4° 같은 잔떨림 금지),
+        # 집기 J5와 다르면 그 이유(집기 J5 유지 시 놓인 OBB 경계 침범 등)가 기록돼야 한다.
+        drop_j5_servo = round(float(plan.drop.drop_j5_real_deg) - float(OFFSETS_DEG[4]), 2)
+        self.assertAlmostEqual(plan.drop.waypoints_servo[2][4], drop_j5_servo, places=2)
+        self.assertAlmostEqual(plan.drop.waypoints_servo[3][4], drop_j5_servo, places=2)
+        if abs(plan.grasp.servo_deg[4] - drop_j5_servo) > 0.01:
+            from dofbot_hybrid.drop_orientation import DropOrientationOptimizer, HeldObjectFootprint
+
+            held = HeldObjectFootprint.from_detected(obj, grasp_servo_deg=plan.grasp.servo_deg)
+            opt = DropOrientationOptimizer(settings.profile)
+            keep = opt.evaluate(held, plan.drop.target_xy_cm, held.grasp_j5_real_deg)
+            chosen = opt.evaluate(held, plan.drop.target_xy_cm, float(plan.drop.drop_j5_real_deg))
+            self.assertTrue(chosen.inside)
+            self.assertFalse(keep.inside and keep.clearance_cm >= chosen.clearance_cm and keep.align_err_deg <= chosen.align_err_deg)
 
     def test_near_base_outward_lift_and_multi_plastic_adjacent_drop(self) -> None:
         settings = load_orchestrator_settings("conservative")

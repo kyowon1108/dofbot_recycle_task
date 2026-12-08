@@ -14,10 +14,16 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Any, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .config import get_arm_profile, load_arm_limits, load_sheets_5cm
+from .drop_orientation import (
+    DropOrientationChoice,
+    DropOrientationOptimizer,
+    HeldObjectFootprint,
+    sheet_yaw_from_config,
+)
 from .kinematics import (
     OFFSETS_DEG,
     TIP_CORR_CM,
@@ -46,6 +52,7 @@ WORKSPACE_ARC_CENTER_Y_CM: float = 4.8  # 작업 가능 반경 호 중심 Y 좌�
 PLACEMENT_CONSERVATIVE_MIN_J34_DEG: float = 1.2  # conservative 프로필 J3/J4 0° 경계 이탈(-0.3° 등) 방지 최소각(deg)
 WORKSPACE_ARC_RADIUS_CM: float = 23.5  # 작업 가능 반경 호 허용 반경(cm)
 DEFAULT_EXTRA_CARRY_HEIGHT_CM: float = 18.0  # 운반 중 이웃 회피를 위한 최상위 추가 통로 높이(cm)
+DROP_ORIENTATION_MAX_J5_TRIES: int = 4  # 놓기 방위 최적화 시 지점마다 IK를 시도할 상위 J5 후보 수(탐색 시간 상한)
 
 
 def gripper_open_deg(arm_cfg: Optional[Mapping[str, Any]] = None, *, profile: str = "conservative") -> float:
@@ -77,6 +84,8 @@ class DropPlan:
     waypoints_servo: Tuple[Tuple[float, ...], ...]  # (lift, carry_above, drop, retreat)
     gripper_open_deg: float = DEFAULT_GRIPPER_OPEN_DEG  # 놓기·후퇴에 쓴 집게 열림 각
     drop_open_servo: Tuple[float, ...] = ()  # drop 자세에서 J6만 열림 각으로 바꾼 자세(실패 시 빈 튜플)
+    drop_j5_real_deg: Optional[float] = None  # 놓기 자세 실제 J5각(방위 최적화 시 집기 J5와 다를 수 있음)
+    orientation: Optional[Mapping[str, Any]] = field(default=None, compare=False)  # 놓인 뒤 OBB 평가 요약
 
 
 def _polar_j1_candidate(
@@ -111,11 +120,16 @@ def plan_center_drop(
     drop_above_grasp_tip_cm: Optional[float] = None,
     open_deg: Optional[float] = None,
     sheet_centers_cm: Optional[Mapping[str, Tuple[float, float]]] = None,
+    held_footprint: Optional[HeldObjectFootprint] = None,
+    orientation_optimizer: Optional[DropOrientationOptimizer] = None,
 ) -> DropPlan:
     """집은 물체를 5cm 색종이 중심으로 옮겨 놓는 경유점 계획을 생성한다.
 
     `open_deg`를 생략하면 `gripper_open_deg()`(= `park_pose_deg[5]`, 기본 40.0)를 쓴다.
     `sheet_centers_cm`를 주면 해당 좌표를 우선 사용하고, 생략하면 `load_sheets_5cm()`를 읽는다.
+    `held_footprint`를 주면 `DropOrientationOptimizer`로 놓인 뒤 OBB(이웃 여유·경계·색종이 정렬·J5 회전량)를
+    평가해 놓기 J5를 고른다. `polar_j1`도 놓인 OBB가 이웃 충돌/경계 침범이면 건너뛴다.
+    생략하면 기존 동작(집기 J5 고정)과 동일하다.
     """
     open_j6 = gripper_open_deg(profile=profile) if open_deg is None else float(open_deg)
     cfg = load_sheets_5cm()
@@ -140,6 +154,24 @@ def plan_center_drop(
     j5_deg = float(real_grasp[4])
     j6_deg = float(grasp_servo_deg[5])
 
+    # 놓기 방위 최적화(선택): 지점별 상위 J5 후보 목록과 평가 결과
+    optimizer: Optional[DropOrientationOptimizer] = None
+    sheet_yaw = 0.0
+    if held_footprint is not None:
+        optimizer = orientation_optimizer or DropOrientationOptimizer(profile)
+        sheet_yaw = sheet_yaw_from_config(material, cfg)
+    choice_by_j5: Dict[Tuple[float, float, float], DropOrientationChoice] = {}
+
+    def _j5_options(px: float, py: float) -> List[float]:
+        if optimizer is None or held_footprint is None:
+            return [j5_deg]
+        ranked = optimizer.rank(held_footprint, (px, py), neighbors=neighbors, sheet_yaw_deg=sheet_yaw)
+        for c in ranked:
+            choice_by_j5[(round(px, 2), round(py, 2), round(c.j5_real_deg, 2))] = c
+        good = [c for c in ranked if optimizer.acceptable(c)]
+        pool = good if good else ranked
+        return [c.j5_real_deg for c in pool[:DROP_ORIENTATION_MAX_J5_TRIES]] or [j5_deg]
+
     def _drop_floor_ok(q_closed: Sequence[float]) -> bool:
         """닫힌 놓기 자세와 연 직후(open_j6) 자세 모두 서보 처짐 여유(`DROP_MIN_PAD_LOW_CM`) 이상인지 확인한다."""
         q_open = tuple(q_closed[:5]) + (open_j6,)
@@ -161,8 +193,9 @@ def plan_center_drop(
     grasp_r = math.hypot(grasp_x_cm, grasp_y_cm)
     target_r = math.hypot(cx, cy)
 
-    # 후보 놓기 자세 목록 구성: (method, xy, z_try, drop_servo)
-    drop_candidates: List[Tuple[str, Tuple[float, float], float, Tuple[float, ...]]] = []
+    # 후보 놓기 자세 목록 구성: (method, xy, z_try, drop_servo, drop_j5_real)
+    drop_candidates: List[Tuple[str, Tuple[float, float], float, Tuple[float, ...], float]] = []
+    orientation_notes: List[str] = []
 
     # 같은 재질 물체가 이미 색종이 중심에 놓여 있으면 중심 후보 대신 인접 안전 구역(다중 놓기)을 우선 탐색
     occupied_same_mat = any(
@@ -176,28 +209,43 @@ def plan_center_drop(
     if not occupied_same_mat:
         if abs(grasp_r - target_r) <= POLAR_RADIUS_MATCH_TOL_CM:
             polar_q = _polar_j1_candidate(grasp_servo_deg, cx, cy, drop_z_cm, offset)
-            if polar_q is not None and _drop_floor_ok(polar_q):
-                drop_candidates.append(("polar_j1", (cx, cy), drop_z_cm, polar_q))
+            polar_ok = polar_q is not None and _drop_floor_ok(polar_q)
+            if polar_ok and optimizer is not None and held_footprint is not None:
+                # J1만 돌리면 J5 실제각은 그대로 → 물체가 J1 회전만큼 같이 돈다. 놓인 OBB가 나쁘면 건너뛴다.
+                pc = optimizer.evaluate(held_footprint, (cx, cy), j5_deg, neighbors=neighbors, sheet_yaw_deg=sheet_yaw)
+                choice_by_j5[(round(cx, 2), round(cy, 2), round(j5_deg, 2))] = pc
+                if not optimizer.acceptable(pc):
+                    polar_ok = False
+                    orientation_notes.append(
+                        f"polar_j1 건너뜀: 여유 {pc.clearance_cm:.2f}cm, 경계 이탈 {pc.outside_cm:.2f}cm"
+                    )
+            if polar_ok and polar_q is not None:
+                drop_candidates.append(("polar_j1", (cx, cy), drop_z_cm, polar_q, j5_deg))
 
         for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
             z_try = round(drop_z_cm + dz_drop, 2)
+            found = False
             for px, py in xy_candidates:
-                sol = solve_continuous_pitch(
-                    px,
-                    py,
-                    z_try,
-                    profile=profile,
-                    preferred_mode="auto",
-                    j5_deg=j5_deg,
-                    gripper_deg=j6_deg,
-                    pitch_candidates=tilts,
-                    min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
-                    min_servo_j34_deg=min_j34,
-                    preferred_tilt_deg=grasp_tilt,
-                    also_check_open_deg=open_j6,
-                )
-                if sol is not None and _drop_floor_ok(sol.servo_deg):
-                    drop_candidates.append(("center_continuous_ik", (px, py), z_try, sol.servo_deg))
+                for j5_try in _j5_options(px, py):
+                    sol = solve_continuous_pitch(
+                        px,
+                        py,
+                        z_try,
+                        profile=profile,
+                        preferred_mode="auto",
+                        j5_deg=j5_try,
+                        gripper_deg=j6_deg,
+                        pitch_candidates=tilts,
+                        min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
+                        min_servo_j34_deg=min_j34,
+                        preferred_tilt_deg=grasp_tilt,
+                        also_check_open_deg=open_j6,
+                    )
+                    if sol is not None and _drop_floor_ok(sol.servo_deg):
+                        drop_candidates.append(("center_continuous_ik", (px, py), z_try, sol.servo_deg, j5_try))
+                        found = True
+                        break
+                if found:
                     break
     else:
         prof = get_arm_profile(profile)
@@ -221,22 +269,24 @@ def plan_center_drop(
         for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
             z_try = round(drop_z_cm + dz_drop, 2)
             for px, py in adj_pts_selected:
-                sol = solve_continuous_pitch(
-                    px,
-                    py,
-                    z_try,
-                    profile=profile,
-                    preferred_mode="auto",
-                    j5_deg=j5_deg,
-                    gripper_deg=j6_deg,
-                    pitch_candidates=tilts,
-                    min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
-                    min_servo_j34_deg=min_j34,
-                    preferred_tilt_deg=grasp_tilt,
-                    also_check_open_deg=open_j6,
-                )
-                if sol is not None and _drop_floor_ok(sol.servo_deg):
-                    drop_candidates.append(("adjacent_occupied_sheet", (px, py), z_try, sol.servo_deg))
+                for j5_try in _j5_options(px, py):
+                    sol = solve_continuous_pitch(
+                        px,
+                        py,
+                        z_try,
+                        profile=profile,
+                        preferred_mode="auto",
+                        j5_deg=j5_try,
+                        gripper_deg=j6_deg,
+                        pitch_candidates=tilts,
+                        min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
+                        min_servo_j34_deg=min_j34,
+                        preferred_tilt_deg=grasp_tilt,
+                        also_check_open_deg=open_j6,
+                    )
+                    if sol is not None and _drop_floor_ok(sol.servo_deg):
+                        drop_candidates.append(("adjacent_occupied_sheet", (px, py), z_try, sol.servo_deg, j5_try))
+                        break
 
     if not drop_candidates:
         return DropPlan(False, material, "none", "놓기 IK 해 없음", (cx, cy), drop_z_cm, 0.0, (), open_j6)
@@ -247,7 +297,7 @@ def plan_center_drop(
     last_err = "운반 경로 안전 검사 실패"
     prof_reach_max = float(get_arm_profile(profile)["reach_max_cm"])
 
-    for method, (tx, ty), z_try, drop_q in drop_candidates:
+    for method, (tx, ty), z_try, drop_q, drop_j5 in drop_candidates:
         for ch in carry_heights:
             if ch <= z_try + 2.0:
                 continue
@@ -290,7 +340,7 @@ def plan_center_drop(
                 ch,
                 profile=profile,
                 preferred_mode="auto",
-                j5_deg=j5_deg,
+                j5_deg=drop_j5,  # 운반 구간(lift→above)에서 놓기 J5로 미리 돌린다
                 gripper_deg=j6_deg,
                 min_servo_j34_deg=min_j34,
                 preferred_tilt_deg=grasp_tilt,
@@ -317,6 +367,13 @@ def plan_center_drop(
                     last_err = rep.reason
                     break
             if ok:
+                orient: Optional[Dict[str, Any]] = None
+                chosen = choice_by_j5.get((round(tx, 2), round(ty, 2), round(drop_j5, 2)))
+                if chosen is not None:
+                    orient = chosen.as_dict()
+                    orient["grasp_j5_real_deg"] = round(j5_deg, 2)
+                    orient["rel_yaw_deg"] = round(held_footprint.rel_yaw_deg, 1) if held_footprint is not None else None
+                    orient["notes"] = list(orientation_notes)
                 return DropPlan(
                     ok=True,
                     material=material,
@@ -328,6 +385,8 @@ def plan_center_drop(
                     waypoints_servo=(lift_sol.servo_deg, above_sol.servo_deg, tuple(drop_q), retreat_q),
                     gripper_open_deg=open_j6,
                     drop_open_servo=drop_open_q,
+                    drop_j5_real_deg=round(float(drop_j5), 2),
+                    orientation=orient,
                 )
 
     return DropPlan(False, material, "none", last_err, (cx, cy), drop_z_cm, 0.0, (), open_j6)
