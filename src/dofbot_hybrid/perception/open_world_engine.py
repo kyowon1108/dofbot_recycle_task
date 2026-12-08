@@ -358,7 +358,7 @@ class OpenWorldTabletopBackend:
                                 rem_clean, height_map if scene_depth_valid else None, k_erode
                             )
                             h_diff = abs((h90 or 0.0) - (h_rem or 0.0)) if (h90 is not None and h_rem is not None) else 0.0
-                            if lab_diff >= 10.0 or h_diff >= 0.55:
+                            if lab_diff >= 22.0 or h_diff >= 1.5:
                                 cand_items[k_idx] = (rem_clean, ksrc, kconf)
                                 break
                     skip_dup = True
@@ -507,26 +507,10 @@ class OpenWorldTabletopBackend:
                 inst, height_map if scene_depth_valid else None, k_erode
             )
 
-            cnts, _ = cv2.findContours(inst.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if not cnts:
+            poly_box = self._mask_to_fisheye_poly_and_box(inst, h_img, w_img)
+            if poly_box is None:
                 continue
-            cnt = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
-            if len(cnt) < 3:
-                continue
-            perim = float(cv2.arcLength(cnt.reshape(-1, 1, 2).astype(np.float32), True))
-            approx = cv2.approxPolyDP(
-                cnt.reshape(-1, 1, 2).astype(np.float32), max(1.5, 0.008 * perim), True
-            ).reshape(-1, 2)
-            if len(approx) < 3:
-                approx = cnt
-
-            fish_poly = self.projector.nadir_poly_to_fisheye_px(approx, z_cm=0.0)
-            x1 = max(0, int(math.floor(float(fish_poly[:, 0].min()))) - 4)
-            y1 = max(0, int(math.floor(float(fish_poly[:, 1].min()))) - 4)
-            x2 = min(w_img, int(math.ceil(float(fish_poly[:, 0].max()))) + 4)
-            y2 = min(h_img, int(math.ceil(float(fish_poly[:, 1].max()))) + 4)
-            if x2 - x1 < 4 or y2 - y1 < 4:
-                continue
+            box_xyxy, mask_px_list = poly_box
 
             if src.startswith("yoloe_pf"):
                 cue = src
@@ -537,8 +521,8 @@ class OpenWorldTabletopBackend:
             proposals.append(
                 Proposal(
                     track_id=tid,
-                    box_xyxy=(x1, y1, x2, y2),
-                    mask_px=[[round(float(px), 1), round(float(py), 1)] for px, py in fish_poly],
+                    box_xyxy=box_xyxy,
+                    mask_px=mask_px_list,
                     mask_nadir=inst,
                     cue_source=cue,
                     confidence=conf,
@@ -573,6 +557,121 @@ class OpenWorldTabletopBackend:
             },
         }
 
+    def _mask_to_fisheye_poly_and_box(
+        self,
+        inst: np.ndarray,
+        h_img: int,
+        w_img: int,
+    ) -> Optional[Tuple[Tuple[int, int, int, int], List[List[float]]]]:
+        """Virtual Nadir 이진 마스크를 어안 윤곽선 다각형과 bbox로 역투영한다."""
+        cnts, _ = cv2.findContours(inst.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            return None
+        cnt = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+        if len(cnt) < 3:
+            return None
+        perim = float(cv2.arcLength(cnt.reshape(-1, 1, 2).astype(np.float32), True))
+        approx = cv2.approxPolyDP(
+            cnt.reshape(-1, 1, 2).astype(np.float32), max(1.5, 0.008 * perim), True
+        ).reshape(-1, 2)
+        if len(approx) < 3:
+            approx = cnt
+
+        fish_poly = self.projector.nadir_poly_to_fisheye_px(approx, z_cm=0.0)
+        x1 = max(0, int(math.floor(float(fish_poly[:, 0].min()))) - 4)
+        y1 = max(0, int(math.floor(float(fish_poly[:, 1].min()))) - 4)
+        x2 = min(w_img, int(math.ceil(float(fish_poly[:, 0].max()))) + 4)
+        y2 = min(h_img, int(math.ceil(float(fish_poly[:, 1].max()))) + 4)
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return None
+        mask_px = [[round(float(px), 1), round(float(py), 1)] for px, py in fish_poly]
+        return (x1, y1, x2, y2), mask_px
+
+    def _merge_touching_vinyl_proposals(
+        self,
+        classified: List[Tuple[Proposal, str, float, Any]],
+        frame_shape: Tuple[int, int],
+        *,
+        max_combined_area_px: int = 22000,
+    ) -> List[Tuple[Proposal, str, float, Any]]:
+        """인접·맞닿은 비닐 조각(`vinyl` & `not is_ood`)을 단일 비닐 제안으로 병합한다."""
+        n = len(classified)
+        if n <= 1:
+            return classified
+        h_img, w_img = int(frame_shape[0]), int(frame_shape[1])
+        dil_k = np.ones((9, 9), dtype=np.uint8)
+        is_vinyl = [
+            (mat == "vinyl" and lat is not None and not bool(getattr(lat, "is_ood", False)))
+            for _p, mat, _mc, lat in classified
+        ]
+        dilated: List[Optional[np.ndarray]] = [
+            cv2.dilate(p.mask_nadir.astype(np.uint8), dil_k) > 0 if (is_vinyl[i] and p.mask_nadir.size > 0) else None
+            for i, (p, _m, _mc, _l) in enumerate(classified)
+        ]
+
+        parent = list(range(n))
+
+        def _find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for i in range(n):
+            if not is_vinyl[i] or dilated[i] is None:
+                continue
+            for j in range(i + 1, n):
+                if not is_vinyl[j] or dilated[j] is None:
+                    continue
+                ri, rj = _find(i), _find(j)
+                if ri == rj:
+                    continue
+                if bool((dilated[i] & dilated[j]).any()):
+                    area_sum = sum(classified[k][0].nadir_area_px for k in range(n) if _find(k) in (ri, rj))
+                    if area_sum <= max_combined_area_px:
+                        parent[rj] = ri
+
+        groups: Dict[int, List[int]] = {}
+        for idx in range(n):
+            groups.setdefault(_find(idx), []).append(idx)
+
+        merged_out: List[Tuple[Proposal, str, float, Any]] = []
+        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        for _root, idxs in groups.items():
+            if len(idxs) == 1:
+                merged_out.append(classified[idxs[0]])
+                continue
+            items = [classified[k] for k in idxs]
+            merged_nadir = np.zeros_like(items[0][0].mask_nadir, dtype=bool)
+            for p_k, _m, _mc, _l in items:
+                merged_nadir |= p_k.mask_nadir
+            bridged = cv2.morphologyEx(merged_nadir.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
+            poly_box = self._mask_to_fisheye_poly_and_box(bridged, h_img, w_img)
+            if poly_box is None:
+                poly_box = (items[0][0].box_xyxy, items[0][0].mask_px)
+            box_xyxy, mask_px_list = poly_box
+            hs90 = [float(p_k.height_p90_cm) for p_k, _m, _mc, _l in items if p_k.height_p90_cm is not None]
+            hs50 = [float(p_k.height_p50_cm) for p_k, _m, _mc, _l in items if p_k.height_p50_cm is not None]
+            best_item = max(items, key=lambda it: it[2])
+            base_p = items[0][0]
+            merged_p = Proposal(
+                track_id=base_p.track_id,
+                box_xyxy=box_xyxy,
+                mask_px=mask_px_list,
+                mask_nadir=bridged,
+                cue_source=base_p.cue_source,
+                confidence=round(max(float(p_k.confidence) for p_k, _m, _mc, _l in items), 4),
+                raw_material=base_p.raw_material,
+                height_p90_cm=round(max(hs90), 2) if hs90 else None,
+                height_p50_cm=round(max(hs50), 2) if hs50 else None,
+                mat_mae_cm=base_p.mat_mae_cm,
+                valid_depth=any(bool(p_k.valid_depth) for p_k, _m, _mc, _l in items),
+                dino_peak=max(float(p_k.dino_peak) for p_k, _m, _mc, _l in items),
+                nadir_area_px=int(merged_nadir.sum()),
+            )
+            merged_out.append((merged_p, "vinyl", round(max(it[2] for it in items), 4), best_item[3]))
+        return merged_out
+
     def _evaluate_scene(
         self,
         frame_bgr: np.ndarray,
@@ -582,17 +681,9 @@ class OpenWorldTabletopBackend:
         mask_latent_crop: bool = False,
         occupied_sheets: Optional[Set[str]] = None,
     ) -> Tuple[DetectionBatch, Dict[str, Any]]:
-        """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> 공통 DetectionBatch 생성."""
+        """전단 Proposal -> P0/P1 재질·OOD·맞닿은 비닐 병합·자세·시차 보정 -> 공통 DetectionBatch 생성."""
         proposals, debug = self.propose(frame_bgr, fast_only=fast_only, occupied_sheets=occupied_sheets)
-        objects: List[DetectedObject] = []
-        boxes_px: Dict[int, Tuple[int, int, int, int]] = {}
-        crops_bgr: Dict[int, np.ndarray] = {}
-        masks_px: Dict[int, List[List[float]]] = {}
-        footprints_cm: Dict[int, List[List[float]]] = {}
-        cup_observations: Dict[int, Any] = {}
-        grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
-        latent_results: Dict[int, Any] = {}
-
+        classified: List[Tuple[Proposal, str, float, Any]] = []
         for p in proposals:
             x1, y1, x2, y2 = p.box_xyxy
             crop_bgr = frame_bgr[y1:y2, x1:x2].copy()
@@ -606,7 +697,6 @@ class OpenWorldTabletopBackend:
             if latent_classifier is not None:
                 lcrop = mask_crop_with_polygon(crop_bgr, mask_in_crop, dilate_px=2, pad_val=114) if mask_latent_crop else crop_bgr
                 lat_res = latent_classifier.classify(lcrop)
-                latent_results[p.track_id] = lat_res
                 p_targets = [float(lat_res.probs_mat.get(k, 0.0)) for k in ("paper", "vinyl", "plastic")]
                 max_target_prob = max(p_targets) if p_targets else 0.0
                 if not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
@@ -616,6 +706,25 @@ class OpenWorldTabletopBackend:
                     # 존재 신뢰도 vs 재질 신뢰도 분리: OOD/other는 항상 낮은 재질 신뢰도로 내려 VLM 에스컬레이션 보장
                     mat = "other"
                     mat_conf = round(min(0.35, max_target_prob), 4)
+            classified.append((p, mat, mat_conf, lat_res))
+
+        classified = self._merge_touching_vinyl_proposals(classified, frame_bgr.shape[:2])
+
+        objects: List[DetectedObject] = []
+        boxes_px: Dict[int, Tuple[int, int, int, int]] = {}
+        crops_bgr: Dict[int, np.ndarray] = {}
+        masks_px: Dict[int, List[List[float]]] = {}
+        footprints_cm: Dict[int, List[List[float]]] = {}
+        cup_observations: Dict[int, Any] = {}
+        grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
+        latent_results: Dict[int, Any] = {}
+
+        for p, mat, mat_conf, lat_res in classified:
+            if lat_res is not None:
+                latent_results[p.track_id] = lat_res
+            x1, y1, x2, y2 = p.box_xyxy
+            crop_bgr = frame_bgr[y1:y2, x1:x2].copy()
+            poly_arr = np.asarray(p.mask_px, dtype=float)
 
             init_z = 2.0 if mat in ("paper", "other") else (1.2 if mat == "vinyl" else 2.25)
             rob_init = self.projector.nadir_pts_to_robot_xy(

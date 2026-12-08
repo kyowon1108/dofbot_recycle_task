@@ -61,12 +61,18 @@ class SceneScatterer:
         robot_url: str,
         only_material: Optional[str] = None,
         vinyl_xy: Optional[Tuple[float, float]] = None,
+        plastic_xy: Optional[Tuple[float, float]] = None,
+        paper_xy: Optional[Tuple[float, float]] = None,
     ) -> None:
         self.detector = detector
         self.orig_sheet_centers: Dict[str, Tuple[float, float]] = dict(settings.sheet_centers_cm)
         targets = dict(SCATTER_TARGETS_CM)
         if vinyl_xy is not None:
             targets["vinyl"] = (float(vinyl_xy[0]), float(vinyl_xy[1]))
+        if plastic_xy is not None:
+            targets["plastic"] = (float(plastic_xy[0]), float(plastic_xy[1]))
+        if paper_xy is not None:
+            targets["paper"] = (float(paper_xy[0]), float(paper_xy[1]))
         self.only_material = only_material
         self.cam_url = cam_url
         self.robot_url = robot_url
@@ -233,6 +239,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--robot-url", default="http://127.0.0.1:5560")
     ap.add_argument("--only", choices=("paper", "vinyl", "plastic"), default=None, help="특정 재질 1개만 분산 이동")
     ap.add_argument("--vinyl-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="비닐 목표 분산 좌표(cm)")
+    ap.add_argument("--plastic-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="플라스틱 목표 분산 좌표(cm)")
+    ap.add_argument("--paper-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="종이 목표 분산 좌표(cm)")
     ap.add_argument(
         "--proposal-backend",
         choices=PROPOSAL_BACKENDS,
@@ -277,6 +285,8 @@ def main() -> int:
         robot_url=args.robot_url,
         only_material=args.only,
         vinyl_xy=tuple(args.vinyl_xy) if args.vinyl_xy is not None else None,
+        plastic_xy=tuple(args.plastic_xy) if args.plastic_xy is not None else None,
+        paper_xy=tuple(args.paper_xy) if args.paper_xy is not None else None,
     )
     summary = scatterer.run(snapshot_out=args.snapshot_out)
     print(json.dumps(summary, ensure_ascii=False, indent=2))

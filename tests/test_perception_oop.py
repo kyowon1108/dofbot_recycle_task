@@ -259,3 +259,33 @@ def test_scatter_scene_defaults_to_open_world_and_allows_yolo_override() -> None
     ss = _load_script_module("scripts/scatter_scene.py", "scatter_oop_test")
     assert ss._parse_args(["--approved"]).proposal_backend == "open_world"
     assert ss._parse_args(["--approved", "--proposal-backend", "yolo"]).proposal_backend == "yolo"
+
+
+def test_merge_touching_vinyl_proposals_merges_vinyl_but_preserves_distinct_materials() -> None:
+    from dofbot_hybrid.perception import NADIR_H, NADIR_W, OpenWorldTabletopBackend, Proposal, VirtualNadirProjector
+
+    backend = OpenWorldTabletopBackend.__new__(OpenWorldTabletopBackend)
+    backend.projector = VirtualNadirProjector()
+
+    m1 = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    m2 = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    m3 = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    m1[140:210, 180:250] = True
+    m2[140:210, 252:320] = True  # m1과 2px 간격(9x9 dilate 겹침) -> 동일 비닐 병합 대상
+    m3[140:210, 322:390] = True  # m2와 2px 간격이지만 paper -> 비병합
+
+    p1 = Proposal(1, (100, 100, 200, 200), [[100, 100], [200, 100], [200, 200], [100, 200]], m1, "yoloe_pf", 0.65, "other", height_p90_cm=1.8, height_p50_cm=1.2, mat_mae_cm=0.1, valid_depth=True, dino_peak=0.3, nadir_area_px=int(m1.sum()))
+    p2 = Proposal(2, (200, 100, 300, 200), [[200, 100], [300, 100], [300, 200], [200, 200]], m2, "yoloe_pf", 0.55, "other", height_p90_cm=2.2, height_p50_cm=1.5, mat_mae_cm=0.1, valid_depth=True, dino_peak=0.3, nadir_area_px=int(m2.sum()))
+    p3 = Proposal(3, (300, 100, 400, 200), [[300, 100], [400, 100], [400, 200], [300, 200]], m3, "yoloe_pf", 0.70, "other", height_p90_cm=2.5, height_p50_cm=1.8, mat_mae_cm=0.1, valid_depth=True, dino_peak=0.3, nadir_area_px=int(m3.sum()))
+
+    lat_vinyl = SimpleNamespace(is_ood=False)
+    lat_paper = SimpleNamespace(is_ood=False)
+    out = backend._merge_touching_vinyl_proposals(
+        [(p1, "vinyl", 0.85, lat_vinyl), (p2, "vinyl", 0.90, lat_vinyl), (p3, "paper", 0.88, lat_paper)],
+        (972, 1296),
+    )
+    assert len(out) == 2
+    assert [it[1] for it in out] == ["vinyl", "paper"]
+    assert out[0][0].nadir_area_px == int(m1.sum() + m2.sum())
+    assert out[0][0].height_p90_cm == 2.2
+
