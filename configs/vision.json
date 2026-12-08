@@ -1,4 +1,5 @@
 {
+  "proposal_backend": "open_world",
   "vlm_yolo_conf_threshold": 0.55,
   "vlm_model_directory": "qwen2.5-vl-3b-instruct",
   "vlm_policy": "legacy",
@@ -7,7 +8,7 @@
   "qwen3_mlx": {
     "python": "/Users/kapr/.venvs/dofbot_mlx_vlm/bin/python",
     "model_directory": "qwen3-vl-8b-instruct-mlx-8bit",
-    "prompt": "MATERIAL_PROMPT",
+    "prompt": "OPEN_WORLD_JSON_PROMPT",
     "verify_film": false,
     "max_new_tokens": 12,
     "load_timeout_s": 180,

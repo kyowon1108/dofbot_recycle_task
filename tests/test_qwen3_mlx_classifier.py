@@ -261,7 +261,7 @@ def test_settings_from_vision_config_resolve_model_under_models_dir() -> None:
     settings = load_qwen3_mlx_settings()
 
     assert settings.model_dir.parent == MODELS_DIR
-    assert settings.prompt_name in ("MATERIAL_PROMPT", "MATERIAL_LABEL_PROMPT")
+    assert settings.prompt_name in ("MATERIAL_PROMPT", "MATERIAL_LABEL_PROMPT", "OPEN_WORLD_JSON_PROMPT")
     assert settings.load_timeout_s > 0 and settings.request_timeout_s > 0
 
 

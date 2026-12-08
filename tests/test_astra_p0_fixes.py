@@ -166,22 +166,28 @@ class TestAstraP0Fixes(unittest.TestCase):
 
     def test_parse_args_open_world_backend_and_vlm_prompt(self) -> None:
         args_default = _RRR._parse_args(["--approved"])
-        self.assertEqual(args_default.proposal_backend, "yolo")
+        self.assertEqual(args_default.proposal_backend, "open_world")
         self.assertFalse(args_default.open_world_fast)
+        self.assertTrue(args_default.allow_rim_pinch)
+        self.assertTrue(args_default.allow_reposition)
 
-        args_ow = _RRR._parse_args(
+        args_yolo = _RRR._parse_args(
             [
                 "--approved",
                 "--proposal-backend",
-                "open_world",
+                "yolo",
                 "--open-world-fast",
+                "--no-allow-rim-pinch",
+                "--no-allow-reposition",
                 "--vlm-prompt",
-                "OPEN_WORLD_JSON_PROMPT",
+                "MATERIAL_PROMPT",
             ]
         )
-        self.assertEqual(args_ow.proposal_backend, "open_world")
-        self.assertTrue(args_ow.open_world_fast)
-        self.assertEqual(args_ow.vlm_prompt, "OPEN_WORLD_JSON_PROMPT")
+        self.assertEqual(args_yolo.proposal_backend, "yolo")
+        self.assertTrue(args_yolo.open_world_fast)
+        self.assertFalse(args_yolo.allow_rim_pinch)
+        self.assertFalse(args_yolo.allow_reposition)
+        self.assertEqual(args_yolo.vlm_prompt, "MATERIAL_PROMPT")
 
     def test_evaluate_after_pick_accepts_low_conf_open_world_object_at_drop(self) -> None:
         from types import SimpleNamespace

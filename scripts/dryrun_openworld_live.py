@@ -12,12 +12,10 @@
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import os
 import pickle
 import subprocess
-import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -35,6 +33,7 @@ from dofbot_hybrid.latent_classifier import build_latent_classifier
 from dofbot_hybrid.live_detector import DetectionBatch, LiveRibbonDetector
 from dofbot_hybrid.orch_settings import finger_gap_cm
 from dofbot_hybrid.orchestrator import load_orchestrator_settings
+from dofbot_hybrid.perception import OpenWorldTabletopBackend
 from dofbot_hybrid.plan_types import PlanError, RepositionRequired
 from dofbot_hybrid.qwen3_mlx_classifier import PROMPTS, Qwen3MLXClassifier
 from dofbot_hybrid.qwen_material_classifier import make_two_panel_crop
@@ -231,12 +230,8 @@ def main() -> int:
     rss_after_latent = _process_rss_tree_mb()
 
     # 2) OpenWorld backend (YOLOE-26m-seg-pf + MoGe-2 + DINOv2-s14 + SAM 2.1 Tiny)
-    exp_dir = str(PACKAGE_ROOT / "experiments")
-    if exp_dir not in sys.path:
-        sys.path.insert(0, exp_dir)
-    ow_mod = importlib.import_module("20261208_open_world_engine.open_world_engine")
     t_ow0 = time.perf_counter()
-    ow_backend = ow_mod.OpenWorldTabletopBackend(
+    ow_backend = OpenWorldTabletopBackend(
         use_yoloe=True,
         use_sam_refine=True,
         use_self_cal_anomaly=True,

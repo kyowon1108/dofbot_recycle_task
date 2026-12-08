@@ -1,0 +1,728 @@
+"""DOFBOT-Native Open-World YOLO 대체 전단 엔진 (`Virtual Nadir` + `MoGe-2` + `AnomalyDINO` + `Watershed`)."""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
+
+import cv2
+import numpy as np
+
+from dofbot_hybrid.depth_height import (
+    correct_box_sidewall_geometry,
+    fuse_cylinder_posture_log_odds,
+    fuse_height_cm,
+)
+from dofbot_hybrid.grasp_strategy import analyze_cup_observation
+from dofbot_hybrid.live_detector import (
+    CUP_UPRIGHT_HEIGHT_CM,
+    CUP_UPRIGHT_MIN_WIDTH_CM,
+    CUP_UPRIGHT_PROJ_PLANE_RATIO,
+    YAKULT_MAX_WIDTH_CM,
+    YAKULT_STANDING_HEIGHT_CM,
+    DetectionBatch,
+    LiveRibbonDetector,
+    _choose_grasp_center,
+    _rect_geometry,
+    estimate_height_and_posture,
+    mask_crop_with_polygon,
+)
+from dofbot_hybrid.vision_bridge import DetectedObject
+
+from .anomaly_fg import (
+    NominalMatReferenceBank,
+    compute_anomaly_maps,
+    compute_self_calibrated_anomaly_maps,
+    load_dinov2_vits14_patch_extractor,
+)
+from .moge_surface import infer_nadir_surface
+from .nadir_geometry import NADIR_H, NADIR_W, VirtualNadirProjector
+from .yoloe_sam_backend import Sam2Refiner, YoloePromptFreeProposer
+
+
+@dataclass
+class Proposal:
+    """전단 물체 제안 (어안 마스크 + 기하/이상 단서 메타)."""
+
+    track_id: int
+    box_xyxy: Tuple[int, int, int, int]
+    mask_px: List[List[float]]
+    mask_nadir: np.ndarray
+    cue_source: str
+    confidence: float
+    raw_material: str = "other"
+    height_p90_cm: Optional[float] = None
+    height_p50_cm: Optional[float] = None
+    mat_mae_cm: Optional[float] = None
+    valid_depth: bool = False
+    dino_peak: float = 0.0
+    nadir_area_px: int = 0
+
+
+class ProposalBackend(Protocol):
+    def propose(self, frame_bgr: np.ndarray, *, fast_only: bool = False) -> Tuple[List[Proposal], Dict[str, Any]]:
+        ...
+
+
+class YoloV10Backend:
+    """기존 `seg26m_v10_best.pt`를 A/B 비교용 `ProposalBackend` 인터페이스로 감싸는 읽기 전용 어댑터."""
+
+    def __init__(self, detector: Optional[LiveRibbonDetector] = None) -> None:
+        self.detector = detector or LiveRibbonDetector(latent_mode="off")
+
+    def propose(self, frame_bgr: np.ndarray, *, fast_only: bool = False) -> Tuple[List[Proposal], Dict[str, Any]]:
+        t0 = time.perf_counter()
+        batch = self.detector.detect_frame(frame_bgr, use_state_judge=False)
+        proposals: List[Proposal] = []
+        for o in batch.objects:
+            box = batch.boxes_px.get(o.track_id, (0, 0, 1, 1))
+            poly = batch.masks_px.get(o.track_id, [])
+            proposals.append(
+                Proposal(
+                    track_id=o.track_id,
+                    box_xyxy=box,
+                    mask_px=poly,
+                    mask_nadir=np.empty((0, 0), dtype=bool),
+                    cue_source="yolo_v10",
+                    confidence=o.confidence,
+                    raw_material=o.material,
+                )
+            )
+        return proposals, {"latency_ms": round((time.perf_counter() - t0) * 1000.0, 2), "batch": batch}
+
+
+def _split_touching_component(
+    comp_mask: np.ndarray,
+    height_map: Optional[np.ndarray],
+    dino_boundary: Optional[np.ndarray],
+    *,
+    min_peak_dist_px: int = 44,
+    min_split_area_px: int = 2600,
+) -> List[np.ndarray]:
+    """거리 변환 + 높이 피크 마커 Watershed로 맞닿은 두 물체를 분리한다."""
+    area = int(comp_mask.sum())
+    if area < min_split_area_px:
+        return [comp_mask]
+
+    comp_u8 = comp_mask.astype(np.uint8)
+    dist = cv2.distanceTransform(comp_u8, cv2.DIST_L2, 5)
+    score_map = dist / max(1.0, float(dist.max()))
+    if height_map is not None:
+        h_pos = np.clip(height_map, 0.0, 12.0) / 8.0
+        # DINOv2 패치 경계에서는 피크 점수를 눌러 다중 봉우리 분리를 강화한다.
+        score_map = 0.65 * score_map + 0.35 * h_pos
+    if dino_boundary is not None:
+        score_map = score_map * np.clip(1.0 - 0.55 * dino_boundary, 0.3, 1.0)
+    score_smooth = cv2.GaussianBlur(score_map.astype(np.float32), (9, 9), 0.0)
+
+    k_nms = 2 * int(min_peak_dist_px // 2) + 1
+    local_max = score_smooth >= cv2.dilate(score_smooth, np.ones((k_nms, k_nms), np.float32)) - 1e-6
+    peaks = local_max & comp_mask & (dist >= 10.0) & (score_smooth >= 0.40)
+    # 1px 동률 고원이 생기지 않도록 작은 원으로 팽창해 인접 피크를 하나의 시드로 합친다.
+    peaks_u8 = cv2.dilate(peaks.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    n_peaks, peak_lbls = cv2.connectedComponents(peaks_u8)
+    if n_peaks <= 2:  # 배경 + 1개 피크 -> 분할 불필요
+        return [comp_mask]
+
+    # Watershed 입력용 3채널 에너지 영상 구성
+    ys, xs = np.where(comp_mask)
+    y0, y1 = max(0, int(ys.min()) - 4), min(comp_u8.shape[0], int(ys.max()) + 5)
+    x0, x1 = max(0, int(xs.min()) - 4), min(comp_u8.shape[1], int(xs.max()) + 5)
+    sub_mask = comp_u8[y0:y1, x0:x1]
+    sub_dist = dist[y0:y1, x0:x1]
+    norm_u8 = np.clip(255.0 * (1.0 - sub_dist / max(1.0, float(sub_dist.max()))), 0, 255).astype(np.uint8)
+    ws_img = cv2.cvtColor(norm_u8, cv2.COLOR_GRAY2BGR)
+
+    markers = np.zeros_like(sub_mask, dtype=np.int32)
+    markers[sub_mask == 0] = 1  # 확정 배경
+    for pid in range(1, n_peaks):
+        pm = peak_lbls[y0:y1, x0:x1] == pid
+        if pm.any():
+            markers[pm] = pid + 1
+    cv2.watershed(ws_img, markers)
+
+    out_masks: List[np.ndarray] = []
+    for pid in range(1, n_peaks):
+        part_sub = (markers == (pid + 1)) & (sub_mask > 0)
+        if int(part_sub.sum()) >= 160:
+            full = np.zeros_like(comp_mask, dtype=bool)
+            full[y0:y1, x0:x1] = part_sub
+            out_masks.append(full)
+    return out_masks if len(out_masks) >= 2 else [comp_mask]
+
+
+class OpenWorldTabletopBackend:
+    """Virtual Nadir + YOLOE-26m-pf + MoGe-2 + 자가보정 AnomalyDINO + 조건부 SAM 2.1 Tiny 오픈월드 전단 엔진."""
+
+    def __init__(
+        self,
+        ref_bank: Optional[NominalMatReferenceBank] = None,
+        *,
+        projector: Optional[VirtualNadirProjector] = None,
+        use_yoloe: bool = True,
+        use_sam_refine: bool = True,
+        use_self_cal_anomaly: bool = True,
+        yoloe_proposer: Optional[YoloePromptFreeProposer] = None,
+        sam_refiner: Optional[Sam2Refiner] = None,
+        tau_dino_fg: float = 0.165,
+        tau_dino_tight: float = 0.135,
+        tau_lab: float = 16.0,
+        tau_edge: float = 18.0,
+        min_geo_height_cm: float = 0.70,
+        tau_sheet_occ: float = 0.24,
+        min_area_nadir_px: int = 200,
+    ) -> None:
+        self.projector = projector or VirtualNadirProjector()
+        self.ref_bank = ref_bank
+        self.vit, self.device = load_dinov2_vits14_patch_extractor()
+        self.use_yoloe = bool(use_yoloe)
+        self.use_sam_refine = bool(use_sam_refine)
+        self.use_self_cal_anomaly = bool(use_self_cal_anomaly)
+        self.yoloe = yoloe_proposer if yoloe_proposer is not None else (YoloePromptFreeProposer() if self.use_yoloe else None)
+        self.sam = sam_refiner if sam_refiner is not None else (Sam2Refiner() if self.use_sam_refine else None)
+        self.tau_dino_fg = float(tau_dino_fg)
+        self.tau_dino_tight = float(tau_dino_tight)
+        self.tau_lab = float(tau_lab)
+        self.tau_edge = float(tau_edge)
+        self.min_geo_height_cm = float(min_geo_height_cm)
+        self.tau_sheet_occ = float(tau_sheet_occ)
+        self.min_area_nadir_px = int(min_area_nadir_px)
+        self._deadline_monotonic: Optional[float] = None
+
+    def set_deadline(self, deadline_monotonic: Optional[float]) -> None:
+        """판 전역 마감 시각(`time.monotonic()` 기준)을 설정한다."""
+        self._deadline_monotonic = None if deadline_monotonic is None else float(deadline_monotonic)
+
+    def _mask_height_p90_p50(
+        self, mask: np.ndarray, height_map: Optional[np.ndarray], k_erode: np.ndarray
+    ) -> Tuple[Optional[float], Optional[float], bool]:
+        if height_map is None:
+            return None, None, False
+        er = cv2.erode(mask.astype(np.uint8), k_erode) > 0
+        if int(er.sum()) < 25:
+            er = mask
+        vals = height_map[er]
+        finite = vals[np.isfinite(vals)]
+        if len(finite) == 0:
+            return None, None, False
+        h_p90 = round(max(0.0, float(np.percentile(finite, 90.0))), 2)
+        h_p50 = round(max(0.0, float(np.percentile(finite, 50.0))), 2)
+        return h_p90, h_p50, h_p90 >= 0.7
+
+    def _max_individual_sheet_iou(self, mask: np.ndarray) -> float:
+        return self._max_unoccupied_sheet_iou(mask, None)
+
+    def _max_unoccupied_sheet_iou(self, mask: np.ndarray, occupied_sheets: Optional[Set[str]]) -> float:
+        best = 0.0
+        for mat_name, sm in self.projector.sheet_masks.items():
+            if occupied_sheets and mat_name in occupied_sheets:
+                continue
+            inter = int((mask & sm).sum())
+            if inter == 0:
+                continue
+            union = int((mask | sm).sum())
+            best = max(best, float(inter) / float(max(1, union)))
+        return best
+
+    def propose(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        fast_only: bool = False,
+        occupied_sheets: Optional[Set[str]] = None,
+    ) -> Tuple[List[Proposal], Dict[str, Any]]:
+        t0 = time.perf_counter()
+        nadir_bgr = self.projector.warp_to_nadir(frame_bgr)
+        remap_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        work = self.projector.work_mask
+        sheet_union = self.projector.sheet_union_mask
+        k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+        # Cue A: YOLOE-26m Prompt-Free (조명·색온도 불변 전경 제안)
+        raw_yoloe, yoloe_ms = (
+            self.yoloe.propose(nadir_bgr, work) if (self.use_yoloe and self.yoloe is not None) else ([], 0.0)
+        )
+
+        # Cue B: MoGe-2 마스크프리 2-Pass RANSAC+IRLS 표면 높이 (fast_only=True면 생략)
+        surf = None if fast_only else infer_nadir_surface(
+            nadir_bgr, self.projector.calib_payload(), deadline_monotonic=self._deadline_monotonic
+        )
+        height_map = surf["height_map_cm"] if surf is not None else None
+        mat_mae = float(surf["mat_mae_cm"]) if surf is not None else 9.9
+        moge_ms = float(surf["latency_ms"]) if surf is not None else 0.0
+        scene_depth_valid = (height_map is not None) and (mat_mae <= 0.65)
+        m_geo = (work & (height_map >= self.min_geo_height_cm)) if scene_depth_valid else np.zeros((NADIR_H, NADIR_W), dtype=bool)
+        flat_sheet = (sheet_union & (height_map < 0.65)) if scene_depth_valid else np.zeros((NADIR_H, NADIR_W), dtype=bool)
+
+        # 1차 색종이 필터 통과 Cue A 추출 (고신뢰 >= 0.35 마스크를 자가보정 exclude 기준으로 사용)
+        yoloe_stage1: List[Tuple[np.ndarray, float, Optional[float], bool]] = []
+        high_conf_union = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+        for ry in sorted(raw_yoloe, key=lambda r: r.confidence, reverse=True):
+            m = ry.mask_nadir & work
+            area = int(m.sum())
+            if area < self.min_area_nadir_px or area > 26000:
+                continue
+            sheet_ov = float((m & sheet_union).sum()) / float(max(1, area))
+            ind_iou = self._max_individual_sheet_iou(m)
+            h90, _, h_valid = self._mask_height_p90_p50(m, height_map if scene_depth_valid else None, k_erode)
+            if scene_depth_valid and h90 is not None:
+                if (
+                    (sheet_ov > 0.65 and h90 < 0.65)
+                    or (sheet_ov > 0.35 and h90 < 0.40 and area > 7500)
+                    or (float(ry.confidence) < 0.35 and sheet_ov >= 0.25 and h90 < 0.45)
+                ):
+                    continue
+            else:
+                unocc_iou = self._max_unoccupied_sheet_iou(m, occupied_sheets)
+                if (float(ry.confidence) >= 0.35 and unocc_iou > 0.62) or (
+                    float(ry.confidence) < 0.35 and ind_iou > 0.62
+                ):
+                    continue
+            yoloe_stage1.append((m, float(ry.confidence), h90, h_valid))
+            if float(ry.confidence) >= 0.35:
+                high_conf_union |= m
+
+        # 자가보정 AnomalyDINO 사전 계산 (고신뢰 YOLOE + MoGe 3D 전경만 제외해 저신뢰 유령 마스크가 매트 기준을 가리지 않도록 방지)
+        if self.use_self_cal_anomaly:
+            pre_exclude = cv2.dilate((high_conf_union | m_geo).astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
+            ano = compute_self_calibrated_anomaly_maps(
+                nadir_bgr, self.vit, self.device, self.projector, exclude_mask=pre_exclude
+            )
+            dino_d = ano["self_dino_dist_map"]
+            dino_b = ano["dino_boundary_map"]
+            lab_d = ano["self_lab_delta_map"]
+            edge_r = ano["local_edge_map"]
+            lab_l_map = ano["lab_l_map"]
+            mat_l_med = float(ano["mat_l_median"])
+        elif self.ref_bank is not None:
+            ano = compute_anomaly_maps(nadir_bgr, self.ref_bank, self.vit, self.device, self.projector)
+            dino_d = ano["dino_dist_map"]
+            dino_b = ano["dino_boundary_map"]
+            lab_d = ano["lab_delta_map"]
+            edge_r = ano["edge_res_map"]
+            lab_l_map = None
+            mat_l_med = 0.0
+        else:
+            ano = {"dino_ms": 0.0, "lab_ms": 0.0}
+            dino_d = np.zeros((NADIR_H, NADIR_W), dtype=np.float32)
+            dino_b = np.zeros((NADIR_H, NADIR_W), dtype=np.float32)
+            lab_d = np.zeros((NADIR_H, NADIR_W), dtype=np.float32)
+            edge_r = np.zeros((NADIR_H, NADIR_W), dtype=np.float32)
+            lab_l_map = None
+            mat_l_med = 0.0
+
+        t_seg = time.perf_counter()
+        lab_nadir = cv2.cvtColor(nadir_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        cand_items: List[Tuple[np.ndarray, str, float]] = []
+        accepted_union = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+
+        # 1) 검증된 Cue A + Container Carve-Out Splitting (큰 덩어리 마스크가 맞닿은 작은 종이 물체를 삼키지 않도록 분리)
+        for m, raw_conf, h90, h_valid in yoloe_stage1:
+            if raw_conf < 0.35:
+                d_peak = float(dino_d[m].max()) if dino_d.size else 0.0
+                if (not h_valid) and d_peak < 0.21:
+                    continue  # 평평하고 DINO 이상도 없는 저신뢰 매트/이음새 유령 기각
+
+            area = int(m.sum())
+            skip_dup = False
+            for k_idx, (km, ksrc, kconf) in enumerate(list(cand_items)):
+                karea = int(km.sum())
+                inter = int((m & km).sum())
+                if inter == 0:
+                    continue
+                iou = float(inter) / float(max(1, int((m | km).sum())))
+                small_contain = float(inter) / float(max(1, min(area, karea)))
+                if iou > 0.50:
+                    skip_dup = True
+                    break
+                if small_contain > 0.65:
+                    # 거대 덩어리(km) 안에 또렷한 독립 물체(m)가 포함된 경우 km에서 m을 도려내고 단일 최대 연결성분만 유지
+                    if karea >= 9000 and area <= 0.65 * karea and raw_conf >= 0.18:
+                        rem_raw = km & (cv2.dilate(m.astype(np.uint8), np.ones((7, 7), np.uint8)) == 0)
+                        n_r, r_lbls, r_stats, _ = cv2.connectedComponentsWithStats(rem_raw.astype(np.uint8))
+                        rem_clean = np.zeros_like(km, dtype=bool)
+                        if n_r > 1:
+                            best_rcid = 1 + int(np.argmax(r_stats[1:, cv2.CC_STAT_AREA]))
+                            if int(r_stats[best_rcid, cv2.CC_STAT_AREA]) >= 3000:
+                                rem_clean = r_lbls == best_rcid
+                        if int(rem_clean.sum()) >= 3000:
+                            lab_diff = float(
+                                np.linalg.norm(
+                                    np.median(lab_nadir[m], axis=0) - np.median(lab_nadir[rem_clean], axis=0)
+                                )
+                            )
+                            h_rem, _, _ = self._mask_height_p90_p50(
+                                rem_clean, height_map if scene_depth_valid else None, k_erode
+                            )
+                            h_diff = abs((h90 or 0.0) - (h_rem or 0.0)) if (h90 is not None and h_rem is not None) else 0.0
+                            if lab_diff >= 10.0 or h_diff >= 0.55:
+                                cand_items[k_idx] = (rem_clean, ksrc, kconf)
+                                break
+                    skip_dup = True
+                    break
+            if skip_dup:
+                continue
+            cand_items.append((m, "yoloe_pf", raw_conf))
+            accepted_union |= m
+
+        # accepted_union 재정규화 (carve-out 반영)
+        accepted_union = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+        for km, _, _ in cand_items:
+            accepted_union |= km
+
+        # 2) Cue B (MoGe-2) 3D 높이 미탐 보완
+        if scene_depth_valid and height_map is not None:
+            geo_fg = (work & m_geo & (~flat_sheet)).astype(np.uint8)
+            geo_fg = cv2.morphologyEx(geo_fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            geo_fg = cv2.morphologyEx(geo_fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            n_cc, cc_lbls, stats, _ = cv2.connectedComponentsWithStats(geo_fg)
+            for cid in range(1, n_cc):
+                if int(stats[cid, cv2.CC_STAT_AREA]) < self.min_area_nadir_px:
+                    continue
+                comp = cc_lbls == cid
+                for part in _split_touching_component(comp, height_map, None):
+                    p_area = int(part.sum())
+                    if p_area < self.min_area_nadir_px or p_area > 24000:
+                        continue
+                    ov = float((part & accepted_union).sum()) / float(max(1, p_area))
+                    if ov < 0.25:
+                        cand_items.append((part, "moge_geo", 0.72))
+                        accepted_union |= part
+
+        # 3) Cue C 미탐 보완 (자가보정 AnomalyDINO 또는 레거시 ref_bank)
+        exclude_dil = cv2.dilate(accepted_union.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
+        if self.use_self_cal_anomaly and lab_l_map is not None:
+            m_app = (
+                work
+                & (~exclude_dil)
+                & (~flat_sheet)
+                & (dino_d >= 0.20)
+                & ((dino_d >= 0.27) | (lab_d >= 14.0) | ((dino_d >= 0.22) & (edge_r >= 16.0)))
+            )
+            fg_u8 = m_app.astype(np.uint8)
+            fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+            n_cc, cc_lbls, stats, _ = cv2.connectedComponentsWithStats(fg_u8)
+            for cid in range(1, n_cc):
+                if int(stats[cid, cv2.CC_STAT_AREA]) < self.min_area_nadir_px:
+                    continue
+                comp = cc_lbls == cid
+                for part in _split_touching_component(comp, height_map if scene_depth_valid else None, dino_b):
+                    p_area = int(part.sum())
+                    if p_area < self.min_area_nadir_px or p_area > 18000:
+                        continue
+                    if float(lab_l_map[part].mean()) < (mat_l_med - 4.0) and float(edge_r[part].mean()) < 10.0:
+                        continue
+                    sheet_ov = float((part & sheet_union).sum()) / float(max(1, p_area))
+                    ind_iou = self._max_individual_sheet_iou(part)
+                    h90, _, _ = self._mask_height_p90_p50(part, height_map if scene_depth_valid else None, k_erode)
+                    if scene_depth_valid and h90 is not None:
+                        if sheet_ov > 0.55 and h90 < 0.65:
+                            continue
+                    elif ind_iou > 0.55 or sheet_ov > 0.65:
+                        continue
+                    ov = float((part & accepted_union).sum()) / float(max(1, p_area))
+                    if ov < 0.25:
+                        cand_items.append((part, "self_dino", 0.62))
+                        accepted_union |= part
+        elif (not self.use_self_cal_anomaly) and self.ref_bank is not None:
+            dino_seed = dino_d >= self.tau_dino_fg
+            dino_dil = cv2.dilate(dino_seed.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+            m_app = dino_dil & (
+                (dino_d >= 0.25) | (lab_d >= self.tau_lab) | ((dino_d >= self.tau_dino_tight) & (edge_r >= self.tau_edge))
+            )
+            fg = work & (m_geo | m_app)
+            if scene_depth_valid:
+                flat_legacy = sheet_union & (height_map < 0.65) & (dino_d < self.tau_sheet_occ)
+            else:
+                flat_legacy = sheet_union & (dino_d < self.tau_sheet_occ) & (lab_d < self.tau_lab * 1.4)
+            fg = fg & (~flat_legacy)
+            fg_u8 = cv2.morphologyEx(fg.astype(np.uint8), cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+            fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+            n_cc, cc_lbls, stats, _ = cv2.connectedComponentsWithStats(fg_u8)
+            for cid in range(1, n_cc):
+                if int(stats[cid, cv2.CC_STAT_AREA]) < self.min_area_nadir_px:
+                    continue
+                comp = cc_lbls == cid
+                for part in _split_touching_component(comp, height_map if scene_depth_valid else None, dino_b):
+                    p_area = int(part.sum())
+                    if p_area >= self.min_area_nadir_px:
+                        ov = float((part & accepted_union).sum()) / float(max(1, p_area))
+                        if ov < 0.25:
+                            cand_items.append((part, "dino_app", 0.60))
+                            accepted_union |= part
+
+        # 4) 조건부 SAM 2.1 Tiny 마스크 정제 (moge_geo / self_dino / 저신뢰 YOLOE만 정밀 정제)
+        sam_ms = 0.0
+        final_items: List[Tuple[np.ndarray, str, float]] = []
+        for inst, src, raw_conf in cand_items:
+            needs_sam = (
+                (not fast_only)
+                and self.use_sam_refine
+                and (self.sam is not None)
+                and (src in ("moge_geo", "self_dino") or (src == "yoloe_pf" and raw_conf < 0.35))
+            )
+            if needs_sam and self.sam is not None:
+                refined, applied, s_dt = self.sam.refine_mask(nadir_bgr, inst, work, sheet_union)
+                sam_ms += s_dt
+                if applied:
+                    # 정제 결과가 빈 색종이로 확장되거나 기존 다른 인스턴스와 IoU>0.50으로 겹치면 원본 유지
+                    r_area = int(refined.sum())
+                    s_ov = float((refined & sheet_union).sum()) / float(max(1, r_area))
+                    h90, _, _ = self._mask_height_p90_p50(refined, height_map if scene_depth_valid else None, k_erode)
+                    dup_sam = False
+                    for fm, _, _ in final_items:
+                        inter = int((refined & fm).sum())
+                        if inter > 0 and (float(inter) / float(max(1, int((refined | fm).sum())))) > 0.50:
+                            dup_sam = True
+                            break
+                    flat_sheet_sam = bool(
+                        scene_depth_valid
+                        and h90 is not None
+                        and ((s_ov > 0.65 and h90 < 0.65) or (raw_conf < 0.35 and s_ov >= 0.25 and h90 < 0.45))
+                    )
+                    if flat_sheet_sam and raw_conf < 0.35:
+                        continue
+                    if (not dup_sam) and (not flat_sheet_sam):
+                        inst = refined
+                        src = f"{src}+sam"
+            final_items.append((inst, src, raw_conf))
+
+        # 5) 어안 역투영 및 Proposal 구성
+        proposals: List[Proposal] = []
+        tid = 1
+        h_img, w_img = frame_bgr.shape[:2]
+        fg_total = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+        for inst, src, raw_conf in final_items:
+            area_px = int(inst.sum())
+            if area_px < self.min_area_nadir_px:
+                continue
+            fg_total |= inst
+            dino_peak = float(dino_d[inst].max()) if dino_d.size else 0.0
+            geo_frac = float(m_geo[inst].mean()) if scene_depth_valid else 0.0
+            h_p90, h_p50, obj_valid_depth = self._mask_height_p90_p50(
+                inst, height_map if scene_depth_valid else None, k_erode
+            )
+
+            cnts, _ = cv2.findContours(inst.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not cnts:
+                continue
+            cnt = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+            if len(cnt) < 3:
+                continue
+            perim = float(cv2.arcLength(cnt.reshape(-1, 1, 2).astype(np.float32), True))
+            approx = cv2.approxPolyDP(
+                cnt.reshape(-1, 1, 2).astype(np.float32), max(1.5, 0.008 * perim), True
+            ).reshape(-1, 2)
+            if len(approx) < 3:
+                approx = cnt
+
+            fish_poly = self.projector.nadir_poly_to_fisheye_px(approx, z_cm=0.0)
+            x1 = max(0, int(math.floor(float(fish_poly[:, 0].min()))) - 4)
+            y1 = max(0, int(math.floor(float(fish_poly[:, 1].min()))) - 4)
+            x2 = min(w_img, int(math.ceil(float(fish_poly[:, 0].max()))) + 4)
+            y2 = min(h_img, int(math.ceil(float(fish_poly[:, 1].max()))) + 4)
+            if x2 - x1 < 4 or y2 - y1 < 4:
+                continue
+
+            if src.startswith("yoloe_pf"):
+                cue = src
+                conf = round(min(0.99, max(raw_conf, 0.35)), 4)
+            else:
+                cue = src
+                conf = round(min(0.99, max(0.35, 0.45 * min(1.0, dino_peak / 0.4) + 0.55 * max(geo_frac, 0.35))), 4)
+            proposals.append(
+                Proposal(
+                    track_id=tid,
+                    box_xyxy=(x1, y1, x2, y2),
+                    mask_px=[[round(float(px), 1), round(float(py), 1)] for px, py in fish_poly],
+                    mask_nadir=inst,
+                    cue_source=cue,
+                    confidence=conf,
+                    raw_material="other",
+                    height_p90_cm=h_p90,
+                    height_p50_cm=h_p50,
+                    mat_mae_cm=round(mat_mae, 3) if scene_depth_valid else None,
+                    valid_depth=obj_valid_depth,
+                    dino_peak=round(dino_peak, 3),
+                    nadir_area_px=area_px,
+                )
+            )
+            tid += 1
+
+        seg_ms = round((time.perf_counter() - t_seg) * 1000.0, 2)
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return proposals, {
+            "nadir_bgr": nadir_bgr,
+            "height_map_cm": height_map,
+            "dino_dist_map": dino_d,
+            "fg_mask": fg_total,
+            "mat_mae_cm": round(mat_mae, 3) if scene_depth_valid else None,
+            "timings_ms": {
+                "remap": remap_ms,
+                "yoloe": yoloe_ms,
+                "dino_patch": ano["dino_ms"],
+                "lab_edge": ano["lab_ms"],
+                "moge_surface": moge_ms,
+                "sam_refine": round(sam_ms, 2),
+                "split_unproject": seg_ms,
+                "total": total_ms,
+            },
+        }
+
+    def _evaluate_scene(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        latent_classifier: Optional[Any] = None,
+        fast_only: bool = False,
+        mask_latent_crop: bool = False,
+        occupied_sheets: Optional[Set[str]] = None,
+    ) -> Tuple[DetectionBatch, Dict[str, Any]]:
+        """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> 공통 DetectionBatch 생성."""
+        proposals, debug = self.propose(frame_bgr, fast_only=fast_only, occupied_sheets=occupied_sheets)
+        objects: List[DetectedObject] = []
+        boxes_px: Dict[int, Tuple[int, int, int, int]] = {}
+        crops_bgr: Dict[int, np.ndarray] = {}
+        masks_px: Dict[int, List[List[float]]] = {}
+        footprints_cm: Dict[int, List[List[float]]] = {}
+        cup_observations: Dict[int, Any] = {}
+        grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
+        latent_results: Dict[int, Any] = {}
+
+        for p in proposals:
+            x1, y1, x2, y2 = p.box_xyxy
+            crop_bgr = frame_bgr[y1:y2, x1:x2].copy()
+            poly_arr = np.asarray(p.mask_px, dtype=float)
+            mask_in_crop = np.zeros(crop_bgr.shape[:2], dtype=np.uint8)
+            cv2.fillPoly(mask_in_crop, [(poly_arr - np.array([float(x1), float(y1)])).astype(np.int32).reshape(-1, 1, 2)], 1)
+
+            mat = p.raw_material
+            mat_conf = round(min(0.35, float(p.confidence)), 4)
+            lat_res = None
+            if latent_classifier is not None:
+                lcrop = mask_crop_with_polygon(crop_bgr, mask_in_crop, dilate_px=2, pad_val=114) if mask_latent_crop else crop_bgr
+                lat_res = latent_classifier.classify(lcrop)
+                latent_results[p.track_id] = lat_res
+                p_targets = [float(lat_res.probs_mat.get(k, 0.0)) for k in ("paper", "vinyl", "plastic")]
+                max_target_prob = max(p_targets) if p_targets else 0.0
+                if not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
+                    mat = lat_res.material
+                    mat_conf = round(float(lat_res.probs_mat.get(mat, p.confidence)), 4)
+                else:
+                    # 존재 신뢰도 vs 재질 신뢰도 분리: OOD/other는 항상 낮은 재질 신뢰도로 내려 VLM 에스컬레이션 보장
+                    mat = "other"
+                    mat_conf = round(min(0.35, max_target_prob), 4)
+
+            init_z = 2.0 if mat in ("paper", "other") else (1.2 if mat == "vinyl" else 2.25)
+            rob_init = self.projector.nadir_pts_to_robot_xy(
+                self.projector.fisheye_pts_to_nadir(poly_arr), z_cm=init_z
+            )
+            cx0, cy0, w0, l0, u_maj0, _, _ = _rect_geometry(rob_init)
+            posture, height_cm = estimate_height_and_posture(mat, cx0, cy0, w0, l0, u_maj0, self.projector.c_rob)
+
+            r0_cam = math.hypot(cx0 - float(self.projector.c_rob[0]), cy0 - float(self.projector.c_rob[1]))
+            if p.valid_depth and p.height_p90_cm is not None:
+                probs_pos = getattr(lat_res, "probs_pos", None) if lat_res is not None else None
+                if mat in ("plastic", "other"):
+                    _, fused_pos = fuse_cylinder_posture_log_odds(
+                        w0, r0_cam, l0 / max(w0, 0.1), depth_height_cm=p.height_p90_cm, depth_valid=True, probs_pos=probs_pos
+                    )
+                    if fused_pos in ("standing", "lying"):
+                        posture = fused_pos
+                if mat == "other":
+                    height_cm = round(min(16.0, max(0.8, float(p.height_p90_cm))), 2)
+                else:
+                    height_cm = fuse_height_cm(height_cm, p.height_p90_cm, material=mat, posture=posture, mask_area_px=p.nadir_area_px)
+            elif lat_res is not None and mat == "plastic" and posture == "standing":
+                near_guard = r0_cam < 11.0 and (l0 / max(w0, 0.1)) <= 1.25
+                if not near_guard and float(lat_res.probs_pos.get("lying_cyl", 0.0)) >= 0.70:
+                    posture, height_cm = "lying", round(min(6.6, max(3.2, w0 * 0.92)), 2)
+
+            is_up_cup = mat == "plastic" and posture == "standing" and w0 >= CUP_UPRIGHT_MIN_WIDTH_CM
+            plane_z = round(height_cm * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
+            rob_pts = self.projector.nadir_pts_to_robot_xy(self.projector.fisheye_pts_to_nadir(poly_arr), z_cm=plane_z)
+            cx, cy, width_cm, length_cm, u_maj, u_min, grasp_yaw = _rect_geometry(rob_pts)
+            # 측벽 보정 먼저 -> 그 결과 위에서 내접원 파지 중심 보정(_choose_grasp_center)
+            if p.valid_depth and mat in ("paper", "other") and height_cm >= 3.5:
+                cx, cy, width_cm, length_cm = correct_box_sidewall_geometry(
+                    cx, cy, width_cm, length_cm, u_min, u_maj, height_cm, self.projector.c_rob
+                )
+            (cx, cy), shift_info = _choose_grasp_center(mat, rob_pts, (cx, cy))
+            if shift_info is not None:
+                grasp_center_shifts[p.track_id] = shift_info
+
+            obj = DetectedObject(
+                track_id=p.track_id,
+                material=mat,
+                confidence=mat_conf,
+                x_cm=round(cx, 2),
+                y_cm=round(cy, 2),
+                width_cm=round(width_cm, 2),
+                length_cm=round(length_cm, 2),
+                height_cm=round(height_cm, 2),
+                source="open_world",
+                posture=posture,
+                grasp_yaw_deg=grasp_yaw,
+            )
+            objects.append(obj)
+            boxes_px[p.track_id] = (int(x1), int(y1), int(x2), int(y2))
+            crops_bgr[p.track_id] = crop_bgr
+            masks_px[p.track_id] = p.mask_px
+            fp_cm = [[round(float(rx), 2), round(float(ry), 2)] for rx, ry in rob_pts]
+            footprints_cm[p.track_id] = fp_cm
+            cup_obs = analyze_cup_observation(obj, fp_cm, crop_bgr=crop_bgr)
+            if cup_obs is not None:
+                cup_observations[p.track_id] = cup_obs
+
+        batch = DetectionBatch(
+            objects=objects,
+            boxes_px=boxes_px,
+            crops_bgr=crops_bgr,
+            masks_px=masks_px,
+            footprints_cm=footprints_cm,
+            cup_observations=cup_observations,
+            grasp_center_shifts=grasp_center_shifts,
+            latent_results=latent_results,
+        )
+        debug["latent_results"] = latent_results
+        return batch, debug
+
+    def detect_batch(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        latent_classifier: Optional[Any] = None,
+        fast_only: bool = False,
+        mask_latent_crop: bool = False,
+        occupied_sheets: Optional[Set[str]] = None,
+    ) -> DetectionBatch:
+        """기존 LiveRibbonDetector.detect_frame()과 동일한 DetectionBatch 계약으로 검출 결과를 반환한다."""
+        batch, _ = self._evaluate_scene(
+            frame_bgr,
+            latent_classifier=latent_classifier,
+            fast_only=fast_only,
+            mask_latent_crop=mask_latent_crop,
+            occupied_sheets=occupied_sheets,
+        )
+        return batch
+
+    def detect_objects(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        latent_classifier: Optional[Any] = None,
+        fast_only: bool = False,
+        mask_latent_crop: bool = False,
+    ) -> Tuple[List[DetectedObject], Dict[str, Any]]:
+        """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> DetectedObject 리스트 생성."""
+        batch, debug = self._evaluate_scene(
+            frame_bgr,
+            latent_classifier=latent_classifier,
+            fast_only=fast_only,
+            mask_latent_crop=mask_latent_crop,
+        )
+        return batch.objects, debug

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import functools
-import importlib
 import json
 import logging
 import math
@@ -41,6 +40,7 @@ from dofbot_hybrid.depth_height import (
 )
 from dofbot_hybrid.grasp_strategy import load_external_strategies
 from dofbot_hybrid.hw_client import HardwareClient
+from dofbot_hybrid.perception import DetectorFactory, PROPOSAL_BACKENDS, SceneDetector
 from dofbot_hybrid.latent_classifier import (
     LATENT_MODES,
     build_latent_classifier,
@@ -349,8 +349,10 @@ def _build_parser() -> argparse.ArgumentParser:
                          "VLM 답을 따름, VLM 보류면 YOLO 라벨 유지). 실측상 force는 손해(실기 33크롭 YOLO 32/33 vs VLM 14/33)")
     ap.add_argument("--stage-policy", default="off", choices=("off", "risk", "keep"),
                     help="복귀/대이동 버벅임 해소를 위한 Pi /speed_config stage_policy")
-    ap.add_argument("--allow-rim-pinch", action="store_true", help="폭 초과 컵/용기 가장자리 림 핀치 파지 허용")
-    ap.add_argument("--allow-reposition", action="store_true", help="직접 파지 불가 컵 1회 사전 재배치(B) 허용")
+    ap.add_argument("--allow-rim-pinch", action=argparse.BooleanOptionalAction, default=True,
+                    help="폭 초과 컵/용기 가장자리 림 핀치 파지 허용(기본 켜짐, 끄려면 --no-allow-rim-pinch)")
+    ap.add_argument("--allow-reposition", action=argparse.BooleanOptionalAction, default=True,
+                    help="직접 파지 불가 물체 1회 사전 재배치(B) 허용(기본 켜짐, 끄려면 --no-allow-reposition)")
     ap.add_argument("--enable-qwen-filter", action="store_true", help="색종이 위 저신뢰 배경 오탐 차단용 Qwen 상태 판정기 활성(시작 전 사전 로드)")
     ap.add_argument("--use-depth", action="store_true", help="별도 MoGe-2 venv로 매트 크롭 깊이 높이 융합 및 림 힌트 사용")
     ap.add_argument("--strategy-json", type=Path, default=None, help="Astra 6 / 외부 VLM 전략 JSON 파일")
@@ -381,8 +383,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Qwen3-VL MLX 프롬프트 오버라이드 (미지정 시 configs/vision.json 설정 사용)",
     )
     ap.add_argument(
-        "--proposal-backend", choices=("yolo", "open_world"), default="yolo",
-        help="물체 제안 백엔드 (yolo=기존 LiveRibbonDetector, open_world=YOLOE+MoGe2+SelfCalDINO+SAM2)",
+        "--proposal-backend", choices=PROPOSAL_BACKENDS, default=None,
+        help="물체 제안 백엔드 (미지정 시 configs/vision.json 설정 사용, 기본 open_world)",
     )
     ap.add_argument(
         "--open-world-fast", action="store_true",
@@ -392,7 +394,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    """인자를 읽고 `--object-card` 값을 결합 정책 이름으로, `--test2-policy`를 확정한다(값 생략 시 config·assist 기본값)."""
+    """인자를 읽고 `--object-card`, `--test2-policy`, `--latent`, `--proposal-backend` 기본값을 확정한다."""
     ap = _build_parser()
     args = ap.parse_args(argv)
     if args.object_card == "":
@@ -403,9 +405,14 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ap.error("--test2-policy는 --test2와 함께 써야 합니다")
     if args.test2 and args.test2_policy is None:
         args.test2_policy = TEST2_POLICIES[0]
-    args.latent = resolve_latent_mode(load_json_config("vision.json"), args.latent)
+    vision_cfg = load_json_config("vision.json")
+    args.latent = resolve_latent_mode(vision_cfg, args.latent)
     if args.latent not in LATENT_MODES:
         ap.error(f"configs/vision.json latent.mode는 {list(LATENT_MODES)} 중 하나여야 합니다: {args.latent!r}")
+    try:
+        args.proposal_backend = DetectorFactory.resolve_backend(args.proposal_backend, vision_cfg)
+    except ValueError as exc:
+        ap.error(str(exc))
     return args
 
 
@@ -446,17 +453,368 @@ def _orchestrator_settings(args: argparse.Namespace, st: OrchestratorSettings) -
     return replace(st, vlm_conf_threshold=TEST2_FORCE_VLM_THRESHOLD) if _test2_force(args) else st
 
 
-def _build_open_world_backend() -> Any:
-    """OpenWorld(YOLOE+MoGe-2+SelfCalDINO+SAM2) 제안 백엔드를 지연 로드한다."""
-    exp_dir = str(PACKAGE_ROOT / "experiments")
-    if exp_dir not in sys.path:
-        sys.path.insert(0, exp_dir)
-    mod = importlib.import_module("20261208_open_world_engine.open_world_engine")
-    return mod.OpenWorldTabletopBackend(
-        use_yoloe=True,
-        use_sam_refine=True,
-        use_self_cal_anomaly=True,
-    )
+class LiveVisionSession:
+    """실기 1판 동안 장면 인식·깊이 융합·정지 캐시·검증 콜백 상태를 캡슐화하는 OOP 세션."""
+
+    def __init__(
+        self,
+        detector: SceneDetector,
+        *,
+        cam_url: str,
+        profile: str,
+        max_picks: int,
+        use_depth: bool,
+        write_state_fn: Callable[[Dict[str, Any]], None] = _write_run_state,
+    ) -> None:
+        self.detector = detector
+        self.cam_url = cam_url
+        self.profile = profile
+        self.max_picks = max_picks
+        self.use_depth = bool(use_depth)
+        self._write_state = write_state_fn
+        self.latest_batch: Optional[DetectionBatch] = None
+        self.latest_depth: Dict[int, Dict[str, Any]] = {}
+        self.depth_scene_cache: Dict[str, Any] = {"valid": False, "details": {}}
+        self.occupied_sheets: Set[str] = set()
+        self.stationary_cache = _StationaryVisionCache()
+        self.grasp_center_shift_log: List[Dict[str, Any]] = []
+        self.latent_shadow_log: List[Dict[str, Any]] = []
+        self.vision_calls = 0
+        self._deadline: Optional[float] = None
+
+    def invalidate_caches(self) -> None:
+        self.stationary_cache.invalidate()
+        self.depth_scene_cache["valid"] = False
+
+    def set_deadline(self, deadline: Optional[float]) -> None:
+        self._deadline = deadline
+        self.detector.set_deadline(deadline)
+
+    def _detect_once(
+        self,
+        frame_bgr: Any,
+        *,
+        occupied_set: Optional[Set[str]] = None,
+        use_state_judge: bool = True,
+        fast_only_override: Optional[bool] = None,
+    ) -> DetectionBatch:
+        return self.detector.detect(
+            frame_bgr,
+            occupied_sheets=occupied_set,
+            use_state_judge=use_state_judge,
+            fast_only=fast_only_override,
+        )
+
+    def _stable_detect(self, first_frame: Any) -> Tuple[Any, DetectionBatch]:
+        self.detector.reset_history()
+        frame_i = first_frame
+        batch_i = self._detect_once(frame_i, occupied_set=self.occupied_sheets)
+        for k in range(self.detector.decision_frames - 1):
+            try:
+                next_frame = self.detector.grab_frame(self.cam_url)
+                next_batch = self._detect_once(next_frame, occupied_set=self.occupied_sheets)
+            except Exception as exc:
+                logging.getLogger("dofbot_hybrid.run_real_round").warning(
+                    "결정용 추가 프레임 %d 실패, 직전 결과 사용: %s", k + 2, exc
+                )
+                break
+            frame_i, batch_i = next_frame, next_batch
+        return frame_i, batch_i
+
+    def _record_latent_shadow(self, batch: DetectionBatch) -> None:
+        l_notes = list(getattr(batch, "latent_notes", []) or [])
+        l_results = getattr(batch, "latent_results", {}) or {}
+        if not (l_notes or l_results):
+            return
+        self.latent_shadow_log.append(
+            {
+                "vision_call": self.vision_calls,
+                "notes": l_notes,
+                "results": {
+                    str(tid): {
+                        "material": lr.material,
+                        "posture": lr.posture,
+                        "energy_target": round(float(lr.energy_target), 4),
+                        "knn_sim": round(float(lr.knn_sim), 4),
+                        "is_ood": bool(lr.is_ood),
+                        "is_bg_fp": bool(lr.is_bg_fp),
+                        "ood_reason": lr.ood_reason,
+                    }
+                    for tid, lr in sorted(l_results.items())
+                },
+            }
+        )
+        logging.getLogger("dofbot_hybrid.run_real_round").info(
+            "잠재 shadow#%d: notes=%s", self.vision_calls, l_notes
+        )
+
+    def _apply_depth_fusion(self, frame: Any, batch: DetectionBatch) -> List[DetectedObject]:
+        objs_out = list(batch.objects)
+        if not (self.use_depth and objs_out and not self.detector.supports_internal_depth):
+            return objs_out
+
+        def _d_spot(obj: DetectedObject) -> Tuple[str, int, int]:
+            return (str(obj.material), round(float(obj.x_cm) / 2.5), round(float(obj.y_cm) / 2.5))
+
+        cur_spots = {_d_spot(o) for o in objs_out}
+        cached_spots = self.depth_scene_cache.get("details") or {}
+        if self.depth_scene_cache["valid"] and cached_spots and cur_spots.issubset(cached_spots.keys()):
+            for o in objs_out:
+                self.latest_depth[o.track_id] = dict(cached_spots[_d_spot(o)])
+        else:
+            with tempfile.TemporaryDirectory() as tmpd:
+                tmp_jpg = Path(tmpd) / "live_depth.jpg"
+                cv2.imwrite(str(tmp_jpg), frame)
+                depth_in = [
+                    {"track_id": o.track_id, "mask_px": batch.masks_px.get(o.track_id, [])}
+                    for o in objs_out
+                ]
+                raw_depth = estimate_moge2_scene_details(
+                    tmp_jpg,
+                    depth_in,
+                    calib_dict=self.detector.calib_dict,
+                    deadline_monotonic=self._deadline,
+                )
+            self.latest_depth.update(raw_depth)
+            self.depth_scene_cache["details"] = {
+                _d_spot(o): dict(raw_depth[o.track_id])
+                for o in objs_out
+                if o.track_id in raw_depth
+            }
+            self.depth_scene_cache["valid"] = bool(self.depth_scene_cache["details"])
+
+        c_rob = self.detector.c_rob
+        assist_cfg = self.detector.latent_assist_cfg
+        fused_objs: List[DetectedObject] = []
+        for o in objs_out:
+            ddet = self.latest_depth.get(o.track_id) or {}
+            poly = batch.masks_px.get(o.track_id, [])
+            mask_area_px = int(round(cv2.contourArea(np.asarray(poly, dtype=np.float32)))) if len(poly) >= 3 else 0
+            d_h = ddet.get("height_cm")
+            valid_depth = bool(ddet.get("valid_depth", d_h is not None))
+            new_posture = o.posture
+            base_h = o.height_cm
+            if valid_depth and o.material == "plastic" and o.posture != "inverted":
+                lat_res = (batch.latent_results or {}).get(o.track_id)
+                probs_pos = getattr(lat_res, "probs_pos", None) if lat_res is not None else None
+                r0_cam = math.hypot(o.x_cm - float(c_rob[0]), o.y_cm - float(c_rob[1]))
+                near_guard = r0_cam < float(assist_cfg.get("near_standing_guard_r_cm", 11.0)) and (
+                    o.length_cm / max(o.width_cm, 0.1)
+                ) <= float(assist_cfg.get("near_standing_guard_max_aspect", 1.25))
+                _, fused_pos = fuse_cylinder_posture_log_odds(
+                    o.width_cm,
+                    r0_cam,
+                    o.length_cm / max(o.width_cm, 0.1),
+                    depth_height_cm=d_h,
+                    depth_valid=True,
+                    probs_pos=probs_pos,
+                )
+                if fused_pos == "lying" and o.posture == "standing" and not near_guard:
+                    new_posture = "lying"
+                    base_h = min(6.6, max(3.2, float(o.width_cm) * 0.92))
+                elif fused_pos == "standing" and o.posture == "lying":
+                    new_posture = "standing"
+                    base_h = YAKULT_STANDING_HEIGHT_CM if o.width_cm <= YAKULT_MAX_WIDTH_CM else CUP_UPRIGHT_HEIGHT_CM
+
+            fh = (
+                round(min(16.0, max(0.8, float(d_h))), 2)
+                if (valid_depth and o.material == "other" and d_h is not None)
+                else fuse_height_cm(
+                    base_h,
+                    d_h if valid_depth else None,
+                    material=o.material,
+                    posture=new_posture,
+                    mask_area_px=mask_area_px,
+                )
+            )
+            new_x, new_y, new_w, new_l, new_yaw = o.x_cm, o.y_cm, o.width_cm, o.length_cm, o.grasp_yaw_deg
+            u_min_v: Optional[Tuple[float, float]] = None
+            u_maj_v: Optional[Tuple[float, float]] = None
+            rob_for_center: Optional[np.ndarray] = None
+            if valid_depth and len(poly) >= 3 and (new_posture != o.posture or abs(fh - o.height_cm) >= 0.4):
+                is_up_cup = o.material == "plastic" and new_posture in ("standing", "upright") and o.width_cm >= CUP_UPRIGHT_MIN_WIDTH_CM
+                pz = round(fh * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
+                rob_re = self.detector.pixel_to_robot_plane(np.asarray(poly, dtype=float), z_cm=pz)
+                if len(rob_re) >= 3 and np.all(np.isfinite(rob_re)):
+                    rx, ry, rw, rl, u_maj_v, u_min_v, ryaw = _rect_geometry(rob_re)
+                    new_x, new_y, new_w, new_l, new_yaw = round(rx, 2), round(ry, 2), round(rw, 2), round(rl, 2), ryaw
+                    rob_for_center = rob_re
+                    batch.footprints_cm[o.track_id] = [[round(float(x), 2), round(float(y), 2)] for x, y in rob_re]
+            if valid_depth and o.material in ("paper", "other") and fh >= 3.5:
+                if u_min_v is None or u_maj_v is None:
+                    rad = math.radians(new_yaw)
+                    u_min_v = (math.cos(rad), math.sin(rad))
+                    u_maj_v = (-math.sin(rad), math.cos(rad))
+                new_x, new_y, new_w, new_l = correct_box_sidewall_geometry(
+                    new_x, new_y, new_w, new_l, u_min_v, u_maj_v, fh, c_rob
+                )
+            if rob_for_center is not None:
+                (cx_c, cy_c), _ = _choose_grasp_center(o.material, rob_for_center, (new_x, new_y))
+                new_x, new_y = round(cx_c, 2), round(cy_c, 2)
+            fused_obj = replace(
+                o,
+                x_cm=new_x,
+                y_cm=new_y,
+                width_cm=new_w,
+                length_cm=new_l,
+                height_cm=fh,
+                posture=new_posture,
+                grasp_yaw_deg=new_yaw,
+            )
+            fused_objs.append(fused_obj)
+            if fused_obj.material == "plastic" and (
+                fused_obj.posture != o.posture or abs(fused_obj.height_cm - o.height_cm) >= 0.4
+            ):
+                cup_new = analyze_cup_observation(
+                    fused_obj,
+                    batch.footprints_cm.get(o.track_id),
+                    crop_bgr=batch.crops_bgr.get(o.track_id),
+                )
+                if cup_new is not None:
+                    batch.cup_observations[o.track_id] = cup_new
+                else:
+                    batch.cup_observations.pop(o.track_id, None)
+        batch.objects = list(fused_objs)
+        return fused_objs
+
+    def __call__(self) -> List[DetectedObject]:
+        cached_frame, _cached_batch = self.stationary_cache.consume_if_fresh(
+            self.occupied_sheets,
+            state_judge_enabled=self.detector.state_judge_enabled,
+        )
+        if cached_frame is not None:
+            frame, batch = self._stable_detect(cached_frame)
+        else:
+            time.sleep(0.35)
+            frame, batch = self._stable_detect(self.detector.grab_frame(self.cam_url))
+        self.latest_batch = batch
+        self.vision_calls += 1
+        shifts = _grasp_center_shift_records(batch)
+        if shifts:
+            self.grasp_center_shift_log.append({"vision_call": self.vision_calls, "shifts": shifts})
+        self._record_latent_shadow(batch)
+        self.latest_depth.clear()
+        objs_out = self._apply_depth_fusion(frame, batch)
+        self._write_state(
+            {
+                "phase": "detect",
+                "profile": self.profile,
+                "max_picks": self.max_picks,
+                "occupied_sheets": sorted(self.occupied_sheets),
+                "detected_count": len(objs_out),
+                "candidates": [
+                    {
+                        "track_id": o.track_id,
+                        "material": o.material,
+                        "confidence": o.confidence,
+                        "x_cm": o.x_cm,
+                        "y_cm": o.y_cm,
+                    }
+                    for o in objs_out
+                ],
+                "grasp_center_shifts": shifts,
+            }
+        )
+        return objs_out
+
+    def crop_for(self, obj: DetectedObject):
+        return self.latest_batch.crops_bgr.get(obj.track_id) if self.latest_batch is not None else None
+
+    def footprint_for(self, obj: DetectedObject):
+        return self.latest_batch.footprints_cm.get(obj.track_id) if self.latest_batch is not None else None
+
+    def rim_hint_for(self, obj: DetectedObject):
+        ddet = self.latest_depth.get(obj.track_id)
+        return ddet.get("rim_world_xy_cm") if ddet else None
+
+    def cup_obs_for(self, obj: DetectedObject):
+        return _cup_observation_for(self.latest_batch, obj) if self.latest_batch is not None else None
+
+    @staticmethod
+    def pre_insert_check(_plan: PickPlan, frames) -> tuple[bool, str]:
+        _, wrist_bytes = frames
+        if wrist_bytes:
+            w_img = cv2.imdecode(np.frombuffer(wrist_bytes, np.uint8), cv2.IMREAD_COLOR)
+            if w_img is None or w_img.size == 0 or float(w_img.std()) < WRIST_BLANK_STD_MIN:
+                return False, "wrist_blank"
+        return True, "ok"
+
+    def carry_check(self, plan: PickPlan, above_q: tuple[float, ...], actual_j6: float) -> tuple[bool, str]:
+        gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
+        if not is_spot_visible(above_q, (gx, gy), radius_cm=3.0):
+            return True, "occluded_skip"
+        prior_same_xy = _prior_same_xy_for(self.latest_batch, plan.target)
+        time.sleep(0.20)
+        c_frame = self.detector.grab_frame(self.cam_url)
+        c_batch = self._detect_once(
+            c_frame,
+            occupied_set=self.occupied_sheets,
+            use_state_judge=False,
+            fast_only_override=True,
+        )
+        same_mat = [o for o in c_batch.objects if o.material == plan.target.material]
+        if any(math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_ORIGIN_STILL_RADIUS_CM for o in same_mat):
+            return False, "empty_close"
+        tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
+        for o in same_mat:
+            if any(math.hypot(o.x_cm - px, o.y_cm - py) <= 2.2 for px, py in prior_same_xy):
+                continue
+            if (
+                CARRY_CUP_PUSHED_MIN_CM < math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_CUP_PUSHED_MAX_CM
+                and math.hypot(o.x_cm - tx, o.y_cm - ty) > 4.5
+            ):
+                return False, "cup_pushed"
+        return True, f"origin_cleared_j6_{actual_j6:.1f}"
+
+    def after_pick_check(self, plan: PickPlan) -> bool:
+        verified = False
+        reason = "unverified"
+        self.stationary_cache.invalidate()
+        v_frame = None
+        v_batch = None
+        detect_occupied = set(self.occupied_sheets) | {plan.target.material}
+        try:
+            time.sleep(0.25)
+            v_frame = self.detector.grab_frame(self.cam_url)
+            v_batch = self._detect_once(
+                v_frame,
+                occupied_set=detect_occupied,
+                use_state_judge=False,
+                fast_only_override=True,
+            )
+            verified, reason = _evaluate_after_pick(v_batch, plan, self.latest_batch)
+        except Exception as exc:
+            reason = f"verify_err:{exc}"
+
+        if verified:
+            self.occupied_sheets.add(plan.target.material)
+        if v_frame is not None and v_batch is not None:
+            cache_batch = v_batch if detect_occupied == self.occupied_sheets else None
+            self.stationary_cache.store(v_frame, cache_batch, set(self.occupied_sheets))
+        self._write_state(
+            {
+                "phase": "placed" if verified else "missed",
+                "profile": self.profile,
+                "active_track_id": plan.target.track_id,
+                "active_material": plan.target.material,
+                "strategy": plan.strategy_primitive,
+                "verified": verified,
+                "verify_reason": reason,
+                "target_xy_cm": [plan.grasp_tip_cm[0], plan.grasp_tip_cm[1]],
+                "drop_xy_cm": [plan.drop.target_xy_cm[0], plan.drop.target_xy_cm[1]],
+                "occupied_sheets": sorted(self.occupied_sheets),
+            }
+        )
+        return verified
+
+    def save_final_overlay(self, out_path: Path) -> None:
+        try:
+            time.sleep(0.4)
+            final_frame = self.detector.grab_frame(self.cam_url)
+            final_batch = self._detect_once(final_frame, occupied_set=self.occupied_sheets)
+            self.detector.save_debug_overlay(final_frame, final_batch, out_path)
+        except Exception:
+            pass
 
 
 def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBridge:
@@ -510,10 +868,10 @@ def main() -> int:
             qwen_judge = get_state_judge(DEFAULT_MODEL_DIR)
             qwen_judge.load()
 
+    uses_vlm = args.object_card is not None or args.test2 or args.proposal_backend == "open_world"
     bridge = _build_bridge(args, qwen_judge)
-    if args.object_card is not None or args.test2:
-        # 팔을 움직이기 전에 Qwen 콜드 로드(약 2.2s)와 가중치·MPS 오류를 드러낸다.
-        # --test2는 other·저신뢰 물체를 반드시 VLM에 물어야 하므로, 판 도중 로드 실패로 조용히 제외되지 않게 먼저 적재한다.
+    if uses_vlm:
+        # 팔을 움직이기 전에 Qwen 콜드 로드(약 3.6s)와 가중치·MPS 오류를 드러낸다.
         t_load = time.perf_counter()
         bridge.ensure_vlm_classifier().load()  # type: ignore[attr-defined]
         print(json.dumps({"vlm_policy": bridge.vlm_policy,
@@ -531,384 +889,37 @@ def main() -> int:
 
         return _judge_cb
 
-    # 잠재 분류기: 팔을 움직이기 전(아래 _safe_return_to_park 이전)에 로드·예열한다. 검출기는 이 하나뿐이라
-    # live_vision·운반 확인(carry_check_fn)·놓기 확인(after_pick_check)·종료 스냅샷이 같은 분류기 인스턴스를 공유한다.
+    # 잠재 분류기 및 장면 검출기: 팔을 움직이기 전에 로드·예열한다.
     latent_clf, latent_info = _build_latent(args.latent)
-    latent_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_clf, args.latent)
-    latent_info["latent_connected"] = "latent_classifier" in latent_kwargs
+    latent_info["latent_connected"] = latent_clf is not None and args.latent != "off"
     print(json.dumps(latent_info, ensure_ascii=False), flush=True)
-    detector = LiveRibbonDetector(state_judge=_build_qwen_sheet_filter(), **latent_kwargs)
-    ow_backend = None
+    t_det = time.perf_counter()
+    detector = DetectorFactory.create(
+        args.proposal_backend,
+        latent_classifier=latent_clf,
+        latent_mode=args.latent,
+        state_judge=_build_qwen_sheet_filter(),
+        fast_only=bool(args.open_world_fast),
+    )
     if args.proposal_backend == "open_world":
-        t_ow = time.perf_counter()
-        ow_backend = _build_open_world_backend()
         print(
             json.dumps(
                 {
                     "proposal_backend": "open_world",
                     "open_world_fast": bool(args.open_world_fast),
-                    "open_world_init_ms": round((time.perf_counter() - t_ow) * 1000, 1),
+                    "open_world_init_ms": round((time.perf_counter() - t_det) * 1000, 1),
                 },
                 ensure_ascii=False,
             ),
             flush=True,
         )
-    latest_batch: Dict[str, Optional[DetectionBatch]] = {"batch": None}
-    latest_depth: Dict[int, Dict[str, Any]] = {}
-    depth_scene_cache: Dict[str, Any] = {"valid": False, "details": {}}
-    occupied_sheets: Set[str] = set()
-    stationary_cache = _StationaryVisionCache()
-    # 파지 중심 최대 내접원 보정·잠재 분류 shadow 기록(인식 호출 번호별). 상태 파일과 최종 요약에 남긴다.
-    grasp_center_shift_log: List[Dict[str, Any]] = []
-    latent_shadow_log: List[Dict[str, Any]] = []
-    vision_calls = [0]
-    vision_deadline: Dict[str, Optional[float]] = {"deadline": None}
-
-    # 결정용 인식 프레임 수: 팔 동작 직후 이전 자세 이력이 남지 않도록 매번 이력을 지우고
-    # 연속 프레임을 본다(configs/sheets_5cm.json posture_history.decision_frames 근거 참고).
-    decision_frames = max(1, int(detector.posture_history_cfg.get("decision_frames", 1)))
-
-    def _detect_once(
-        frame_bgr: Any,
-        *,
-        occupied_set: Optional[Set[str]] = None,
-        use_state_judge: bool = True,
-        fast_only_override: Optional[bool] = None,
-    ) -> DetectionBatch:
-        if ow_backend is not None:
-            fast_only = bool(args.open_world_fast) if fast_only_override is None else bool(fast_only_override)
-            return ow_backend.detect_batch(
-                frame_bgr,
-                latent_classifier=latent_clf,
-                fast_only=fast_only,
-                occupied_sheets=occupied_set,
-            )
-        return detector.detect_frame(
-            frame_bgr,
-            occupied_sheets=occupied_set,
-            use_state_judge=use_state_judge,
-        )
-
-    def _stable_detect(first_frame: Any) -> Tuple[Any, Any]:
-        """자세 이력을 비우고 첫 프레임 + 새 프레임 (decision_frames-1)장을 연속 판정해 마지막 결과를 쓴다.
-
-        이력 규칙상 자세는 새 값이 confirm_frames 연속일 때만 바뀌므로, 3장이면 첫 프레임 자세를
-        뒤 2장이 모두 반박할 때만 바뀐다(1프레임 깜빡임 제거, 팔 동작 전 자세 잔류 없음).
-        """
-        detector.reset_posture_history()
-        frame_i = first_frame
-        batch_i = _detect_once(frame_i, occupied_set=occupied_sheets)
-        n_frames = 1 if ow_backend is not None else decision_frames
-        for k in range(n_frames - 1):
-            # 추가 프레임 획득·판정 실패(카메라 순간 타임아웃 등)는 판을 끝내지 않고 직전 결과를 쓴다.
-            try:
-                next_frame = detector.grab_frame(args.cam_url)
-                next_batch = _detect_once(next_frame, occupied_set=occupied_sheets)
-            except Exception as exc:
-                logging.getLogger("dofbot_hybrid.run_real_round").warning("결정용 추가 프레임 %d 실패, 직전 결과 사용: %s", k + 2, exc)
-                break
-            frame_i, batch_i = next_frame, next_batch
-        return frame_i, batch_i
-
-    def live_vision() -> List[DetectedObject]:
-        cached_frame, _cached_batch = stationary_cache.consume_if_fresh(
-            occupied_sheets,
-            state_judge_enabled=(detector.state_judge is not None),
-        )
-        if cached_frame is not None:
-            # 캐시 프레임은 팔 정지 직후 프레임이라 대기 없이 첫 프레임으로 재사용한다(판정은 이력 초기화 후 다시).
-            frame, batch = _stable_detect(cached_frame)
-        else:
-            time.sleep(0.35)
-            frame, batch = _stable_detect(detector.grab_frame(args.cam_url))
-        latest_batch["batch"] = batch
-        vision_calls[0] += 1
-        shifts = _grasp_center_shift_records(batch)
-        if shifts:
-            grasp_center_shift_log.append({"vision_call": vision_calls[0], "shifts": shifts})
-        l_notes = list(getattr(batch, "latent_notes", []) or [])
-        l_results = getattr(batch, "latent_results", {}) or {}
-        if l_notes or l_results:
-            latent_rec = {
-                "vision_call": vision_calls[0],
-                "notes": l_notes,
-                "results": {
-                    str(tid): {
-                        "material": lr.material,
-                        "posture": lr.posture,
-                        "energy_target": round(float(lr.energy_target), 4),
-                        "knn_sim": round(float(lr.knn_sim), 4),
-                        "is_ood": bool(lr.is_ood),
-                        "is_bg_fp": bool(lr.is_bg_fp),
-                        "ood_reason": lr.ood_reason,
-                    }
-                    for tid, lr in sorted(l_results.items())
-                },
-            }
-            latent_shadow_log.append(latent_rec)
-            logging.getLogger("dofbot_hybrid.run_real_round").info(
-                "잠재 shadow#%d: notes=%s", vision_calls[0], l_notes
-            )
-        latest_depth.clear()
-        objs_out = list(batch.objects)
-        if args.use_depth and objs_out and not (ow_backend is not None and not args.open_world_fast):
-            def _d_spot(obj: DetectedObject) -> Tuple[str, int, int]:
-                return (str(obj.material), round(float(obj.x_cm) / 2.5), round(float(obj.y_cm) / 2.5))
-
-            cur_spots = {_d_spot(o) for o in objs_out}
-            cached_spots = depth_scene_cache.get("details") or {}
-            if depth_scene_cache["valid"] and cached_spots and cur_spots.issubset(cached_spots.keys()):
-                for o in objs_out:
-                    latest_depth[o.track_id] = dict(cached_spots[_d_spot(o)])
-            else:
-                with tempfile.TemporaryDirectory() as tmpd:
-                    tmp_jpg = Path(tmpd) / "live_depth.jpg"
-                    cv2.imwrite(str(tmp_jpg), frame)
-                    calib_dict = {
-                        "k_mat": detector.k_mat.tolist(),
-                        "d_vec": detector.d_vec.tolist(),
-                        "r_mat": detector.r_mat.tolist(),
-                        "c_rob": detector.c_rob.tolist(),
-                        "arc_center": list(detector.arc_center),
-                        "arc_radius_cm": float(detector.arc_radius_cm),
-                    }
-                    depth_in = [
-                        {"track_id": o.track_id, "mask_px": batch.masks_px.get(o.track_id, [])}
-                        for o in objs_out
-                    ]
-                    raw_depth = estimate_moge2_scene_details(
-                        tmp_jpg, depth_in, calib_dict=calib_dict, deadline_monotonic=vision_deadline["deadline"]
-                    )
-                latest_depth.update(raw_depth)
-                depth_scene_cache["details"] = {
-                    _d_spot(o): dict(raw_depth[o.track_id])
-                    for o in objs_out
-                    if o.track_id in raw_depth
-                }
-                depth_scene_cache["valid"] = bool(depth_scene_cache["details"])
-            fused_objs: List[DetectedObject] = []
-            for o in objs_out:
-                ddet = latest_depth.get(o.track_id) or {}
-                poly = batch.masks_px.get(o.track_id, [])
-                mask_area_px = int(round(cv2.contourArea(np.asarray(poly, dtype=np.float32)))) if len(poly) >= 3 else 0
-                d_h = ddet.get("height_cm")
-                valid_depth = bool(ddet.get("valid_depth", d_h is not None))
-                new_posture = o.posture
-                base_h = o.height_cm
-                if valid_depth and o.material == "plastic" and o.posture != "inverted":
-                    lat_res = (batch.latent_results or {}).get(o.track_id)
-                    probs_pos = getattr(lat_res, "probs_pos", None) if lat_res is not None else None
-                    r0_cam = math.hypot(o.x_cm - float(detector.c_rob[0]), o.y_cm - float(detector.c_rob[1]))
-                    near_guard = r0_cam < float(detector.latent_assist_cfg.get("near_standing_guard_r_cm", 11.0)) and (
-                        o.length_cm / max(o.width_cm, 0.1)
-                    ) <= float(detector.latent_assist_cfg.get("near_standing_guard_max_aspect", 1.25))
-                    _, fused_pos = fuse_cylinder_posture_log_odds(
-                        o.width_cm,
-                        r0_cam,
-                        o.length_cm / max(o.width_cm, 0.1),
-                        depth_height_cm=d_h,
-                        depth_valid=True,
-                        probs_pos=probs_pos,
-                    )
-                    if fused_pos == "lying" and o.posture == "standing" and not near_guard:
-                        new_posture = "lying"
-                        base_h = min(6.6, max(3.2, float(o.width_cm) * 0.92))
-                    elif fused_pos == "standing" and o.posture == "lying":
-                        new_posture = "standing"
-                        base_h = YAKULT_STANDING_HEIGHT_CM if o.width_cm <= YAKULT_MAX_WIDTH_CM else CUP_UPRIGHT_HEIGHT_CM
-
-                fh = (
-                    round(min(16.0, max(0.8, float(d_h))), 2)
-                    if (valid_depth and o.material == "other" and d_h is not None)
-                    else fuse_height_cm(
-                        base_h,
-                        d_h if valid_depth else None,
-                        material=o.material,
-                        posture=new_posture,
-                        mask_area_px=mask_area_px,
-                    )
-                )
-                new_x, new_y, new_w, new_l, new_yaw = o.x_cm, o.y_cm, o.width_cm, o.length_cm, o.grasp_yaw_deg
-                u_min_v: Optional[Tuple[float, float]] = None
-                u_maj_v: Optional[Tuple[float, float]] = None
-                rob_for_center: Optional[np.ndarray] = None
-                if valid_depth and len(poly) >= 3 and (new_posture != o.posture or abs(fh - o.height_cm) >= 0.4):
-                    is_up_cup = o.material == "plastic" and new_posture in ("standing", "upright") and o.width_cm >= CUP_UPRIGHT_MIN_WIDTH_CM
-                    pz = round(fh * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
-                    rob_re = detector.pixel_to_robot_plane(np.asarray(poly, dtype=float), z_cm=pz)
-                    if len(rob_re) >= 3 and np.all(np.isfinite(rob_re)):
-                        rx, ry, rw, rl, u_maj_v, u_min_v, ryaw = _rect_geometry(rob_re)
-                        new_x, new_y, new_w, new_l, new_yaw = round(rx, 2), round(ry, 2), round(rw, 2), round(rl, 2), ryaw
-                        rob_for_center = rob_re
-                        batch.footprints_cm[o.track_id] = [[round(float(x), 2), round(float(y), 2)] for x, y in rob_re]
-                # 상자(paper/other, 높이 >= 3.5cm)에 한해 측벽 시차 보정 후 파지 중심 보정(_choose_grasp_center) 적용
-                if valid_depth and o.material in ("paper", "other") and fh >= 3.5:
-                    if u_min_v is None or u_maj_v is None:
-                        rad = math.radians(new_yaw)
-                        u_min_v = (math.cos(rad), math.sin(rad))
-                        u_maj_v = (-math.sin(rad), math.cos(rad))
-                    new_x, new_y, new_w, new_l = correct_box_sidewall_geometry(
-                        new_x, new_y, new_w, new_l, u_min_v, u_maj_v, fh, detector.c_rob
-                    )
-                if rob_for_center is not None:
-                    (cx_c, cy_c), _ = _choose_grasp_center(o.material, rob_for_center, (new_x, new_y))
-                    new_x, new_y = round(cx_c, 2), round(cy_c, 2)
-                fused_obj = replace(
-                    o,
-                    x_cm=new_x,
-                    y_cm=new_y,
-                    width_cm=new_w,
-                    length_cm=new_l,
-                    height_cm=fh,
-                    posture=new_posture,
-                    grasp_yaw_deg=new_yaw,
-                )
-                fused_objs.append(fused_obj)
-                if fused_obj.material == "plastic" and (
-                    fused_obj.posture != o.posture or abs(fused_obj.height_cm - o.height_cm) >= 0.4
-                ):
-                    cup_new = analyze_cup_observation(
-                        fused_obj,
-                        batch.footprints_cm.get(o.track_id),
-                        crop_bgr=batch.crops_bgr.get(o.track_id),
-                    )
-                    if cup_new is not None:
-                        batch.cup_observations[o.track_id] = cup_new
-                    else:
-                        batch.cup_observations.pop(o.track_id, None)
-            batch.objects = list(fused_objs)
-            objs_out = fused_objs
-        _write_run_state(
-            {
-                "phase": "detect",
-                "profile": args.profile,
-                "max_picks": args.max_picks,
-                "occupied_sheets": sorted(occupied_sheets),
-                "detected_count": len(objs_out),
-                "candidates": [
-                    {
-                        "track_id": o.track_id,
-                        "material": o.material,
-                        "confidence": o.confidence,
-                        "x_cm": o.x_cm,
-                        "y_cm": o.y_cm,
-                    }
-                    for o in objs_out
-                ],
-                "grasp_center_shifts": shifts,
-            }
-        )
-        return objs_out
-
-    def _set_vision_deadline(deadline: Optional[float]) -> None:
-        vision_deadline["deadline"] = deadline
-        if ow_backend is not None:
-            ow_backend.set_deadline(deadline)
-
-    live_vision.set_deadline = _set_vision_deadline  # type: ignore[attr-defined]
-
-    def crop_fn(obj: DetectedObject):
-        b = latest_batch["batch"]
-        if b is None:
-            return None
-        return b.crops_bgr.get(obj.track_id)
-
-    def footprint_fn(obj: DetectedObject):
-        b = latest_batch["batch"]
-        if b is None:
-            return None
-        return b.footprints_cm.get(obj.track_id)
-
-    def rim_hint_fn(obj: DetectedObject):
-        ddet = latest_depth.get(obj.track_id)
-        return ddet.get("rim_world_xy_cm") if ddet else None
-
-    def cup_obs_fn(obj: DetectedObject):
-        b = latest_batch["batch"]
-        if b is None:
-            return None
-        return _cup_observation_for(b, obj)
-
-    def pre_insert_check_fn(plan: PickPlan, frames) -> tuple[bool, str]:
-        """림 삽입 전 손목 카메라 프레임이 블랙아웃되지 않았는지 확인한다(상단 카메라는 자기가림 구간)."""
-        _, wrist_bytes = frames
-        if wrist_bytes:
-            w_img = cv2.imdecode(np.frombuffer(wrist_bytes, np.uint8), cv2.IMREAD_COLOR)
-            if w_img is None or w_img.size == 0 or float(w_img.std()) < WRIST_BLANK_STD_MIN:
-                return False, "wrist_blank"
-        return True, "ok"
-
-    def carry_check_fn(plan: PickPlan, above_q: tuple[float, ...], actual_j6: float) -> tuple[bool, str]:
-        """운반 도착 후 팔이 원래 자리를 가리지 않을 때 빈손 닫힘·물체 밀림 여부를 조기 확인한다(기존 이웃 제외)."""
-        gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
-        if not is_spot_visible(above_q, (gx, gy), radius_cm=3.0):
-            return True, "occluded_skip"
-        prior_same_xy = _prior_same_xy_for(latest_batch["batch"], plan.target)
-        time.sleep(0.20)
-        c_frame = detector.grab_frame(args.cam_url)
-        c_batch = _detect_once(
-            c_frame,
-            occupied_set=occupied_sheets,
-            use_state_judge=False,
-            fast_only_override=True,
-        )
-        same_mat = [o for o in c_batch.objects if o.material == plan.target.material]
-        if any(math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_ORIGIN_STILL_RADIUS_CM for o in same_mat):
-            return False, "empty_close"
-        tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
-        for o in same_mat:
-            if any(math.hypot(o.x_cm - px, o.y_cm - py) <= 2.2 for px, py in prior_same_xy):
-                continue
-            if (
-                CARRY_CUP_PUSHED_MIN_CM < math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_CUP_PUSHED_MAX_CM
-                and math.hypot(o.x_cm - tx, o.y_cm - ty) > 4.5
-            ):
-                return False, "cup_pushed"
-        return True, f"origin_cleared_j6_{actual_j6:.1f}"
-
-    def after_pick_check(plan: PickPlan) -> bool:
-        """놓기 후 목표 색종이 위(`at_drop`) 실제 안착 및 원래 자리 이탈 여부를 검증한다."""
-        verified = False
-        reason = "unverified"
-        stationary_cache.invalidate()
-        v_frame = None
-        v_batch = None
-        detect_occupied = set(occupied_sheets) | {plan.target.material}
-        try:
-            time.sleep(0.25)
-            v_frame = detector.grab_frame(args.cam_url)
-            # 방금 놓은 대상 색종이도 점유로 취급해 시안 WB로 색종이 비율이 높은 실제 종이공 오차단을 막고,
-            # 저신뢰(<DROP_VERIFY_MIN_CONF) 빈 색종이 오검출은 걸러낸다.
-            v_batch = _detect_once(
-                v_frame,
-                occupied_set=detect_occupied,
-                use_state_judge=False,
-                fast_only_override=True,
-            )
-            verified, reason = _evaluate_after_pick(v_batch, plan, latest_batch["batch"])
-        except Exception as exc:
-            reason = f"verify_err:{exc}"
-
-        if verified:
-            occupied_sheets.add(plan.target.material)
-        if v_frame is not None and v_batch is not None:
-            cache_batch = v_batch if detect_occupied == occupied_sheets else None
-            stationary_cache.store(v_frame, cache_batch, set(occupied_sheets))
-        _write_run_state(
-            {
-                "phase": "placed" if verified else "missed",
-                "profile": args.profile,
-                "active_track_id": plan.target.track_id,
-                "active_material": plan.target.material,
-                "strategy": plan.strategy_primitive,
-                "verified": verified,
-                "verify_reason": reason,
-                "target_xy_cm": [plan.grasp_tip_cm[0], plan.grasp_tip_cm[1]],
-                "drop_xy_cm": [plan.drop.target_xy_cm[0], plan.drop.target_xy_cm[1]],
-                "occupied_sheets": sorted(occupied_sheets),
-            }
-        )
-        return verified
+    vision_session = LiveVisionSession(
+        detector,
+        cam_url=args.cam_url,
+        profile=args.profile,
+        max_picks=args.max_picks,
+        use_depth=bool(args.use_depth),
+    )
 
     speed_cli = HardwareClient(robot_base_url=args.robot_url, dry_run=False, timeout_s=5.0)
     prev_stage_policy = "risk"
@@ -955,25 +966,21 @@ def main() -> int:
             recorder=recorder,
             settings=_orchestrator_settings(args, st),
         )
-        def _invalidate_caches() -> None:
-            stationary_cache.invalidate()
-            depth_scene_cache["valid"] = False
-
-        _attach_arm_move_invalidation(orch.arm, _invalidate_caches)
-        orch.vision = live_vision
-        orch.bridge = bridge if (args.test2 or args.object_card is not None) else None
-        orch.crop_fn = crop_fn
-        orch.footprint_fn = footprint_fn
-        orch.rim_hint_fn = rim_hint_fn
-        orch.cup_obs_fn = cup_obs_fn
-        orch.pre_insert_check_fn = pre_insert_check_fn
+        _attach_arm_move_invalidation(orch.arm, vision_session.invalidate_caches)
+        orch.vision = vision_session
+        orch.bridge = bridge if uses_vlm else None
+        orch.crop_fn = vision_session.crop_for
+        orch.footprint_fn = vision_session.footprint_for
+        orch.rim_hint_fn = vision_session.rim_hint_for
+        orch.cup_obs_fn = vision_session.cup_obs_for
+        orch.pre_insert_check_fn = vision_session.pre_insert_check
         orch.test_lift_check_fn = None
-        orch.carry_check_fn = carry_check_fn
+        orch.carry_check_fn = vision_session.carry_check
         orch.allow_rim_pinch = bool(args.allow_rim_pinch)
         orch.allow_reposition = bool(args.allow_reposition)
         orch.vlm_other_policy = str(args.vlm_other_policy)
         orch.strategy_overrides = strategy_overrides
-        orch.success_fn = after_pick_check
+        orch.success_fn = vision_session.after_pick_check
         # 이 판 동안 VLM 답을 (YOLO 재질, 격자 위치) 키로 기억한다(`stage_select.select_candidates`의 `vlm_cache`).
         vlm_cache: Dict[Any, Any] = {}
         orch.vlm_cache = vlm_cache  # type: ignore[attr-defined]
@@ -1000,18 +1007,12 @@ def main() -> int:
                 "stop_reason": result.stop_reason if result is not None else "aborted",
                 "elapsed_s": result.elapsed_s if result is not None else 0.0,
                 "n_success": result.n_success if result is not None else 0,
-                "occupied_sheets": sorted(occupied_sheets),
+                "occupied_sheets": sorted(vision_session.occupied_sheets),
             }
         )
 
     # 종료 후 최종 리본 카메라 스냅샷 저장
-    try:
-        time.sleep(0.4)
-        final_frame = detector.grab_frame(args.cam_url)
-        final_batch = _detect_once(final_frame, occupied_set=occupied_sheets)
-        detector.save_debug_overlay(final_frame, final_batch, args.after_image)
-    except Exception:
-        pass
+    vision_session.save_final_overlay(args.after_image)
 
     summary = {
         "stop_reason": result.stop_reason,
@@ -1033,8 +1034,8 @@ def main() -> int:
             for p in result.picks
         ],
         "log": result.log,
-        "grasp_center_shifts": grasp_center_shift_log,
-        "latent_shadow_log": latent_shadow_log,
+        "grasp_center_shifts": vision_session.grasp_center_shift_log,
+        "latent_shadow_log": vision_session.latent_shadow_log,
         "latent": latent_info,
         "proposal_backend": args.proposal_backend,
     }
