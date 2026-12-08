@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import logging
 import math
@@ -27,7 +28,9 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"
     os.environ.pop(_k, None)
 urllib.request.install_opener(build_opener(ProxyHandler({})))
 
+from dofbot_hybrid.config import PACKAGE_ROOT, load_json_config  # noqa: E402
 from dofbot_hybrid.hw_client import HardwareClient  # noqa: E402
+from dofbot_hybrid.latent_classifier import build_latent_classifier  # noqa: E402
 from dofbot_hybrid.live_detector import DetectionBatch, LiveRibbonDetector  # noqa: E402
 from dofbot_hybrid.orchestrator import (  # noqa: E402
     OracleOrchestrator,
@@ -44,6 +47,39 @@ SCATTER_TARGETS_CM: Dict[str, Tuple[float, float]] = {
 }
 
 
+def _build_open_world() -> Tuple[Any, Any]:
+    exp_dir = str(PACKAGE_ROOT / "experiments")
+    if exp_dir not in sys.path:
+        sys.path.insert(0, exp_dir)
+    mod = importlib.import_module("20261208_open_world_engine.open_world_engine")
+    ow = mod.OpenWorldTabletopBackend(use_yoloe=True, use_sam_refine=True, use_self_cal_anomaly=True)
+    lat = build_latent_classifier(load_json_config("vision.json"), mode="assist")
+    if lat is not None:
+        lat.warmup()
+    return ow, lat
+
+
+def _relabel_sheet_others(
+    batch: DetectionBatch,
+    sheet_centers_cm: Dict[str, Tuple[float, float]],
+    radius_cm: float = 5.5,
+) -> DetectionBatch:
+    new_objs: List[DetectedObject] = []
+    for o in batch.objects:
+        if o.material == "other":
+            best_mat: Optional[str] = None
+            best_d = radius_cm
+            for mat, (sx, sy) in sheet_centers_cm.items():
+                d = math.hypot(float(o.x_cm) - float(sx), float(o.y_cm) - float(sy))
+                if d <= best_d:
+                    best_d = d
+                    best_mat = mat
+            if best_mat is not None:
+                o = replace(o, material=best_mat, confidence=max(0.75, float(o.confidence)))
+        new_objs.append(o)
+    return replace(batch, objects=new_objs)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="색종이 위 정렬 물체를 빈 작업 공간으로 안전 분산")
     ap.add_argument("--approved", action="store_true", help="사용자 실기 실행 승인 플래그")
@@ -52,6 +88,12 @@ def main() -> int:
     ap.add_argument("--robot-url", default="http://127.0.0.1:5560")
     ap.add_argument("--only", choices=("paper", "vinyl", "plastic"), default=None, help="특정 재질 1개만 분산 이동")
     ap.add_argument("--vinyl-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="비닐 목표 분산 좌표(cm)")
+    ap.add_argument(
+        "--proposal-backend",
+        choices=("yolo", "open_world"),
+        default="yolo",
+        help="물체 인식 백엔드 (yolo=기존, open_world=OpenWorld+Latent)",
+    )
     ap.add_argument(
         "--snapshot-out",
         type=Path,
@@ -79,14 +121,34 @@ def main() -> int:
         on_sheet_exit_margin_cm=2.5,
     )
     detector = LiveRibbonDetector()
+    ow_backend, latent_clf = _build_open_world() if args.proposal_backend == "open_world" else (None, None)
+    orig_sheet_centers = dict(st.sheet_centers_cm)
     latest: Dict[str, Optional[DetectionBatch]] = {"batch": None}
     all_sheets_occupied = {"paper", "vinyl", "plastic"}
+
+    def _detect(
+        frame_bgr: Any,
+        *,
+        occupied_set: set[str],
+        fast_only: bool = False,
+        relabel: bool = False,
+    ) -> DetectionBatch:
+        if ow_backend is not None:
+            b = ow_backend.detect_batch(
+                frame_bgr,
+                latent_classifier=latent_clf,
+                fast_only=fast_only,
+                occupied_sheets=occupied_set,
+            )
+        else:
+            b = detector.detect_frame(frame_bgr, occupied_sheets=occupied_set, use_state_judge=False)
+        return _relabel_sheet_others(b, orig_sheet_centers) if relabel else b
 
     # --only 지정 시 나머지 재질의 목표 좌표를 현재 감지 위치로 맞춰 후보는 제외하되 이웃 장애물(scene)에는 유지한다.
     if args.only is not None:
         probe_frame = detector.grab_frame(args.cam_url)
         detector.reset_posture_history()
-        probe_batch = detector.detect_frame(probe_frame, occupied_sheets=all_sheets_occupied, use_state_judge=False)
+        probe_batch = _detect(probe_frame, occupied_set=all_sheets_occupied, fast_only=False, relabel=True)
         for po in probe_batch.objects:
             if po.material != args.only and po.material in targets:
                 targets[po.material] = (float(po.x_cm), float(po.y_cm))
@@ -95,11 +157,12 @@ def main() -> int:
     def vision_fn() -> List[DetectedObject]:
         time.sleep(0.35)
         detector.reset_posture_history()
-        frame = detector.grab_frame(args.cam_url)
-        batch = detector.detect_frame(frame, occupied_sheets=all_sheets_occupied, use_state_judge=False)
-        for _ in range(2):
+        n_frames = 1 if ow_backend is not None else 3
+        batch: Optional[DetectionBatch] = None
+        for _ in range(n_frames):
             frame = detector.grab_frame(args.cam_url)
-            batch = detector.detect_frame(frame, occupied_sheets=all_sheets_occupied, use_state_judge=False)
+            batch = _detect(frame, occupied_set=all_sheets_occupied, fast_only=False, relabel=True)
+        assert batch is not None
         latest["batch"] = batch
         return list(batch.objects)
 
@@ -107,15 +170,15 @@ def main() -> int:
         time.sleep(float(st.settle_s))
         detector.reset_posture_history()
         frame = detector.grab_frame(args.cam_url)
-        v_batch = detector.detect_frame(frame, occupied_sheets=all_sheets_occupied, use_state_judge=False)
+        v_batch = _detect(frame, occupied_set=all_sheets_occupied, fast_only=True, relabel=False)
         tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
         gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
         at_target = any(
-            o.material == plan.target.material and math.hypot(o.x_cm - tx, o.y_cm - ty) <= 6.5
+            (o.material == plan.target.material or o.material == "other") and math.hypot(o.x_cm - tx, o.y_cm - ty) <= 6.5
             for o in v_batch.objects
         )
         left_origin = not any(
-            o.material == plan.target.material and math.hypot(o.x_cm - gx, o.y_cm - gy) <= 2.5
+            math.hypot(o.x_cm - gx, o.y_cm - gy) <= 2.5
             for o in v_batch.objects
         )
         return at_target or left_origin
@@ -157,7 +220,7 @@ def main() -> int:
     time.sleep(0.4)
     snap_frame = detector.grab_frame(args.cam_url)
     detector.reset_posture_history()
-    snap_batch = detector.detect_frame(snap_frame, occupied_sheets=set(), use_state_judge=False)
+    snap_batch = _detect(snap_frame, occupied_set=set(), fast_only=False, relabel=False)
     detector.save_debug_overlay(snap_frame, snap_batch, args.snapshot_out)
 
     summary = {
