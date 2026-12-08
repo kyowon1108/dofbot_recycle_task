@@ -97,6 +97,7 @@ def evaluate_model_dir(name: str, model_dir: Path, rows: List[Dict[str, Any]], e
     ep_crops = 0
     ep_target_ok = 0
     ep_target_tot = 0
+    ep_target_present = 0
     r7_lying_fixed = None
     r93_vinyl_ood = None
     for ep in ep_dirs:
@@ -121,12 +122,14 @@ def evaluate_model_dir(name: str, model_dir: Path, rows: List[Dict[str, Any]], e
             if "190819_vinyl" in ep.name and o.track_id == 3:
                 r93_vinyl_ood = {"material": lr.material, "is_ood": lr.is_ood, "ood_reason": lr.ood_reason}
         tobs = meta.get("target_obs") or {}
-        if isinstance(tobs, dict) and "x_cm" in tobs and batch.objects:
-            tx, ty = float(tobs["x_cm"]), float(tobs["y_cm"])
-            near = min(batch.objects, key=lambda o: (o.x_cm - tx) ** 2 + (o.y_cm - ty) ** 2)
-            if (near.x_cm - tx) ** 2 + (near.y_cm - ty) ** 2 <= 9.0:
-                ep_target_tot += 1
-                ep_target_ok += int(near.material == meta.get("material"))
+        if isinstance(tobs, dict) and "x_cm" in tobs:
+            ep_target_present += 1
+            if batch.objects:
+                tx, ty = float(tobs["x_cm"]), float(tobs["y_cm"])
+                near = min(batch.objects, key=lambda o: (o.x_cm - tx) ** 2 + (o.y_cm - ty) ** 2)
+                if (near.x_cm - tx) ** 2 + (near.y_cm - ty) ** 2 <= 9.0:
+                    ep_target_tot += 1
+                    ep_target_ok += int(near.material == meta.get("material"))
 
     for d in (r33, r33_r8, lcs78, n9, sfp, sfp_r8, o11_paper, o11_tools):
         d.pop("maha", None)
@@ -154,7 +157,8 @@ def evaluate_model_dir(name: str, model_dir: Path, rows: List[Dict[str, Any]], e
             "count": len(ep_dirs),
             "crops": ep_crops,
             "yolo_agree": f"{ep_agree}/{ep_crops}",
-            "target_acc": f"{ep_target_ok}/{ep_target_tot}",
+            "target_acc_detected": f"{ep_target_ok}/{ep_target_tot}",
+            "target_acc_all_present": f"{ep_target_ok}/{ep_target_present}",
             "round7_lying_yakult": r7_lying_fixed,
             "r93_vinyl3": r93_vinyl_ood,
         },
@@ -179,9 +183,8 @@ def main() -> None:
     runs_root = args.outputs_dir / "runs"
     if runs_root.is_dir():
         for rdir in sorted(p for p in runs_root.iterdir() if p.is_dir() and (p / "head.pt").is_file()):
-            for gm in ("mahalanobis", "energy"):
-                for mc in (False, True):
-                    results.append(evaluate_model_dir(f"{rdir.name}__{gm}__mask{int(mc)}", rdir, rows, ep_dirs, gate_mode=gm, mask_crop=mc))
+            for gm in ("softmax_maha",):
+                results.append(evaluate_model_dir(f"{rdir.name}__{gm}", rdir, rows, ep_dirs, gate_mode=gm, mask_crop=False))
 
     out_json = args.outputs_dir / "p1_pareto_summary.json"
     out_json.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")

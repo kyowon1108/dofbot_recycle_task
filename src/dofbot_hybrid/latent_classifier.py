@@ -405,7 +405,7 @@ def _evaluate_classification_decisions(
             else np.zeros(len(probs_mat), dtype=bool)
         )
         is_ood = pred_other | low_sm | low_maha
-        is_bg_fp = p_other >= float(other_prob_thr)
+        is_bg_fp = (pred_other & low_sm) | (p_other >= float(other_prob_thr))
         return is_ood, is_bg_fp
 
     if ood_gate_mode == "mahalanobis" and mahalanobis is not None and ood_maha_threshold is not None:
@@ -517,7 +517,11 @@ class LatentMaterialPostureClassifier:
             if ood_maha_threshold is not None
             else float(payload.get("ood_maha_threshold", self.thr95_maha))
         )
-        default_sm_thr = stats["thr95_softmax_target"].item() if "thr95_softmax_target" in stats.files else payload.get("ood_softmax_threshold")
+        default_sm_thr = (
+            stats["thr95_softmax_target"].item()
+            if "thr95_softmax_target" in stats.files
+            else (stats["thr95_softmax_max_target"].item() if "thr95_softmax_max_target" in stats.files else payload.get("ood_softmax_threshold"))
+        )
         self.ood_softmax_threshold: Optional[float] = (
             float(ood_softmax_threshold)
             if ood_softmax_threshold is not None
