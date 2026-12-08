@@ -56,6 +56,10 @@ class SceneDetector(ABC):
         """어안 픽셀 좌표 (N, 2) -> 로봇 수평면 z=z_cm 좌표 (N, 2) cm."""
         raise NotImplementedError(f"{type(self).__name__} does not implement pixel_to_robot_plane")
 
+    def robot_to_pixel_3d(self, pts_xyz_cm: np.ndarray) -> np.ndarray:
+        """로봇 좌표 3D 포인트 (N, 3) cm -> 어안 이미지 픽셀 (N, 2)."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement robot_to_pixel_3d")
+
     @abstractmethod
     def detect(
         self,

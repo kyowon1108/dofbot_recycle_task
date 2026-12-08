@@ -54,6 +54,9 @@ class YoloSceneDetector(SceneDetector):
     def pixel_to_robot_plane(self, pts_px: np.ndarray, *, z_cm: float = 0.0) -> np.ndarray:
         return self.detector.pixel_to_robot_plane(pts_px, z_cm=z_cm)
 
+    def robot_to_pixel_3d(self, pts_xyz_cm: np.ndarray) -> np.ndarray:
+        return self.detector.robot_to_pixel_3d(pts_xyz_cm)
+
     def detect(
         self,
         frame_bgr: np.ndarray,
@@ -124,6 +127,9 @@ class OpenWorldSceneDetector(SceneDetector):
 
     def pixel_to_robot_plane(self, pts_px: np.ndarray, *, z_cm: float = 0.0) -> np.ndarray:
         return self.helper_detector.pixel_to_robot_plane(pts_px, z_cm=z_cm)
+
+    def robot_to_pixel_3d(self, pts_xyz_cm: np.ndarray) -> np.ndarray:
+        return self.helper_detector.robot_to_pixel_3d(pts_xyz_cm)
 
     def set_deadline(self, deadline_monotonic: Optional[float]) -> None:
         self.backend.set_deadline(deadline_monotonic)

@@ -36,8 +36,7 @@ import numpy as np
 from ..config import PACKAGE_ROOT, load_arm_limits, load_sheets_5cm
 from ..grasp_strategy import select_grasp_strategy
 from ..kinematics import base_angle as _base_angle, servo_to_real, tip_state
-from ..latent_classifier import build_latent_classifier, latent_detector_kwargs, resolve_latent_mode
-from ..live_detector import LiveRibbonDetector
+from ..latent_classifier import build_latent_classifier, resolve_latent_mode
 from ..orchestrator import (
     ADJACENT_PLACED_SKIP_RADIUS_CM,
     PlanError,
@@ -47,6 +46,7 @@ from ..orchestrator import (
     plan_pick_with_fallback,
     select_candidates as _select_candidates,
 )
+from ..perception import DetectorFactory, SceneDetector
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
 from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
 from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
@@ -80,15 +80,19 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         robot_base_url: str = "http://127.0.0.1:5560",
         listen_port: int = 8795,
         enable_vision: bool = True,
+        proposal_backend: Optional[str] = None,
+        vision_fast_only: bool = True,
     ):
         self.cam_base_url = cam_base_url
         self.robot_base_url = robot_base_url
         self.listen_port = listen_port
         self.enable_vision = enable_vision
+        self.proposal_backend = proposal_backend
+        self.vision_fast_only = bool(vision_fast_only)
         self._vision_lock = threading.Lock()
         self._vision_cache: Optional[Dict[str, Any]] = None
         self._vision_ts: float = 0.0
-        self._detector: Optional[LiveRibbonDetector] = None
+        self._detector: Optional[SceneDetector] = None
         self.vision_ttl_s: float = DASHBOARD_VISION_TTL_S
         super().__init__(server_address, DashboardHandler)
 
@@ -207,14 +211,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             try:
                 if srv._detector is None:
-                    # 실기(run_real_round.py)와 같은 팩토리·설정(configs/vision.json latent.mode)으로 분류기를 연결한다.
+                    # 실기(run_real_round.py)와 같은 팩토리·설정(configs/vision.json)으로 통합 검출기를 생성한다.
                     latent_mode = resolve_latent_mode()
                     latent_clf = build_latent_classifier(mode=latent_mode)
-                    srv._detector = LiveRibbonDetector(
-                        **latent_detector_kwargs(LiveRibbonDetector, latent_clf, latent_mode)
+                    if latent_clf is not None:
+                        latent_clf.warmup()
+                    backend_name = DetectorFactory.resolve_backend(srv.proposal_backend)
+                    srv._detector = DetectorFactory.create(
+                        backend_name,
+                        latent_classifier=latent_clf,
+                        latent_mode=latent_mode,
+                        fast_only=srv.vision_fast_only,
                     )
                 frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
-                batch = srv._detector.detect_frame(frame)
+                batch = srv._detector.detect(frame, fast_only=srv.vision_fast_only)
                 bins = load_sheets_5cm().get("bins", {})
                 orch_settings = load_orchestrator_settings("conservative")
                 orch_materials = orch_settings.materials
@@ -491,7 +501,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     "cached": False,
                     "updated_at": time.strftime("%H:%M:%S"),
                     "count": len(objects_out),
-                    "latent_enabled": bool(getattr(srv._detector, "latent_classifier", None) is not None),
+                    "proposal_backend": srv._detector.name,
+                    "vision_fast_only": srv.vision_fast_only,
+                    "latent_enabled": bool(
+                        getattr(srv._detector, "latent_classifier", None) is not None
+                        or getattr(getattr(srv._detector, "detector", None), "latent_classifier", None) is not None
+                    ),
                     "latent_notes": list(getattr(batch, "latent_notes", ()) or ()),
                     "objects": objects_out,
                     "decision": decision,
@@ -661,6 +676,8 @@ def create_server(
     cam_base_url: str = "http://169.254.10.10:5558",
     robot_base_url: str = "http://127.0.0.1:5560",
     enable_vision: bool = True,
+    proposal_backend: Optional[str] = None,
+    vision_fast_only: bool = True,
 ) -> DashboardHTTPServer:
     return DashboardHTTPServer(
         (host, int(port)),
@@ -668,6 +685,8 @@ def create_server(
         robot_base_url=robot_base_url,
         listen_port=int(port),
         enable_vision=enable_vision,
+        proposal_backend=proposal_backend,
+        vision_fast_only=vision_fast_only,
     )
 
 
@@ -677,8 +696,17 @@ def run_server(
     *,
     cam_base_url: str = "http://169.254.10.10:5558",
     robot_base_url: str = "http://127.0.0.1:5560",
+    proposal_backend: Optional[str] = None,
+    vision_fast_only: bool = True,
 ) -> None:
-    srv = create_server(host, port, cam_base_url=cam_base_url, robot_base_url=robot_base_url)
+    srv = create_server(
+        host,
+        port,
+        cam_base_url=cam_base_url,
+        robot_base_url=robot_base_url,
+        proposal_backend=proposal_backend,
+        vision_fast_only=vision_fast_only,
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

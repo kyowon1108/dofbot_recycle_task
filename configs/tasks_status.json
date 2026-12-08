@@ -1,5 +1,5 @@
 {
-  "updated_at": "18:03",
+  "updated_at": "01:51",
   "tasks": [
     {
       "id": "bootstrap",
@@ -84,20 +84,52 @@
     {
       "id": "real-round",
       "title": "실기 1판 Oracle 실행 + 녹화",
-      "status": "pending",
+      "status": "done",
       "owner": "Antigravity",
-      "summary": "5560 실기 연결·YOLO 검출기·run_real_round.py 준비 완료 (작업판 물체 배치 대기)",
-      "updated_at": "18:07"
+      "summary": "OpenWorld 풀 파이프라인 실기 1판 3/3 성공 완료(97.7s) 및 10Hz 녹화 검증",
+      "updated_at": "01:26"
+    },
+    {
+      "id": "latent-p1-v2",
+      "title": "P1 Latent DINOv2 ViT-B/14 승격",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "dinov2_vitb14__lora_last2(MPS 31.3ms, Maha AUROC 0.9897) + softmax_maha 게이트 적용",
+      "updated_at": "00:48"
+    },
+    {
+      "id": "openworld-oop",
+      "title": "OpenWorld OOP 패키지 · 기본값 전환",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "dofbot_hybrid.perception(SceneDetector/DetectorFactory) 승격 및 대시보드/실기 기본값 통합(441 passed)",
+      "updated_at": "01:51"
     }
   ],
   "models": [
     {
-      "category": "비전 1차",
-      "name": "YOLO v10",
-      "model_id": "seg26m_v10_best.pt",
-      "role": "실시간 세그멘테이션 · 재질 탐지 (54.5 MB)",
+      "category": "비전 1차 (기본)",
+      "name": "OpenWorld Engine",
+      "model_id": "YOLOE-26m-pf + MoGe-2 + SelfCalDINO + SAM2.1",
+      "role": "조명 불변 오픈월드 제안 · 3D 높이/분할 (29개+ 테스트)",
       "status": "ready",
-      "metric": "SHA-256 검증"
+      "metric": "Warm 1.73s / Fast 0.31s"
+    },
+    {
+      "category": "잠재 분류/OOD",
+      "name": "DINOv2 ViT-B/14 LoRA",
+      "model_id": "models/latent_distill_v2_vitb14_lora",
+      "role": "재질·자세 보조 분류 + softmax_maha OOD 게이트",
+      "status": "ready",
+      "metric": "31.3ms / FPR95 0%"
+    },
+    {
+      "category": "오픈월드 VLM",
+      "name": "Qwen3-VL-8B MLX",
+      "model_id": "qwen3-vl-8b-instruct-mlx-8bit",
+      "role": "OPEN_WORLD_JSON_PROMPT (OOD/미지 물체 에스컬레이션)",
+      "status": "ready",
+      "metric": "32/33 · Warm ~2.5s"
     },
     {
       "category": "VLA 정책",
@@ -108,12 +140,12 @@
       "metric": "로컬 가중치"
     },
     {
-      "category": "Test 2 VLM",
-      "name": "Qwen2.5-VL-3B",
-      "model_id": "Qwen/Qwen2.5-VL-3B-Instruct",
-      "role": "2단 미지 물체 재질 분류 (비닐 형태 재확인)",
+      "category": "비전 1차 (폴백)",
+      "name": "YOLO v10",
+      "model_id": "seg26m_v10_best.pt",
+      "role": "--proposal-backend yolo 전용 레거시 세그멘테이션 (54.5 MB)",
       "status": "ready",
-      "metric": "9/9 (734~823ms)"
+      "metric": "SHA-256 검증"
     },
     {
       "category": "메인 에이전트",
