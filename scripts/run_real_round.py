@@ -324,7 +324,11 @@ def _cup_observation_for(batch: DetectionBatch, obj: DetectedObject) -> Optional
     빨간 바닥 마커 좌표(`red_marker_xy_cm`)는 검출 배치에 남지 않아 넘기지 않는다(마커 비율은 크롭 전체에서 다시 잰다).
     """
     detected = next((o for o in batch.objects if o.track_id == obj.track_id), None)
-    if detected is not None and detected.material != obj.material:
+    if detected is not None and (
+        detected.material != obj.material
+        or detected.posture != obj.posture
+        or abs(float(detected.height_cm) - float(obj.height_cm)) >= 0.4
+    ):
         return analyze_cup_observation(obj, batch.footprints_cm.get(obj.track_id),
                                        crop_bgr=batch.crops_bgr.get(obj.track_id))
     return batch.cup_observations.get(obj.track_id)
@@ -370,6 +374,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--vlm-other-policy", choices=VLM_OTHER_POLICIES, default="allow",
         help="YOLO other 물체 VLM 상정 정책: allow=VLM에 물어 분류 시 포함, skip=VLM에 묻지 않고 안전 제외",
+    )
+    ap.add_argument(
+        "--vlm-prompt", choices=("MATERIAL_PROMPT", "MATERIAL_LABEL_PROMPT", "OPEN_WORLD_JSON_PROMPT"), default=None,
+        help="Qwen3-VL MLX 프롬프트 오버라이드 (미지정 시 configs/vision.json 설정 사용)",
     )
     return ap
 
@@ -448,6 +456,18 @@ def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBri
         # 상태 판정기와 백엔드를 공유한 Qwen을 그대로 감싸 모델을 한 번만 적재한다.
         qwen = bridge.vlm_classifier
         bridge.vlm_classifier = build_vlm_classifier(args.object_card, qwen.model_path, qwen=qwen)
+    vlm_prompt = getattr(args, "vlm_prompt", None)
+    if vlm_prompt is not None:
+        from dofbot_hybrid.qwen3_mlx_classifier import PROMPTS, Qwen3MLXClassifier
+
+        if bridge.vlm_classifier is None:
+            bridge.ensure_vlm_classifier()
+        if isinstance(bridge.vlm_classifier, Qwen3MLXClassifier):
+            ans_fmt = "json" if vlm_prompt == "OPEN_WORLD_JSON_PROMPT" else "material"
+            new_settings = replace(bridge.vlm_classifier.settings, prompt_name=vlm_prompt)
+            new_profile = replace(bridge.vlm_classifier.profile, prompt=PROMPTS[vlm_prompt], answer_format=ans_fmt)
+            bridge.vlm_classifier.settings = new_settings
+            bridge.vlm_classifier.profile = new_profile
     return bridge
 
 
@@ -505,6 +525,7 @@ def main() -> int:
     grasp_center_shift_log: List[Dict[str, Any]] = []
     latent_shadow_log: List[Dict[str, Any]] = []
     vision_calls = [0]
+    vision_deadline: Dict[str, Optional[float]] = {"deadline": None}
 
     # 결정용 인식 프레임 수: 팔 동작 직후 이전 자세 이력이 남지 않도록 매번 이력을 지우고
     # 연속 프레임을 본다(configs/sheets_5cm.json posture_history.decision_frames 근거 참고).
@@ -596,7 +617,9 @@ def main() -> int:
                         {"track_id": o.track_id, "mask_px": batch.masks_px.get(o.track_id, [])}
                         for o in objs_out
                     ]
-                    raw_depth = estimate_moge2_scene_details(tmp_jpg, depth_in, calib_dict=calib_dict)
+                    raw_depth = estimate_moge2_scene_details(
+                        tmp_jpg, depth_in, calib_dict=calib_dict, deadline_monotonic=vision_deadline["deadline"]
+                    )
                 latest_depth.update(raw_depth)
                 depth_scene_cache["details"] = {
                     _d_spot(o): dict(raw_depth[o.track_id])
@@ -649,16 +672,18 @@ def main() -> int:
                 new_x, new_y, new_w, new_l, new_yaw = o.x_cm, o.y_cm, o.width_cm, o.length_cm, o.grasp_yaw_deg
                 u_min_v: Optional[Tuple[float, float]] = None
                 u_maj_v: Optional[Tuple[float, float]] = None
+                rob_for_center: Optional[np.ndarray] = None
                 if valid_depth and len(poly) >= 3 and (new_posture != o.posture or abs(fh - o.height_cm) >= 0.4):
                     is_up_cup = o.material == "plastic" and new_posture in ("standing", "upright") and o.width_cm >= CUP_UPRIGHT_MIN_WIDTH_CM
                     pz = round(fh * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
                     rob_re = detector.pixel_to_robot_plane(np.asarray(poly, dtype=float), z_cm=pz)
                     if len(rob_re) >= 3 and np.all(np.isfinite(rob_re)):
                         rx, ry, rw, rl, u_maj_v, u_min_v, ryaw = _rect_geometry(rob_re)
-                        (rx, ry), _ = _choose_grasp_center(o.material, rob_re, (rx, ry))
                         new_x, new_y, new_w, new_l, new_yaw = round(rx, 2), round(ry, 2), round(rw, 2), round(rl, 2), ryaw
+                        rob_for_center = rob_re
                         batch.footprints_cm[o.track_id] = [[round(float(x), 2), round(float(y), 2)] for x, y in rob_re]
-                if valid_depth and (o.material == "paper" or (o.material == "other" and fh >= 3.5)):
+                # 상자(paper/other, 높이 >= 3.5cm)에 한해 측벽 시차 보정 후 파지 중심 보정(_choose_grasp_center) 적용
+                if valid_depth and o.material in ("paper", "other") and fh >= 3.5:
                     if u_min_v is None or u_maj_v is None:
                         rad = math.radians(new_yaw)
                         u_min_v = (math.cos(rad), math.sin(rad))
@@ -666,18 +691,33 @@ def main() -> int:
                     new_x, new_y, new_w, new_l = correct_box_sidewall_geometry(
                         new_x, new_y, new_w, new_l, u_min_v, u_maj_v, fh, detector.c_rob
                     )
-                fused_objs.append(
-                    replace(
-                        o,
-                        x_cm=new_x,
-                        y_cm=new_y,
-                        width_cm=new_w,
-                        length_cm=new_l,
-                        height_cm=fh,
-                        posture=new_posture,
-                        grasp_yaw_deg=new_yaw,
-                    )
+                if rob_for_center is not None:
+                    (cx_c, cy_c), _ = _choose_grasp_center(o.material, rob_for_center, (new_x, new_y))
+                    new_x, new_y = round(cx_c, 2), round(cy_c, 2)
+                fused_obj = replace(
+                    o,
+                    x_cm=new_x,
+                    y_cm=new_y,
+                    width_cm=new_w,
+                    length_cm=new_l,
+                    height_cm=fh,
+                    posture=new_posture,
+                    grasp_yaw_deg=new_yaw,
                 )
+                fused_objs.append(fused_obj)
+                if fused_obj.material == "plastic" and (
+                    fused_obj.posture != o.posture or abs(fused_obj.height_cm - o.height_cm) >= 0.4
+                ):
+                    cup_new = analyze_cup_observation(
+                        fused_obj,
+                        batch.footprints_cm.get(o.track_id),
+                        crop_bgr=batch.crops_bgr.get(o.track_id),
+                    )
+                    if cup_new is not None:
+                        batch.cup_observations[o.track_id] = cup_new
+                    else:
+                        batch.cup_observations.pop(o.track_id, None)
+            batch.objects = list(fused_objs)
             objs_out = fused_objs
         _write_run_state(
             {
@@ -700,6 +740,8 @@ def main() -> int:
             }
         )
         return objs_out
+
+    live_vision.set_deadline = lambda d: vision_deadline.__setitem__("deadline", d)  # type: ignore[attr-defined]
 
     def crop_fn(obj: DetectedObject):
         b = latest_batch["batch"]

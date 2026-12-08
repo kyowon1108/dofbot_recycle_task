@@ -63,7 +63,7 @@ BACKBONE_SPECS: Dict[str, Dict[str, Any]] = {
         "source": "models--Ruicheng--moge-2-vitb-normal",
     },
 }
-OOD_GATE_MODES: Tuple[str, ...] = ("energy", "mahalanobis", "hybrid")
+OOD_GATE_MODES: Tuple[str, ...] = ("energy", "mahalanobis", "hybrid", "softmax_maha")
 DEFAULT_INPUT_SIZE: int = 256
 DEFAULT_PAD_VAL: int = 114
 DEFAULT_HIDDEN_DIM: int = 256
@@ -363,7 +363,7 @@ def _mahalanobis_scores(Z_n: np.ndarray, means: np.ndarray, inv_cov: np.ndarray)
     dists = []
     for c in range(3):
         d = Z_64 - means64[c]
-        dists.append(np.einsum("nd,dd,nd->n", d, inv64, d))
+        dists.append(np.einsum("ni,ij,nj->n", d, inv64, d))
     return -np.min(np.stack(dists, axis=1), axis=1).astype(np.float32)
 
 
@@ -377,6 +377,7 @@ def _evaluate_classification_decisions(
     *,
     mahalanobis: Optional[np.ndarray] = None,
     ood_maha_threshold: Optional[float] = None,
+    softmax_target_threshold: Optional[float] = None,
     ood_gate_mode: str = "energy",
 ) -> Tuple[np.ndarray, np.ndarray]:
     """OOD(`is_ood`) 및 빈 색종이 오탐(`is_bg_fp`) 판정 벡터를 계산한다.
@@ -384,13 +385,28 @@ def _evaluate_classification_decisions(
     - `ood_gate_mode="energy"`: `pred_other OR energy < ood_energy_threshold` (기본, kNN 제외).
     - `ood_gate_mode="mahalanobis"`: `pred_other OR mahalanobis < ood_maha_threshold` (LoRA/LogitNorm 이후 주력 게이트).
     - `ood_gate_mode="hybrid"`: `pred_other OR mahalanobis < thr_maha OR energy < thr_ood`.
-    - `is_bg_fp`는 기존 정의 그대로 `thr95_energy`(ood_stats.npz) 기준이다.
+    - `ood_gate_mode="softmax_maha"`: ID 수락은 AND(`!pred_other AND softmax_max_target >= thr AND maha >= thr`), OOD는 OR.
     """
     pred_idx = probs_mat.argmax(axis=1)
     pred_other = pred_idx == MAT_TO_IDX["other"]
     p_other = probs_mat[:, MAT_TO_IDX["other"]]
     thr_ood = float(thr95_energy if ood_energy_threshold is None else ood_energy_threshold)
     low_energy = energy_target < thr_ood
+
+    if ood_gate_mode == "softmax_maha":
+        low_sm = (
+            (probs_mat[:, :3].max(axis=1) < float(softmax_target_threshold))
+            if softmax_target_threshold is not None
+            else np.zeros(len(probs_mat), dtype=bool)
+        )
+        low_maha = (
+            (mahalanobis < float(ood_maha_threshold))
+            if (mahalanobis is not None and ood_maha_threshold is not None)
+            else np.zeros(len(probs_mat), dtype=bool)
+        )
+        is_ood = pred_other | low_sm | low_maha
+        is_bg_fp = p_other >= float(other_prob_thr)
+        return is_ood, is_bg_fp
 
     if ood_gate_mode == "mahalanobis" and mahalanobis is not None and ood_maha_threshold is not None:
         is_ood = pred_other | (mahalanobis < float(ood_maha_threshold))
@@ -419,6 +435,7 @@ class LatentMaterialPostureClassifier:
         expected_backbone_source: Optional[str] = BACKBONE_SOURCE,
         ood_energy_threshold: Optional[float] = None,
         ood_maha_threshold: Optional[float] = None,
+        ood_softmax_threshold: Optional[float] = None,
         ood_gate_mode: Optional[str] = None,
         preprocess_mode: Optional[str] = None,
     ) -> None:
@@ -471,9 +488,10 @@ class LatentMaterialPostureClassifier:
             delta_path = self.head_path.with_name(str(ft_delta_file))
             if not delta_path.is_file():
                 delta_path = base_dir / str(ft_delta_file)
-            if delta_path.is_file():
-                delta_sd = torch.load(delta_path, map_location="cpu", weights_only=False)
-                bb.load_state_dict(delta_sd, strict=False)
+            if not delta_path.is_file():
+                raise FileNotFoundError(f"필수 미세조정 LoRA 가중치 파일을 찾을 수 없습니다: {delta_path}")
+            delta_sd = torch.load(delta_path, map_location="cpu", weights_only=False)
+            bb.load_state_dict(delta_sd, strict=False)
 
         self.backbone = bb.to(self.device).eval()
         self.head = MultiTaskStudentMLP(in_dim=in_dim, hidden_dim=hidden_dim)
@@ -499,6 +517,12 @@ class LatentMaterialPostureClassifier:
             if ood_maha_threshold is not None
             else float(payload.get("ood_maha_threshold", self.thr95_maha))
         )
+        default_sm_thr = stats["thr95_softmax_target"].item() if "thr95_softmax_target" in stats.files else payload.get("ood_softmax_threshold")
+        self.ood_softmax_threshold: Optional[float] = (
+            float(ood_softmax_threshold)
+            if ood_softmax_threshold is not None
+            else (None if default_sm_thr is None else float(default_sm_thr))
+        )
 
     def warmup(self) -> float:
         """더미 크롭으로 1회 추론해 MPS 커널·가중치를 데운다(첫 호출 약 1초). 걸린 시간(ms)을 반환한다."""
@@ -509,7 +533,13 @@ class LatentMaterialPostureClassifier:
     def classify(self, crop_bgr: np.ndarray) -> LatentClassification:
         """단일 BGR 크롭에 대해 재질·자세 및 OOD 판정 결과를 반환한다(kNN은 정보용)."""
         t0 = time.perf_counter()
-        lb = letterbox_256(crop_bgr, size=self.input_size, pad_val=self.pad_val)
+        prep_mode = str(getattr(self, "preprocess_mode", "raw"))
+        img_in = (
+            preprocess_crop_bgr(crop_bgr, pad_val=self.pad_val, apply_gray_world=("wb" in prep_mode))
+            if "wb" in prep_mode
+            else crop_bgr
+        )
+        lb = letterbox_256(img_in, size=self.input_size, pad_val=self.pad_val)
         rgb = np.ascontiguousarray(lb[:, :, ::-1])
         xb = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device).float().mul_(1.0 / 255.0)
 
@@ -537,6 +567,7 @@ class LatentMaterialPostureClassifier:
 
         gate_mode = str(getattr(self, "ood_gate_mode", "energy"))
         maha_thr = float(getattr(self, "ood_maha_threshold", self.thr95_maha))
+        sm_thr = getattr(self, "ood_softmax_threshold", None)
         is_ood_arr, is_bg_arr = _evaluate_classification_decisions(
             pm[None, :],
             energy_arr,
@@ -544,6 +575,7 @@ class LatentMaterialPostureClassifier:
             self.ood_energy_threshold,
             mahalanobis=np.array([maha_val], dtype=np.float32),
             ood_maha_threshold=maha_thr,
+            softmax_target_threshold=sm_thr,
             ood_gate_mode=gate_mode,
         )
         is_ood = bool(is_ood_arr[0])
@@ -554,8 +586,11 @@ class LatentMaterialPostureClassifier:
             reasons.append(f"pred_other({float(pm[MAT_TO_IDX['other']]):.2f})")
         if gate_mode in ("energy", "hybrid") and energy_val < self.ood_energy_threshold:
             reasons.append(f"low_energy({energy_val:.2f}<{self.ood_energy_threshold:.2f})")
-        if gate_mode in ("mahalanobis", "hybrid") and maha_val < maha_thr:
+        if gate_mode in ("mahalanobis", "hybrid", "softmax_maha") and maha_val < maha_thr:
             reasons.append(f"low_maha({maha_val:.1f}<{maha_thr:.1f})")
+        sm_max = float(pm[:3].max())
+        if gate_mode == "softmax_maha" and sm_thr is not None and sm_max < float(sm_thr):
+            reasons.append(f"low_softmax({sm_max:.3f}<{float(sm_thr):.3f})")
         ood_reason = "; ".join(reasons) if reasons else "id_pass"
         if knn_val < self.thr95_knn:
             # kNN은 게이트가 아니라 정보로만 남긴다(회전·각도 차이만으로도 낮아짐).
@@ -612,12 +647,14 @@ def build_latent_classifier(
         model_dir = PACKAGE_ROOT / model_dir
     thr = lat.get("ood_energy_threshold")
     maha_thr = lat.get("ood_maha_threshold")
+    sm_thr = lat.get("ood_softmax_threshold")
     gate_mode = lat.get("ood_gate_mode")
     try:
         return LatentMaterialPostureClassifier(
             model_dir,
             ood_energy_threshold=None if thr is None else float(thr),
             ood_maha_threshold=None if maha_thr is None else float(maha_thr),
+            ood_softmax_threshold=None if sm_thr is None else float(sm_thr),
             ood_gate_mode=None if gate_mode is None else str(gate_mode),
         )
     except Exception as exc:

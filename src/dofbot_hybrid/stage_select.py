@@ -164,6 +164,9 @@ def _relabeled(
     posture, height_cm = estimate_height_and_posture(
         label, obj.x_cm, obj.y_cm, obj.width_cm, obj.length_cm, (math.cos(yaw_rad), math.sin(yaw_rad)),
     )
+    # MoGe-2 등 깊이로 측정된 높은 미학습 상자(other -> paper)는 종이공 규칙 높이(2.4~4.8cm)로 덮어쓰지 않는다.
+    if label == "paper" and obj.material == "other" and float(obj.height_cm) > float(height_cm):
+        height_cm = round(min(14.0, float(obj.height_cm)), 2)
     if (
         label == "plastic"
         and posture == "standing"

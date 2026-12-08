@@ -311,19 +311,30 @@ def infer_nadir_surface(
     moge_repo: Path = DEFAULT_MOGE_REPO,
     resolution_level: int = 5,
     timeout_s: float = 45.0,
+    deadline_monotonic: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """마스크 없이 Virtual Nadir 이미지에서 매트 기준 높이 맵을 추정한다."""
     if not Path(python_bin).exists():
         return None
+    if deadline_monotonic is not None and (float(deadline_monotonic) - time.monotonic()) <= 1.5:
+        return None
     key = f"{python_bin}|{moge_repo}"
     for attempt in range(2):
+        rem = (float(deadline_monotonic) - time.monotonic()) if deadline_monotonic is not None else float(timeout_s)
+        if deadline_monotonic is not None and rem <= (1.5 if attempt == 0 else 2.5):
+            return None
+        eff_timeout = min(float(timeout_s), max(0.5, rem)) if deadline_monotonic is not None else float(timeout_s)
         try:
             with _LOCK:
                 wk = _WORKERS.get(key)
                 if wk is None or not wk.alive:
-                    wk = _SurfaceWorker(Path(python_bin), Path(moge_repo), timeout_s=timeout_s)
+                    wk = _SurfaceWorker(Path(python_bin), Path(moge_repo), timeout_s=eff_timeout)
                     _WORKERS[key] = wk
-            return wk.infer(nadir_bgr, calib, resolution_level=resolution_level, timeout_s=timeout_s)
+            rem_infer = (float(deadline_monotonic) - time.monotonic()) if deadline_monotonic is not None else float(timeout_s)
+            if deadline_monotonic is not None and rem_infer <= 0.5:
+                return None
+            eff_infer_timeout = min(float(timeout_s), max(0.5, rem_infer)) if deadline_monotonic is not None else float(timeout_s)
+            return wk.infer(nadir_bgr, calib, resolution_level=resolution_level, timeout_s=eff_infer_timeout)
         except Exception:
             with _LOCK:
                 dead = _WORKERS.pop(key, None)

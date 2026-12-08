@@ -15,12 +15,14 @@ from dofbot_hybrid.depth_height import (
     fuse_cylinder_posture_log_odds,
     fuse_height_cm,
 )
+from dofbot_hybrid.grasp_strategy import analyze_cup_observation
 from dofbot_hybrid.live_detector import (
     CUP_UPRIGHT_HEIGHT_CM,
     CUP_UPRIGHT_MIN_WIDTH_CM,
     CUP_UPRIGHT_PROJ_PLANE_RATIO,
     YAKULT_MAX_WIDTH_CM,
     YAKULT_STANDING_HEIGHT_CM,
+    DetectionBatch,
     LiveRibbonDetector,
     _choose_grasp_center,
     _rect_geometry,
@@ -187,6 +189,11 @@ class OpenWorldTabletopBackend:
         self.min_geo_height_cm = float(min_geo_height_cm)
         self.tau_sheet_occ = float(tau_sheet_occ)
         self.min_area_nadir_px = int(min_area_nadir_px)
+        self._deadline_monotonic: Optional[float] = None
+
+    def set_deadline(self, deadline_monotonic: Optional[float]) -> None:
+        """판 전역 마감 시각(`time.monotonic()` 기준)을 설정한다."""
+        self._deadline_monotonic = None if deadline_monotonic is None else float(deadline_monotonic)
 
     def _mask_height_p90_p50(
         self, mask: np.ndarray, height_map: Optional[np.ndarray], k_erode: np.ndarray
@@ -229,7 +236,9 @@ class OpenWorldTabletopBackend:
         )
 
         # Cue B: MoGe-2 마스크프리 2-Pass RANSAC+IRLS 표면 높이 (fast_only=True면 생략)
-        surf = None if fast_only else infer_nadir_surface(nadir_bgr, self.projector.calib_payload())
+        surf = None if fast_only else infer_nadir_surface(
+            nadir_bgr, self.projector.calib_payload(), deadline_monotonic=self._deadline_monotonic
+        )
         height_map = surf["height_map_cm"] if surf is not None else None
         mat_mae = float(surf["mat_mae_cm"]) if surf is not None else 9.9
         moge_ms = float(surf["latency_ms"]) if surf is not None else 0.0
@@ -311,14 +320,15 @@ class OpenWorldTabletopBackend:
                     skip_dup = True
                     break
                 if small_contain > 0.65:
-                    # 거대 덩어리(km) 안에 또렷한 독립 물체(m)가 포함된 경우 km에서 m을 도려내고 둘 다 유지
+                    # 거대 덩어리(km) 안에 또렷한 독립 물체(m)가 포함된 경우 km에서 m을 도려내고 단일 최대 연결성분만 유지
                     if karea >= 9000 and area <= 0.65 * karea and raw_conf >= 0.18:
                         rem_raw = km & (cv2.dilate(m.astype(np.uint8), np.ones((7, 7), np.uint8)) == 0)
                         n_r, r_lbls, r_stats, _ = cv2.connectedComponentsWithStats(rem_raw.astype(np.uint8))
                         rem_clean = np.zeros_like(km, dtype=bool)
-                        for rcid in range(1, n_r):
-                            if int(r_stats[rcid, cv2.CC_STAT_AREA]) >= 400:
-                                rem_clean |= r_lbls == rcid
+                        if n_r > 1:
+                            best_rcid = 1 + int(np.argmax(r_stats[1:, cv2.CC_STAT_AREA]))
+                            if int(r_stats[best_rcid, cv2.CC_STAT_AREA]) >= 3000:
+                                rem_clean = r_lbls == best_rcid
                         if int(rem_clean.sum()) >= 3000:
                             lab_diff = float(
                                 np.linalg.norm(
@@ -440,11 +450,17 @@ class OpenWorldTabletopBackend:
                 refined, applied, s_dt = self.sam.refine_mask(nadir_bgr, inst, work, sheet_union)
                 sam_ms += s_dt
                 if applied:
-                    # 정제 결과가 빈 색종이로 확장되지 않았는지 재확인
+                    # 정제 결과가 빈 색종이로 확장되거나 기존 다른 인스턴스와 IoU>0.50으로 겹치면 원본 유지
                     r_area = int(refined.sum())
                     s_ov = float((refined & sheet_union).sum()) / float(max(1, r_area))
                     h90, _, _ = self._mask_height_p90_p50(refined, height_map if scene_depth_valid else None, k_erode)
-                    if not (scene_depth_valid and h90 is not None and s_ov > 0.65 and h90 < 0.65):
+                    dup_sam = False
+                    for fm, _, _ in final_items:
+                        inter = int((refined & fm).sum())
+                        if inter > 0 and (float(inter) / float(max(1, int((refined | fm).sum())))) > 0.50:
+                            dup_sam = True
+                            break
+                    if (not dup_sam) and (not (scene_depth_valid and h90 is not None and s_ov > 0.65 and h90 < 0.65)):
                         inst = refined
                         src = f"{src}+sam"
             final_items.append((inst, src, raw_conf))
@@ -531,17 +547,23 @@ class OpenWorldTabletopBackend:
             },
         }
 
-    def detect_objects(
+    def _evaluate_scene(
         self,
         frame_bgr: np.ndarray,
         *,
         latent_classifier: Optional[Any] = None,
         fast_only: bool = False,
         mask_latent_crop: bool = False,
-    ) -> Tuple[List[DetectedObject], Dict[str, Any]]:
-        """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> DetectedObject 리스트 생성."""
+    ) -> Tuple[DetectionBatch, Dict[str, Any]]:
+        """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> 공통 DetectionBatch 생성."""
         proposals, debug = self.propose(frame_bgr, fast_only=fast_only)
         objects: List[DetectedObject] = []
+        boxes_px: Dict[int, Tuple[int, int, int, int]] = {}
+        crops_bgr: Dict[int, np.ndarray] = {}
+        masks_px: Dict[int, List[List[float]]] = {}
+        footprints_cm: Dict[int, List[List[float]]] = {}
+        cup_observations: Dict[int, Any] = {}
+        grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
         latent_results: Dict[int, Any] = {}
 
         for p in proposals:
@@ -552,16 +574,23 @@ class OpenWorldTabletopBackend:
             cv2.fillPoly(mask_in_crop, [(poly_arr - np.array([float(x1), float(y1)])).astype(np.int32).reshape(-1, 1, 2)], 1)
 
             mat = p.raw_material
+            mat_conf = round(min(0.35, float(p.confidence)), 4)
             lat_res = None
             if latent_classifier is not None:
                 lcrop = mask_crop_with_polygon(crop_bgr, mask_in_crop, dilate_px=2, pad_val=114) if mask_latent_crop else crop_bgr
                 lat_res = latent_classifier.classify(lcrop)
                 latent_results[p.track_id] = lat_res
+                p_targets = [float(lat_res.probs_mat.get(k, 0.0)) for k in ("paper", "vinyl", "plastic")]
+                max_target_prob = max(p_targets) if p_targets else 0.0
                 if not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
                     mat = lat_res.material
+                    mat_conf = round(float(lat_res.probs_mat.get(mat, p.confidence)), 4)
+                else:
+                    # 존재 신뢰도 vs 재질 신뢰도 분리: OOD/other는 항상 낮은 재질 신뢰도로 내려 VLM 에스컬레이션 보장
+                    mat = "other"
+                    mat_conf = round(min(0.35, max_target_prob), 4)
 
             init_z = 2.0 if mat in ("paper", "other") else (1.2 if mat == "vinyl" else 2.25)
-            # fish_poly를 직접 rob_init으로 투영하기 위해 nadir 역투영 사용
             rob_init = self.projector.nadir_pts_to_robot_xy(
                 self.projector.fisheye_pts_to_nadir(poly_arr), z_cm=init_z
             )
@@ -590,26 +619,81 @@ class OpenWorldTabletopBackend:
             plane_z = round(height_cm * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
             rob_pts = self.projector.nadir_pts_to_robot_xy(self.projector.fisheye_pts_to_nadir(poly_arr), z_cm=plane_z)
             cx, cy, width_cm, length_cm, u_maj, u_min, grasp_yaw = _rect_geometry(rob_pts)
-            (cx, cy), _ = _choose_grasp_center(mat, rob_pts, (cx, cy))
-            if p.valid_depth and (mat == "paper" or (mat == "other" and height_cm >= 3.5)):
+            # 측벽 보정 먼저 -> 그 결과 위에서 내접원 파지 중심 보정(_choose_grasp_center)
+            if p.valid_depth and mat in ("paper", "other") and height_cm >= 3.5:
                 cx, cy, width_cm, length_cm = correct_box_sidewall_geometry(
                     cx, cy, width_cm, length_cm, u_min, u_maj, height_cm, self.projector.c_rob
                 )
+            (cx, cy), shift_info = _choose_grasp_center(mat, rob_pts, (cx, cy))
+            if shift_info is not None:
+                grasp_center_shifts[p.track_id] = shift_info
 
-            objects.append(
-                DetectedObject(
-                    track_id=p.track_id,
-                    material=mat,
-                    confidence=p.confidence,
-                    x_cm=round(cx, 2),
-                    y_cm=round(cy, 2),
-                    width_cm=round(width_cm, 2),
-                    length_cm=round(length_cm, 2),
-                    height_cm=round(height_cm, 2),
-                    source="open_world",
-                    posture=posture,
-                    grasp_yaw_deg=grasp_yaw,
-                )
+            obj = DetectedObject(
+                track_id=p.track_id,
+                material=mat,
+                confidence=mat_conf,
+                x_cm=round(cx, 2),
+                y_cm=round(cy, 2),
+                width_cm=round(width_cm, 2),
+                length_cm=round(length_cm, 2),
+                height_cm=round(height_cm, 2),
+                source="open_world",
+                posture=posture,
+                grasp_yaw_deg=grasp_yaw,
             )
+            objects.append(obj)
+            boxes_px[p.track_id] = (int(x1), int(y1), int(x2), int(y2))
+            crops_bgr[p.track_id] = crop_bgr
+            masks_px[p.track_id] = p.mask_px
+            fp_cm = [[round(float(rx), 2), round(float(ry), 2)] for rx, ry in rob_pts]
+            footprints_cm[p.track_id] = fp_cm
+            cup_obs = analyze_cup_observation(obj, fp_cm, crop_bgr=crop_bgr)
+            if cup_obs is not None:
+                cup_observations[p.track_id] = cup_obs
+
+        batch = DetectionBatch(
+            objects=objects,
+            boxes_px=boxes_px,
+            crops_bgr=crops_bgr,
+            masks_px=masks_px,
+            footprints_cm=footprints_cm,
+            cup_observations=cup_observations,
+            grasp_center_shifts=grasp_center_shifts,
+            latent_results=latent_results,
+        )
         debug["latent_results"] = latent_results
-        return objects, debug
+        return batch, debug
+
+    def detect_batch(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        latent_classifier: Optional[Any] = None,
+        fast_only: bool = False,
+        mask_latent_crop: bool = False,
+    ) -> DetectionBatch:
+        """기존 LiveRibbonDetector.detect_frame()과 동일한 DetectionBatch 계약으로 검출 결과를 반환한다."""
+        batch, _ = self._evaluate_scene(
+            frame_bgr,
+            latent_classifier=latent_classifier,
+            fast_only=fast_only,
+            mask_latent_crop=mask_latent_crop,
+        )
+        return batch
+
+    def detect_objects(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        latent_classifier: Optional[Any] = None,
+        fast_only: bool = False,
+        mask_latent_crop: bool = False,
+    ) -> Tuple[List[DetectedObject], Dict[str, Any]]:
+        """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> DetectedObject 리스트 생성."""
+        batch, debug = self._evaluate_scene(
+            frame_bgr,
+            latent_classifier=latent_classifier,
+            fast_only=fast_only,
+            mask_latent_crop=mask_latent_crop,
+        )
+        return batch.objects, debug

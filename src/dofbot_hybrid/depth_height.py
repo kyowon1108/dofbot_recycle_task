@@ -47,6 +47,21 @@ def fuse_height_cm(
     return round(min(max(blended, 0.5), 16.0), 2)
 
 
+def project_z0_xy_to_height_xy(
+    x0_cm: float,
+    y0_cm: float,
+    z_cm: float,
+    cam_pos_cm: Sequence[float] = (-1.765, 9.436, 40.111),
+) -> Tuple[float, float]:
+    """z=0 평면 투영점을 카메라 중심 광선을 따라 실제 높이 `z_cm` 평면 좌표로 시차 보정한다."""
+    cz = float(cam_pos_cm[2])
+    z_eff = max(0.0, min(cz - 5.0, float(z_cm)))
+    t = 1.0 - (z_eff / max(cz, 1.0))
+    rx = float(cam_pos_cm[0]) + t * (float(x0_cm) - float(cam_pos_cm[0]))
+    ry = float(cam_pos_cm[1]) + t * (float(y0_cm) - float(cam_pos_cm[1]))
+    return round(rx, 2), round(ry, 2)
+
+
 def correct_box_sidewall_width_cm(
     raw_width_cm: float,
     x_cm: float,
@@ -342,7 +357,12 @@ def _infer_one(req):
                 bi = int(np.argmax(height_map[rys, rxs]))
                 py, px = int(rys[bi]), int(rxs[bi])
                 if np.isfinite(x_rob_z0[py, px]) and np.isfinite(y_rob_z0[py, px]):
-                    entry["rim_world_xy_cm"] = [round(float(x_rob_z0[py, px]), 2), round(float(y_rob_z0[py, px]), 2)]
+                    cz = float(c_rob[2])
+                    z_rim = max(0.0, min(cz - 5.0, float(height_map[py, px])))
+                    t_rim = 1.0 - (z_rim / max(cz, 1.0))
+                    rx_rim = float(c_rob[0]) + t_rim * (float(x_rob_z0[py, px]) - float(c_rob[0]))
+                    ry_rim = float(c_rob[1]) + t_rim * (float(y_rob_z0[py, px]) - float(c_rob[1]))
+                    entry["rim_world_xy_cm"] = [round(rx_rim, 2), round(ry_rim, 2)]
                     entry["rim_height_cm"] = round(float(height_map[py, px]), 2)
         details[str(tid)] = entry
     return details
@@ -516,9 +536,14 @@ def estimate_moge2_scene_details(
     moge_repo: Path = DEFAULT_MOGE_REPO,
     resolution_level: int = 5,
     timeout_s: float = 45.0,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Virtual Nadir 정규화 + 상주 MoGe-2-ViTB 워커로 물체별 깊이 높이 및 림 피크 좌표를 추정한다."""
+    import time
+
     if not Path(python_bin).exists() or not objects:
+        return {}
+    if deadline_monotonic is not None and (float(deadline_monotonic) - time.monotonic()) <= 1.5:
         return {}
     calib = dict(calib_dict) if calib_dict is not None else _default_calib_payload()
     key = (str(python_bin), str(moge_repo))
@@ -529,13 +554,21 @@ def estimate_moge2_scene_details(
         "calib": calib,
     }
     for attempt in range(2):
+        rem = (float(deadline_monotonic) - time.monotonic()) if deadline_monotonic is not None else float(timeout_s)
+        if deadline_monotonic is not None and rem <= (1.5 if attempt == 0 else 2.5):
+            return {}
+        eff_timeout = min(float(timeout_s), max(0.5, rem)) if deadline_monotonic is not None else float(timeout_s)
         try:
             with _MOGE_WORKERS_LOCK:
                 wk = _MOGE_WORKERS.get(key)
                 if wk is None or not wk.alive:
-                    wk = _MoGePersistentWorker(Path(python_bin), Path(moge_repo), load_timeout_s=timeout_s)
+                    wk = _MoGePersistentWorker(Path(python_bin), Path(moge_repo), load_timeout_s=eff_timeout)
                     _MOGE_WORKERS[key] = wk
-            return wk.infer(payload, timeout_s=timeout_s)
+            rem_infer = (float(deadline_monotonic) - time.monotonic()) if deadline_monotonic is not None else float(timeout_s)
+            if deadline_monotonic is not None and rem_infer <= 0.5:
+                return {}
+            eff_infer_timeout = min(float(timeout_s), max(0.5, rem_infer)) if deadline_monotonic is not None else float(timeout_s)
+            return wk.infer(payload, timeout_s=eff_infer_timeout)
         except Exception:
             with _MOGE_WORKERS_LOCK:
                 dead = _MOGE_WORKERS.pop(key, None)

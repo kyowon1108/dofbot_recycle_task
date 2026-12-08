@@ -156,44 +156,56 @@ class OracleOrchestrator(PickExecutor):
         limit = self.settings.max_picks if max_picks is None else int(max_picks)
         t0 = self.clock()
         round_deadline = t0 + self.settings.time_limit_s
+        wall_deadline = time.monotonic() + max(0.0, float(self.settings.time_limit_s))
+        vlm_clf = getattr(self.bridge, "vlm_classifier", None) if self.bridge is not None else None
+        for target_hook in (self.vision, self.bridge, vlm_clf):
+            setter = getattr(target_hook, "set_deadline", None)
+            if callable(setter):
+                setter(wall_deadline)
         picks: List[PickResult] = []
         mem = _RoundMemory()
         stop_reason = ""
 
-        while True:
-            stop_reason = self._round_limit_reason(t0, picks, limit)
-            if stop_reason:
-                break
-            try:
-                scene = list(self.vision())
-            except Exception as exc:
-                stop_reason = f"비전 오류: {exc}"
-                break
-            cands_all, cands = self._round_candidates(scene, mem)
-            if not cands:
-                stop_reason = "남은 대상 없음"
-                break
-            start = self._read_start_state()
-            if start is None:
-                stop_reason = "현재 자세 읽기 실패(계획 시작점 없음)"
-                break
-            plan = self._plan_first_feasible(cands, scene, start, mem, remaining_s=(round_deadline - self.clock()))
-            if plan is None:
-                if len(cands) < len(cands_all):
-                    continue  # 새 대상이 모두 계획 불가 → 다음 바퀴에서 포기했던 물체를 다시 시도
-                stop_reason = "계획 가능한 대상 없음"
-                break
-            stop_reason = self._round_limit_reason(t0, picks, limit)  # 비전·계획에 쓴 시간 뒤 실행 직전 다시 확인
-            if stop_reason:
-                break
-            self._note(f"실행[{plan.strategy_primitive}]: {plan.target.material}#{plan.target.track_id} → {plan.drop.method} "
-                       f"운반 {plan.drop.carry_height_cm}cm, 열림 {plan.open_deg}° 닫힘 {plan.close_deg}° J5={plan.grasp.servo_deg[4]:.0f}° "
-                       f"프로필={plan.profile or self.settings.profile}" + (f" ({plan.plan_note})" if plan.plan_note else ""))
-            res = self._execute_with_deadline(plan, start, round_deadline)
-            picks.append(res)
-            stop_reason = self._record_outcome(plan, res, mem)
-            if stop_reason:
-                break
+        try:
+            while True:
+                stop_reason = self._round_limit_reason(t0, picks, limit)
+                if stop_reason:
+                    break
+                try:
+                    scene = list(self.vision())
+                except Exception as exc:
+                    stop_reason = f"비전 오류: {exc}"
+                    break
+                cands_all, cands = self._round_candidates(scene, mem)
+                if not cands:
+                    stop_reason = "남은 대상 없음"
+                    break
+                start = self._read_start_state()
+                if start is None:
+                    stop_reason = "현재 자세 읽기 실패(계획 시작점 없음)"
+                    break
+                plan = self._plan_first_feasible(cands, scene, start, mem, remaining_s=(round_deadline - self.clock()))
+                if plan is None:
+                    if len(cands) < len(cands_all):
+                        continue  # 새 대상이 모두 계획 불가 → 다음 바퀴에서 포기했던 물체를 다시 시도
+                    stop_reason = "계획 가능한 대상 없음"
+                    break
+                stop_reason = self._round_limit_reason(t0, picks, limit)  # 비전·계획에 쓴 시간 뒤 실행 직전 다시 확인
+                if stop_reason:
+                    break
+                self._note(f"실행[{plan.strategy_primitive}]: {plan.target.material}#{plan.target.track_id} → {plan.drop.method} "
+                           f"운반 {plan.drop.carry_height_cm}cm, 열림 {plan.open_deg}° 닫힘 {plan.close_deg}° J5={plan.grasp.servo_deg[4]:.0f}° "
+                           f"프로필={plan.profile or self.settings.profile}" + (f" ({plan.plan_note})" if plan.plan_note else ""))
+                res = self._execute_with_deadline(plan, start, round_deadline)
+                picks.append(res)
+                stop_reason = self._record_outcome(plan, res, mem)
+                if stop_reason:
+                    break
+        finally:
+            for target_hook in (self.vision, self.bridge, vlm_clf):
+                setter = getattr(target_hook, "set_deadline", None)
+                if callable(setter):
+                    setter(None)
         return RoundResult(picks, stop_reason, round(self.clock() - t0, 3), list(self.log))
 
     # --- run_round 하위 단계 ------------------------------------------------

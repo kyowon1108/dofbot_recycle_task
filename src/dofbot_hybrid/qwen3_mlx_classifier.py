@@ -17,6 +17,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 import weakref
 from collections import deque
 from collections.abc import Mapping
@@ -217,6 +218,19 @@ class Qwen3MLXClassifier(TwoStageMaterialClassifier):
         self.settings = settings
         self.worker_script = worker_script
         self._worker: _Worker | None = None
+        self._deadline_monotonic: float | None = None
+
+    def set_deadline(self, deadline_monotonic: float | None) -> None:
+        """판 전역 마감 시각(`time.monotonic()` 기준)을 설정해 로드·생성 타임아웃을 제한한다."""
+        self._deadline_monotonic = None if deadline_monotonic is None else float(deadline_monotonic)
+
+    def _effective_timeout(self, base_timeout_s: float, what: str) -> float:
+        if self._deadline_monotonic is None:
+            return float(base_timeout_s)
+        rem = self._deadline_monotonic - time.monotonic()
+        if rem <= 0.5:
+            raise VLMWorkerTimeout(f"판 잔여 시간 부족({rem:.2f}s)으로 MLX 작업자 {what} 생략")
+        return min(float(base_timeout_s), rem)
 
     @classmethod
     def from_config(cls, data: Mapping[str, Any] | None = None) -> Qwen3MLXClassifier:
@@ -235,8 +249,9 @@ class Qwen3MLXClassifier(TwoStageMaterialClassifier):
             raise FileNotFoundError(f"Qwen3-VL MLX 작업자 파이썬 없음: {self.settings.python}")
         if not self.settings.model_dir.is_dir():
             raise FileNotFoundError(f"Qwen3-VL MLX 모델 폴더 없음: {self.settings.model_dir}")
+        load_t = self._effective_timeout(self.settings.load_timeout_s, "모델 로드")
         argv = [str(self.settings.python), str(self.worker_script), "--model", str(self.settings.model_dir)]
-        self._worker = _Worker(argv, self.settings.load_timeout_s)
+        self._worker = _Worker(argv, load_t)
 
     def close(self) -> None:
         """작업자 프로세스를 정리한다. 여러 번 불러도 된다(프로세스 종료 시에도 자동 정리)."""
@@ -248,18 +263,19 @@ class Qwen3MLXClassifier(TwoStageMaterialClassifier):
         """작업자 최대 RSS·MLX 최대/현재 메모리(바이트)."""
         self.load()
         assert self._worker is not None
-        return self._worker.request({"op": "stats"}, self.settings.request_timeout_s)
+        return self._worker.request({"op": "stats"}, self._effective_timeout(self.settings.request_timeout_s, "통계 조회"))
 
     def _generate(self, image: Image.Image, prompt: str) -> str:
         self.load()
         assert self._worker is not None
+        req_t = self._effective_timeout(self.settings.request_timeout_s, "추론")
         buf = io.BytesIO()
         image.convert("RGB").save(buf, format="PNG")
         max_tok = max(self.settings.max_new_tokens, 64) if self.settings.prompt_name == "OPEN_WORLD_JSON_PROMPT" else self.settings.max_new_tokens
         reply = self._worker.request({
             "op": "generate", "prompt": prompt, "max_tokens": max_tok,
             "image_png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
-        }, self.settings.request_timeout_s)
+        }, req_t)
         return str(reply["text"])
 
     def __enter__(self) -> Qwen3MLXClassifier:
