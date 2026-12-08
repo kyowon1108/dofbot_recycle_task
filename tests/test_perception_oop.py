@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 import urllib.request
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, Set, Tuple, Union
@@ -29,6 +30,7 @@ def _load_script_module(rel_path: str, mod_name: str):
         spec = importlib.util.spec_from_file_location(mod_name, PACKAGE_ROOT / rel_path)
         assert spec is not None and spec.loader is not None
         mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
         spec.loader.exec_module(mod)
         return mod
     finally:
@@ -288,4 +290,53 @@ def test_merge_touching_vinyl_proposals_merges_vinyl_but_preserves_distinct_mate
     assert [it[1] for it in out] == ["vinyl", "paper"]
     assert out[0][0].nadir_area_px == int(m1.sum() + m2.sum())
     assert out[0][0].height_p90_cm == 2.2
+
+
+def test_continuous_loop_presets_and_safety_policy(tmp_path, monkeypatch) -> None:
+    import math
+
+    rcl = _load_script_module("scripts/run_continuous_loop.py", "continuous_loop_test")
+    args = rcl._parse_args(["--approved"])
+    assert args.max_cycles == 0
+    assert args.cooldown_s == 8.0
+    assert args.max_consecutive_failures == 2
+
+    # 모든 프리셋은 마지막 단계만 중앙(|x|<=2.0, y<=15.5)에 두고 세 물체 간 >= 7.0cm 간격을 확보해야 한다.
+    for preset in rcl.SCATTER_PRESETS:
+        assert len(preset.steps) == 3
+        for idx, step in enumerate(preset.steps):
+            x, y = step.target_xy
+            is_center = abs(x) <= 2.0 and y <= 15.5
+            if idx < 2:
+                assert not is_center, f"{preset.name} step {idx} blocks center meridian"
+            else:
+                assert is_center, f"{preset.name} final step should use center spot"
+        for i in range(3):
+            for j in range(i + 1, 3):
+                d = math.hypot(
+                    preset.steps[i].target_xy[0] - preset.steps[j].target_xy[0],
+                    preset.steps[i].target_xy[1] - preset.steps[j].target_xy[1],
+                )
+                assert d >= 7.0, f"{preset.name} pair ({i},{j}) too close: {d:.2f}cm"
+
+    stop_file = tmp_path / "STOP_LOOP"
+    policy = rcl.LoopSafetyPolicy(cooldown_s=0.1, max_consecutive_failures=2, min_free_gb=0.01, stop_file=stop_file)
+    runner = rcl.ContinuousLoopRunner(policy=policy, log_jsonl=tmp_path / "log.jsonl", status_json=tmp_path / "st.json")
+    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": []})
+    ok, reason = runner.check_safety()
+    assert ok and reason == "ok"
+
+    stop_file.write_text("stop", encoding="utf-8")
+    ok_stop, reason_stop = runner.check_safety()
+    assert not ok_stop and "stop_file_present" in reason_stop
+    stop_file.unlink()
+
+    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": True, "stop_reason": None, "stalled_axes": []})
+    ok_ro, reason_ro = runner.check_safety()
+    assert not ok_ro and reason_ro == "robot_read_only"
+
+    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": [2]})
+    ok_st, reason_st = runner.check_safety()
+    assert not ok_st and "robot_stalled_axes" in reason_st
+
 
