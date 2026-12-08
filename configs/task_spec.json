@@ -1,0 +1,37 @@
+{
+  "_source": "study/DofBot_분리수거_Task.pdf + dofbot-team/members/LKW/LKW_과제_원본.md (2026-12-05 공지 포함) + 2026-12-07 5cm 색종이 실측",
+  "task_name": "dofbot_recycling_small_3",
+  "time_limit_s": 180.0,
+  "human_intervention_allowed": false,
+  "workspace_arc": {
+    "center_cm": [0.0, 4.8],
+    "radius_cm": 23.0,
+    "basis": "2026-11-18 자 실측 (앞 나무 상자 앞면 중심 y=4.8cm)"
+  },
+  "materials": ["paper", "vinyl", "plastic"],
+  "small_set_objects": {
+    "paper": {
+      "label_ko": "A4 종이공",
+      "approx_size_cm": [5.2, 4.8, 4.5],
+      "sheet_color": "blue",
+      "prompt_en": "pick up the paper ball and put it in the blue sheet",
+      "sim_prompt_legacy": "pick up the paper ball and put it in the paper bin"
+    },
+    "vinyl": {
+      "label_ko": "묶인 비닐 봉지",
+      "approx_size_cm": [10.0, 7.0, 4.0],
+      "sheet_color": "green",
+      "prompt_en": "pick up the vinyl bag and put it in the green sheet",
+      "sim_prompt_legacy": "pick up the plastic bag and put it in the vinyl bin"
+    },
+    "plastic": {
+      "label_ko": "야쿠르트 용기 (65ml)",
+      "approx_size_cm": [4.2, 4.2, 8.4],
+      "sheet_color": "orange",
+      "prompt_en": "pick up the yakult bottle and put it in the orange sheet",
+      "sim_prompt_legacy": "pick up the yakult bottle and put it in the plastic bin"
+    }
+  },
+  "success_criterion": "맞는 색종이 위로 물체 중심을 옮기고 집게를 열어 내려놓으면 성공 (2026-12-07 5cm 색종이 규정 반영)",
+  "scoring_priority": "직접 구현(규칙/학습 정책/로컬 모델)이 외부 LLM 공조보다 가산점"
+}

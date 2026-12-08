@@ -1,0 +1,364 @@
+"""단계 6: 판 진행. 시간 제한 안에서 인식 → 대상 선택 → 계획 → 실행을 물체마다 반복하고, 재시도·종료를 정한다.
+
+`OracleOrchestrator.run_round` 한 바퀴:
+  6-1 `_round_limit_reason`: 외부 정지·시간 제한·성공 수 목표·실패 포함 총 시도 상한·엔드게임 남은 시간 확인
+  6-2 인식(`vision()`) → `_round_candidates`: 단계 2 후보에서 계획 불가·놓침 위치를 빼고, 포기했던 물체는 맨 나중에
+  6-3 `_read_start_state`: 계획 시작점(현재 실측 자세)
+  6-4 `_plan_first_feasible`: 후보 순서대로 단계 3 계획(재배치 필요면 1회 사전 재배치 계획)
+  6-5 `execute`(단계 4, `stage_execute.PickExecutor`) → `_record_outcome`: 치명이면 판 중단, 포기·놓침·재배치 기억 갱신
+물체 기억은 프레임마다 바뀌는 track_id 대신 재질+격자 좌표(`_spot_key`)로 한다.
+실행 환경: Mac Python 3.12.
+"""
+
+from __future__ import annotations
+
+import inspect
+import math
+import threading
+import time
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from .arm_ports import ArmPort, FramePort
+from .collector import EpisodeRecorder
+from .config import load_json_config
+from .live_detector import CupObservation
+from .orch_settings import (
+    MAX_OBJECT_ATTEMPTS,
+    SPATIAL_MEMORY_GRID_CM,
+    OrchestratorSettings,
+    load_orchestrator_settings,
+)
+from .stage_execute import PickExecutor, PickResult
+from .stage_plan import PickPlan, PlanError, RepositionRequired, plan_pick_with_fallback, plan_reposition
+from .stage_select import select_candidates
+from .vision_bridge import DetectedObject, VisionBridge
+
+__all__ = ["OracleOrchestrator", "PickResult", "RoundResult"]
+
+_SpotKey = Tuple[str, int, int]
+
+# 판 남은 시간이 이 값(s) 미만이면 새 집기를 시작하지 않는다. 값·근거: configs/orchestrator.json endgame_min_remaining_*
+_ENDGAME_RAW = load_json_config("orchestrator.json").get("endgame_min_remaining_s")
+_ENDGAME_MIN_REMAINING_S: Optional[float] = None if _ENDGAME_RAW is None else float(_ENDGAME_RAW)
+
+
+@dataclass
+class RoundResult:
+    picks: List[PickResult]
+    stop_reason: str
+    elapsed_s: float
+    log: List[str]
+
+    @property
+    def n_success(self) -> int:
+        return sum(1 for p in self.picks if p.success)
+
+
+def _spot_key(obj: DetectedObject) -> _SpotKey:
+    """프레임마다 바뀌는 track_id 대신 물체 재질+격자 좌표로 식별 키를 만든다."""
+    return (
+        str(obj.material),
+        round(float(obj.x_cm) / SPATIAL_MEMORY_GRID_CM),
+        round(float(obj.y_cm) / SPATIAL_MEMORY_GRID_CM),
+    )
+
+
+@dataclass
+class _RoundMemory:
+    """판 안의 물체 기억(위치 키 및 완료 재질 기준)."""
+
+    unplannable: Set[_SpotKey] = field(default_factory=set)  # 계획 불가(장면이 바뀌면 비움)
+    missed_spots: Set[_SpotKey] = field(default_factory=set)  # 다시 시도하지 않음(놓침·포기 상한 도달)
+    repositioned_materials: Set[str] = field(default_factory=set)  # 사전 재배치를 이미 한 재질(컵 1회 제한용)
+    placed_materials: Set[str] = field(default_factory=set)  # 이번 판에서 이미 성공 배치한 재질(경계 지터 재집기 방지)
+    pull_attempts: Dict[_SpotKey, int] = field(default_factory=dict)  # 원거리/대형 끌어오기·근거리 전도 위치별 시도 횟수
+    abandoned_spots: Dict[_SpotKey, int] = field(default_factory=dict)  # 위치 키 → 포기 횟수
+    profile_fallback_disabled: bool = False  # 서버가 한계 밖으로 폴백 계획을 거부한 뒤 같은 판에서 폴백 끔
+
+
+class OracleOrchestrator(PickExecutor):
+    """실기 1판 Oracle 실행기."""
+
+    def __init__(
+        self,
+        arm: ArmPort,
+        vision: Callable[[], Sequence[DetectedObject]],
+        *,
+        recorder: Optional[EpisodeRecorder] = None,
+        frames: Optional[FramePort] = None,
+        settings: Optional[OrchestratorSettings] = None,
+        bridge: Optional[VisionBridge] = None,
+        crop_fn: Optional[Callable[[DetectedObject], Any]] = None,
+        success_fn: Optional[Callable[[PickPlan], bool]] = None,
+        allow_rim_pinch: bool = False,
+        allow_reposition: bool = False,
+        vlm_other_policy: str = "allow",
+        strategy_overrides: Optional[Mapping[int, Mapping[str, Any]]] = None,
+        footprint_fn: Optional[Callable[[DetectedObject], Optional[Sequence[Sequence[float]]]]] = None,
+        rim_hint_fn: Optional[Callable[[DetectedObject], Optional[Sequence[float]]]] = None,
+        cup_obs_fn: Optional[Callable[[DetectedObject], Optional[CupObservation]]] = None,
+        pre_insert_check_fn: Optional[Callable[[PickPlan, Tuple[Optional[bytes], Optional[bytes]]], Tuple[bool, str]]] = None,
+        test_lift_check_fn: Optional[Callable[[PickPlan, float, Tuple[Optional[bytes], Optional[bytes]]], Tuple[bool, str]]] = None,
+        carry_check_fn: Optional[Callable[[PickPlan, Tuple[float, ...], float], Tuple[bool, str]]] = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        self.arm, self.vision, self.recorder, self.frames = arm, vision, recorder, frames
+        self.settings = settings or load_orchestrator_settings()
+        self.bridge, self.crop_fn, self.success_fn = bridge, crop_fn, success_fn
+        self.allow_rim_pinch = bool(allow_rim_pinch)
+        self.allow_reposition = bool(allow_reposition)
+        self.vlm_other_policy = str(vlm_other_policy)
+        self.strategy_overrides: Dict[int, Dict[str, Any]] = {
+            int(k): dict(v) for k, v in (strategy_overrides or {}).items()
+        }
+        self.footprint_fn = footprint_fn
+        self.rim_hint_fn = rim_hint_fn
+        self.cup_obs_fn = cup_obs_fn
+        self.pre_insert_check_fn = pre_insert_check_fn
+        self.test_lift_check_fn = test_lift_check_fn
+        self.carry_check_fn = carry_check_fn
+        self.clock, self.sleep = clock, sleep
+        self.stop_event = threading.Event()  # 외부 비상 정지 요청(다음 명령 전에 확인)
+        self.log: List[str] = []
+        # 같은 판 안에서 같은 자리 물체의 VLM 답 재사용(`select_candidates`). 판 시작 때 호출자가 {}를 넣는다. None이면 기억 안 함.
+        self.vlm_cache: Optional[Dict[Any, Any]] = None
+        self._round_deadline: Optional[float] = None
+        # 엔드게임 보호: 판 남은 시간이 이 값 미만이면 새 집기를 시작하지 않는다(None = 끔, 시험에서 바꿀 수 있게 인스턴스 속성)
+        self.endgame_min_remaining_s: Optional[float] = _ENDGAME_MIN_REMAINING_S
+
+    def _execute_with_deadline(self, plan: PickPlan, start: Sequence[float], round_deadline: float) -> PickResult:
+        """`execute`에 `round_deadline`을 전달한다(2-인자 래퍼로 덮어쓴 시험 대역도 `_round_deadline`으로 전달)."""
+        try:
+            inspect.signature(self.execute).bind(plan, start, round_deadline=round_deadline)
+            accepts_kw = True
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            return self.execute(plan, start, round_deadline=round_deadline)
+        prev = self._round_deadline
+        self._round_deadline = round_deadline
+        try:
+            return self.execute(plan, start)
+        finally:
+            self._round_deadline = prev
+
+    def run_round(self, max_picks: Optional[int] = None) -> RoundResult:
+        """1판: 시간 제한·대상 소진·치명 실패(라)·외부 정지 중 하나가 될 때까지 물체를 하나씩 옮긴다.
+
+        한 물체의 단계 복구 실패·놓침(`PickResult.abandoned`)은 판을 끝내지 않는다. 그 물체만 포기(안전 복귀)하고 다음
+        물체로 넘어가며, 포기한 물체는 나머지를 처리한 뒤 시간이 남으면 한 번 더 시도한다(MAX_OBJECT_ATTEMPTS).
+        `max_picks`는 성공(`PickResult.success`) 수 목표다. 빈손·검증 실패(motion_ok=True, success=False)나 재배치는
+        성공으로 세지 않으므로 남은 물체를 계속 처리하고, 실패 포함 전체 시도는 max_picks×MAX_OBJECT_ATTEMPTS를 넘지 않는다.
+        판 남은 시간이 `endgame_min_remaining_s` 미만이면 새 집기를 시작하지 않는다(바퀴 시작과 실행 직전 두 번 확인).
+        """
+        limit = self.settings.max_picks if max_picks is None else int(max_picks)
+        t0 = self.clock()
+        round_deadline = t0 + self.settings.time_limit_s
+        picks: List[PickResult] = []
+        mem = _RoundMemory()
+        stop_reason = ""
+
+        while True:
+            stop_reason = self._round_limit_reason(t0, picks, limit)
+            if stop_reason:
+                break
+            try:
+                scene = list(self.vision())
+            except Exception as exc:
+                stop_reason = f"비전 오류: {exc}"
+                break
+            cands_all, cands = self._round_candidates(scene, mem)
+            if not cands:
+                stop_reason = "남은 대상 없음"
+                break
+            start = self._read_start_state()
+            if start is None:
+                stop_reason = "현재 자세 읽기 실패(계획 시작점 없음)"
+                break
+            plan = self._plan_first_feasible(cands, scene, start, mem, remaining_s=(round_deadline - self.clock()))
+            if plan is None:
+                if len(cands) < len(cands_all):
+                    continue  # 새 대상이 모두 계획 불가 → 다음 바퀴에서 포기했던 물체를 다시 시도
+                stop_reason = "계획 가능한 대상 없음"
+                break
+            stop_reason = self._round_limit_reason(t0, picks, limit)  # 비전·계획에 쓴 시간 뒤 실행 직전 다시 확인
+            if stop_reason:
+                break
+            self._note(f"실행[{plan.strategy_primitive}]: {plan.target.material}#{plan.target.track_id} → {plan.drop.method} "
+                       f"운반 {plan.drop.carry_height_cm}cm, 열림 {plan.open_deg}° 닫힘 {plan.close_deg}° J5={plan.grasp.servo_deg[4]:.0f}° "
+                       f"프로필={plan.profile or self.settings.profile}" + (f" ({plan.plan_note})" if plan.plan_note else ""))
+            res = self._execute_with_deadline(plan, start, round_deadline)
+            picks.append(res)
+            stop_reason = self._record_outcome(plan, res, mem)
+            if stop_reason:
+                break
+        return RoundResult(picks, stop_reason, round(self.clock() - t0, 3), list(self.log))
+
+    # --- run_round 하위 단계 ------------------------------------------------
+    def _round_limit_reason(self, t0: float, picks: Sequence[PickResult], limit: int) -> str:
+        """6-1: 판 종료 조건(외부 정지 → 시간 제한 → 성공 수 → 실패 포함 총 시도 → 엔드게임 남은 시간). 계속이면 빈 문자열."""
+        elapsed = self.clock() - t0
+        if self.stop_event.is_set():
+            return "외부 정지 요청"
+        if elapsed >= self.settings.time_limit_s:
+            return f"시간 제한 {self.settings.time_limit_s:.0f}s 도달"
+        n_success = sum(1 for p in picks if p.success)
+        if n_success >= limit:
+            return f"목표 {limit}개 성공 완료"
+        pick_attempts = [p for p in picks if p.plan is None or p.plan.strategy_primitive != "reposition"]
+        repos_attempts = len(picks) - len(pick_attempts)
+        if len(pick_attempts) >= limit * MAX_OBJECT_ATTEMPTS or repos_attempts >= max(limit * 2, 4):
+            return f"실패 포함 총 시도 {len(picks)}회 도달(성공 {n_success}개)"
+        remaining = self.settings.time_limit_s - elapsed
+        if self.endgame_min_remaining_s is not None and remaining < self.endgame_min_remaining_s:
+            return f"남은 시간 {remaining:.1f}s < 새 집기 최소 {self.endgame_min_remaining_s:.0f}s(엔드게임 보호)"
+        return ""
+
+    def _round_candidates(self, scene: Sequence[DetectedObject],
+                          mem: _RoundMemory) -> Tuple[List[DetectedObject], List[DetectedObject]]:
+        """6-2: (계획 불가·놓침 위치를 뺀 전체 후보, 이번 바퀴 후보). 포기했던 물체는 다른 대상이 없을 때만 이번 후보에 든다."""
+        cands_all = [
+            c
+            for c in select_candidates(
+                scene,
+                self.settings,
+                bridge=self.bridge,
+                crop_fn=self.crop_fn,
+                footprint_fn=self.footprint_fn,
+                log=self.log,
+                vlm_cache=getattr(self, "vlm_cache", None),
+                vlm_other_policy=getattr(self, "vlm_other_policy", "allow"),
+                placed_materials=mem.placed_materials,
+            )
+            if _spot_key(c) not in mem.unplannable
+            and _spot_key(c) not in mem.missed_spots
+        ]
+        # 포기했던 물체는 다른 대상을 모두 처리한 뒤에만 다시 시도한다
+        cands = [c for c in cands_all if _spot_key(c) not in mem.abandoned_spots] or cands_all
+        return cands_all, cands
+
+    def _read_start_state(self) -> Optional[List[float]]:
+        """6-3: 계획 시작점(현재 실측 자세). 읽기 예외는 기록하고 None."""
+        try:
+            start = self.arm.read_state()
+        except Exception as exc:
+            start = None
+            self._note(f"현재 자세 읽기 예외: {exc}")
+        return start
+
+    def _plan_first_feasible(self, cands: Sequence[DetectedObject], scene: Sequence[DetectedObject],
+                             start: Sequence[float], mem: _RoundMemory,
+                             *, remaining_s: Optional[float] = None) -> Optional[PickPlan]:
+        """6-4: 후보 순서대로 계획해 처음 되는 것을 돌려준다. 직접 파지 불가 컵·원거리 대형 물체는 끌어오기/재배치 계획."""
+        pull_cfg = dict(getattr(self.settings, "pull_into_workspace", {}) or {})
+        near_cfg = dict(getattr(self.settings, "near_field_paddle_nudge", {}) or {})
+        direct_max_r = float(pull_cfg.get("direct_max_radius_cm", 25.5))
+        pull_max_attempts = int(pull_cfg.get("max_attempts_per_spot", 2))
+        pull_min_rem_s = float(pull_cfg.get("min_remaining_s", 36.0))
+        plan: Optional[PickPlan] = None
+        for c in cands:
+            spot = _spot_key(c)
+            r_c = math.hypot(float(c.x_cm), float(c.y_cm))
+            is_pull_candidate = (r_c > direct_max_r) or (str(c.material).lower().strip() != "plastic")
+            is_near_standing = (
+                str(c.material).lower().strip() == "plastic"
+                and bool(near_cfg.get("enabled", True))
+                and float(near_cfg.get("min_object_radius_cm", 8.2)) <= r_c <= float(near_cfg.get("max_object_radius_cm", 12.5))
+                and float(c.height_cm) >= float(near_cfg.get("min_object_height_cm", 5.0))
+            )
+            can_pull = (
+                self.allow_reposition
+                and mem.pull_attempts.get(spot, 0) < (1 if is_near_standing else pull_max_attempts)
+                and (self.endgame_min_remaining_s is None or remaining_s is None or remaining_s >= pull_min_rem_s)
+            )
+            can_cup_repos = self.allow_reposition and (c.material not in mem.repositioned_materials)
+            allow_repo_for_c = can_pull if (is_pull_candidate or is_near_standing) else can_cup_repos
+            fp = self.footprint_fn(c) if self.footprint_fn is not None else None
+            rh = self.rim_hint_fn(c) if self.rim_hint_fn is not None else None
+            co = self.cup_obs_fn(c) if self.cup_obs_fn is not None else None
+            ov = self.strategy_overrides.get(c.track_id)
+            try:
+                plan_settings = (
+                    replace(self.settings, profile_fallbacks=())
+                    if mem.profile_fallback_disabled
+                    else self.settings
+                )
+                plan = plan_pick_with_fallback(  # 기본 프로필 IK 실패면 config의 폴백 프로필로 1회 더(stage_plan)
+                    c, scene, start, plan_settings,
+                    allow_rim_pinch=self.allow_rim_pinch,
+                    allow_reposition=allow_repo_for_c,
+                    footprint_cm=fp,
+                    rim_hint_xy_cm=rh,
+                    cup_obs=co,
+                    strategy_override=ov,
+                )
+                break
+            except RepositionRequired as rep_exc:
+                if not allow_repo_for_c:
+                    mem.unplannable.add(spot)
+                    self._note(f"재배치 생략(시도 상한/잔여시간/비활성): {c.material}#{c.track_id}")
+                    continue
+                try:
+                    plan = plan_reposition(c, scene, start, self.settings, cup_obs=rep_exc.cup_obs, footprint_cm=fp)
+                    self._note(f"사전 재배치/끌어오기 계획: {c.material}#{c.track_id} → ({plan.grasp_tip_cm[0]:.1f},{plan.grasp_tip_cm[1]:.1f})")
+                    break
+                except PlanError as rep_err:
+                    mem.unplannable.add(spot)
+                    self._note(f"재배치 계획 불가: {c.material}#{c.track_id}: {rep_err}")
+            except PlanError as exc:
+                if (is_pull_candidate or is_near_standing) and can_pull and ("집기 IK 해 없음" in str(exc) or "위 대기 IK 해 없음" in str(exc) or "폭" in str(exc)):
+                    try:
+                        plan = plan_reposition(c, scene, start, self.settings, cup_obs=co, footprint_cm=fp)
+                        self._note(f"원거리/근거리 비파지 전이 계획: {c.material}#{c.track_id} → ({plan.grasp_tip_cm[0]:.1f},{plan.grasp_tip_cm[1]:.1f})")
+                        break
+                    except PlanError as pull_err:
+                        mem.unplannable.add(spot)
+                        self._note(f"계획·비파지 불가: {c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f}): {pull_err}")
+                        continue
+                mem.unplannable.add(spot)
+                self._note(f"계획 불가: {c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f}): {exc}")
+        return plan
+
+    def _record_outcome(self, plan: PickPlan, res: PickResult, mem: _RoundMemory) -> str:
+        """6-5: 실행 결과를 기록하고 기억을 갱신한다. 치명이면 판 중단 사유, 아니면 빈 문자열."""
+        spot = _spot_key(plan.target)
+        if plan.strategy_primitive == "reposition":
+            pull_cfg = getattr(self.settings, "pull_into_workspace", {}) or {}
+            direct_max_r = float(pull_cfg.get("direct_max_radius_cm", 25.5))
+            if plan.drop.method == "near_paddle_nudge":
+                mem.pull_attempts[spot] = mem.pull_attempts.get(spot, 0) + 1
+                if mem.pull_attempts[spot] >= 1:
+                    mem.missed_spots.add(spot)
+            elif str(plan.target.material).lower().strip() == "plastic" and math.hypot(float(plan.target.x_cm), float(plan.target.y_cm)) <= direct_max_r:
+                mem.repositioned_materials.add(plan.target.material)
+            else:
+                mem.pull_attempts[spot] = mem.pull_attempts.get(spot, 0) + 1
+                if mem.pull_attempts[spot] >= int(pull_cfg.get("max_attempts_per_spot", 2)):
+                    mem.missed_spots.add(spot)
+        elif res.success:
+            mem.placed_materials.add(plan.target.material)
+        self._note(f"결과: {res.material}#{res.track_id} motion_ok={res.motion_ok} success={res.success} "
+                   f"fail={res.failure_mode or '-'} 포기={res.abandoned} 치명={res.fatal} 경고={len(res.warnings)} "
+                   f"프로필={res.profile or '-'} 재파지={res.regrasps} "
+                   f"기록 프레임={res.record.frames} 기록 예외={res.record.errors} {res.reason}")
+        if res.fatal:
+            return "외부 정지 요청" if self.stop_event.is_set() else f"치명 실패로 판 중단: {res.reason}"
+        if res.abandoned:
+            mem.unplannable.clear()  # 팔이 장면을 건드렸을 수 있으니 막혔던 대상도 다시 본다
+            if (plan.profile or self.settings.profile) != self.settings.profile and "서버 명령 한계 밖" in res.reason:
+                mem.profile_fallback_disabled = True
+                mem.missed_spots.add(spot)
+                self._note(f"프로필 폴백 비활성화(서버 한계 거부: {plan.profile} → 남은 판 conservative만 사용)")
+            else:
+                mem.abandoned_spots[spot] = mem.abandoned_spots.get(spot, 0) + 1
+                if mem.abandoned_spots[spot] >= MAX_OBJECT_ATTEMPTS:
+                    mem.missed_spots.add(spot)
+        elif res.motion_ok:
+            mem.unplannable.clear()  # 장면이 바뀌었으니 막혔던 대상도 다시 시도
+            if plan.strategy_primitive != "reposition" and not res.success:
+                mem.abandoned_spots[spot] = mem.abandoned_spots.get(spot, 0) + 1
+                if mem.abandoned_spots[spot] >= MAX_OBJECT_ATTEMPTS:
+                    mem.missed_spots.add(spot)
+        return ""

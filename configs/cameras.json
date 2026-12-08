@@ -1,0 +1,26 @@
+{
+  "_설명": "통일 카메라 서버 설정 (dofbot/services/camera_server.py). 카메라는 /dev/videoN 번호가 아니라 드라이버 이름으로 찾는다. docs/카메라.md 참고",
+  "legacy_alias": "wrist",
+  "cameras": {
+    "wrist": {
+      "_설명": "손목(집게 위) USB 카메라. Sonix/Microdia 0c45:6340, uvcvideo. 하드웨어 최대 640x480 YUYV 30fps (MJPG 없음 -> Pi 가 JPEG 인코딩). 2026-11-05 실내 조명 실측 20fps (노출 때문, CPU 아님)",
+      "match": {"driver": "uvcvideo", "card": "USB 2.0 Camera", "by_id": "usb-Sonix_Technology_Co.__Ltd._USB_2.0_Camera-video-index0"},
+      "width": 640, "height": 480, "fps": 30, "format": "YUYV",
+      "jpeg_quality": 95, "jpeg_444": true,
+      "controls": {"power_line_frequency": 2, "exposure_auto_priority": 0},
+      "intrinsics": "config/calib/wrist_640x480_jyh_handheld.json"
+    },
+    "ribbon": {
+      "_설명": "리본(CSI) 카메라 ov5647. Pi 5 (2026-11-09 교체)에서는 레거시 mmal 드라이버가 없어 libcamera(Picamera2)로 연다. 센서 최대 2592x1944. 1296x972 는 센서 전체 화각(2x2 묶음), 1920x1080 은 가운데를 자른(crop) 화각. Pi 5 는 하드웨어 JPEG 인코더가 없어 Pi 가 인코딩한다 (CPU 를 아끼려고 품질 90, 4:2:0)",
+      "backend": "picamera2",
+      "match": {"model": "ov5647"},
+      "width": 1296, "height": 972, "fps": 30, "format": "BGR",
+      "_해상도": "2026-11-16 KDU: 1920x1080(가운데 자른 화각, 15fps) 대신 센서 전체 화각을 2x2 로 묶은 1296x972 30fps 로 바꿈. 작업 영역을 넓게 보려고. 렌즈 보정은 이 해상도로 한다",
+      "jpeg_quality": 90, "jpeg_444": false,
+      "still": {"width": 2592, "height": 1944, "format": "BGR", "fps": 5, "warmup": 3},
+      "_rotate": "2026-11-05(Pi 4)에는 거꾸로 달려 있어 180도 돌렸으나, 2026-11-12 강동욱 확인으로 지금 설치에서는 돌리지 않는 쪽이 바로 선다. 다시 돌려야 하면 controls.rotate=180 (libcamera Transform hflip+vflip). 보정은 지금 방향으로 한다",
+      "controls": {"rotate": 0},
+      "intrinsics": "config/calib/ribbon_1296x972_fisheye_kdu_20261116.json"
+    }
+  }
+}

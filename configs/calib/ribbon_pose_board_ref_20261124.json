@@ -1,0 +1,1303 @@
+{
+ "_설명": "위(리본) 카메라 실측 자세(2026-11-24, 카메라를 옮긴 뒤 17:56~18:01 사진). robot = 로봇 좌표 cm(원점 회전축 판 높이, x 오른쪽, y 앞, z 위). R_robot_to_cam 은 OpenCV 카메라 축(x 오른쪽, y 아래, z 앞). board 형식(rotation_board_to_cam, center_board_mm)은 LKW_robot 의 판↔로봇 상수로 거꾸로 바꾼 값이라 ribbon_twin_pose.json 을 읽는 기존 코드가 그대로 읽으면 같은 로봇 자세가 된다.",
+ "measured": "2026-11-24 00:30:12",
+ "intrinsics": "config/calib/ribbon_1296x972_fisheye_kdu_20261116.json",
+ "robot": {
+  "R_robot_to_cam": [
+   [
+    0.99584779,
+    0.02999101,
+    -0.08595188
+   ],
+   [
+    0.02940106,
+    -0.9995347,
+    -0.00812171
+   ],
+   [
+    -0.08615547,
+    0.00556091,
+    -0.99626619
+   ]
+  ],
+  "C_cm": [
+   -0.08,
+   16.318,
+   35.825
+  ],
+  "rvec": [
+   3.13148841,
+   0.04659367,
+   -0.13501994
+  ],
+  "tvec_cm": [
+   2.6698,
+   16.6042,
+   35.5931
+  ],
+  "height_cm": 35.82,
+  "tilt_deg": 4.953,
+  "axis_heading_deg": 176.31,
+  "image_up_heading_deg": 91.685,
+  "sd": {
+   "C_cm": [
+    0.026,
+    0.051,
+    0.013
+   ],
+   "rvec_deg": [
+    0.071,
+    0.079,
+    0.055
+   ]
+  }
+ },
+ "rotation_board_to_cam": [
+  [
+   0.9962664787157454,
+   0.008085630168752819,
+   0.08595188172520014
+  ],
+  [
+   -0.008816040560374942,
+   0.9999281550307423,
+   0.008121711990318591
+  ],
+  [
+   -0.08588003735540913,
+   -0.008849144681268068,
+   0.9962661852247338
+  ]
+ ],
+ "center_board_mm": [
+  86.633,
+  138.104,
+  -358.246
+ ],
+ "photos": {
+  "new": [
+   "data/material_yolo/ribbon_v7/raw/20261123_175624_0001.jpg",
+   "data/material_yolo/ribbon_v7/raw/20261123_175731_0002.jpg",
+   "data/material_yolo/ribbon_v7/raw/20261123_175758_0003.jpg",
+   "data/material_yolo/ribbon_v7/raw/20261123_175819_0004.jpg",
+   "data/material_yolo/ribbon_v7/raw/20261123_175839_0005.jpg",
+   "data/material_yolo/ribbon_v7/raw/20261123_175921_0006.jpg",
+   "data/material_yolo/ribbon_v7/raw/20261123_175945_0007.jpg",
+   "data/lkw/live/ribbon_2.jpg",
+   "data/lkw/live/ribbon_0.jpg",
+   "data/lkw/live/ribbon_1.jpg"
+  ],
+  "old_for_scale": [
+   "data/lkw/grasp/20261123_160001/6_after_ribbon.jpg",
+   "data/lkw/grasp/20261123_160350/6_after_ribbon.jpg",
+   "data/lkw/grasp/20261123_161514/6_after_ribbon.jpg",
+   "data/lkw/grasp/20261123_162020/6_after_ribbon.jpg"
+  ],
+  "old_pose": "members/LKW/meas/ribbon_twin_pose.json"
+ },
+ "residuals": {
+  "by_group_px": {
+   "M": {
+    "rms_px": 0.928,
+    "max_px": 1.799,
+    "n": 112
+   },
+   "En": {
+    "rms_px": 0.343,
+    "max_px": 1.501,
+    "n": 172
+   },
+   "Eo": {
+    "rms_px": 0.275,
+    "max_px": 2.178,
+    "n": 188
+   },
+   "Bn": {
+    "rms_px": 0.692,
+    "max_px": 1.972,
+    "n": 69
+   },
+   "Bo": {
+    "rms_px": 0.354,
+    "max_px": 0.704,
+    "n": 68
+   }
+  },
+  "weighted_rms": {
+   "M": 0.9283200402511618,
+   "En": 0.15957548725907492,
+   "Eo": 0.10981104941317209,
+   "Bn": 0.5163881000110558,
+   "Bo": 0.24626646084971332
+  },
+  "backproj_sigma_mm": {
+   "mean_mm": 0.18,
+   "max_mm": 0.27
+  },
+  "per_photo": [
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175624_0001.jpg",
+    "ok": false,
+    "n": 12,
+    "rms_px": 1.32,
+    "vs_final": {
+     "mm": 3.24,
+     "deg": 0.518
+    },
+    "backproj_mm": [
+     0.74,
+     1.74
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.1mm·0.49° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175731_0002.jpg",
+    "ok": false,
+    "n": 10,
+    "rms_px": 1.396,
+    "vs_final": {
+     "mm": 1.77,
+     "deg": 0.225
+    },
+    "backproj_mm": [
+     0.7,
+     1.06
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.5mm·0.04° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175758_0003.jpg",
+    "ok": false,
+    "n": 10,
+    "rms_px": 1.335,
+    "vs_final": {
+     "mm": 1.22,
+     "deg": 0.193
+    },
+    "backproj_mm": [
+     0.28,
+     0.7
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.3mm·0.51° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175819_0004.jpg",
+    "ok": false,
+    "n": 11,
+    "rms_px": 1.302,
+    "vs_final": {
+     "mm": 0.48,
+     "deg": 0.096
+    },
+    "backproj_mm": [
+     0.26,
+     0.5
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 3.7mm·0.18° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175839_0005.jpg",
+    "ok": false,
+    "n": 12,
+    "rms_px": 1.41,
+    "vs_final": {
+     "mm": 1.26,
+     "deg": 0.161
+    },
+    "backproj_mm": [
+     0.49,
+     0.78
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.1mm·0.52° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175921_0006.jpg",
+    "ok": false,
+    "n": 10,
+    "rms_px": 1.427,
+    "vs_final": {
+     "mm": 2.42,
+     "deg": 0.35
+    },
+    "backproj_mm": [
+     0.47,
+     1.19
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.5mm·0.50° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175945_0007.jpg",
+    "ok": false,
+    "n": 11,
+    "rms_px": 1.445,
+    "vs_final": {
+     "mm": 2.05,
+     "deg": 0.298
+    },
+    "backproj_mm": [
+     0.42,
+     0.95
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.0mm·0.54° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/lkw/live/ribbon_2.jpg",
+    "ok": false,
+    "n": 12,
+    "rms_px": 1.294,
+    "vs_final": {
+     "mm": 2.95,
+     "deg": 0.423
+    },
+    "backproj_mm": [
+     0.42,
+     1.23
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.9mm·0.75° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/lkw/live/ribbon_0.jpg",
+    "ok": false,
+    "n": 11,
+    "rms_px": 1.349,
+    "vs_final": {
+     "mm": 2.54,
+     "deg": 0.377
+    },
+    "backproj_mm": [
+     0.37,
+     1.08
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.9mm·0.69° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   },
+   {
+    "path": "data/lkw/live/ribbon_1.jpg",
+    "ok": false,
+    "n": 12,
+    "rms_px": 1.243,
+    "vs_final": {
+     "mm": 2.7,
+     "deg": 0.397
+    },
+    "backproj_mm": [
+     0.39,
+     1.17
+    ],
+    "why": [
+     "조각끼리 안 맞음: R 조각이 지도보다 4.1mm·0.75° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+    ]
+   }
+  ]
+ },
+ "cross_checks": {
+  "variants": {
+   "s 풀기(칸 크기 검증)": {
+    "C_cm": [
+     -0.09,
+     16.49,
+     35.8
+    ],
+    "tilt_deg": 4.919,
+    "axis_heading_deg": 179.11,
+    "image_up_heading_deg": 91.655,
+    "d_pose_mm": 1.72,
+    "d_pose_deg": 0.249,
+    "backproj_vs_final_mm": [
+     0.16,
+     0.38
+    ],
+    "s_mm": 24.836,
+    "s_sd": 0.037,
+    "odx_cm": -0.586,
+    "ody_cm": -0.288,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 5.428,
+    "edge_px": {
+     "M": 0.905,
+     "En": 0.364,
+     "Eo": 0.276,
+     "Bn": 0.693,
+     "Bo": 0.356
+    },
+    "L": [
+     -25.55,
+     33.13,
+     1.78
+    ],
+    "R": [
+     16.44,
+     34.87,
+     1.79
+    ],
+    "Lz": 0.0,
+    "Rz": 0.0,
+    "rms_sigma": {
+     "M": 0.905,
+     "En": 0.168,
+     "Eo": 0.11,
+     "Bn": 0.517,
+     "Bo": 0.25
+    }
+   },
+   "조각 높이 따로 풀기(같은 평면 검증)": {
+    "C_cm": [
+     -0.1,
+     16.49,
+     35.8
+    ],
+    "tilt_deg": 4.897,
+    "axis_heading_deg": 179.2,
+    "image_up_heading_deg": 91.658,
+    "d_pose_mm": 1.79,
+    "d_pose_deg": 0.259,
+    "backproj_vs_final_mm": [
+     0.17,
+     0.4
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": -0.588,
+    "ody_cm": -0.288,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 5.446,
+    "edge_px": {
+     "M": 0.903,
+     "En": 0.363,
+     "Eo": 0.275,
+     "Bn": 0.694,
+     "Bo": 0.359
+    },
+    "L": [
+     -25.75,
+     33.26,
+     1.77
+    ],
+    "R": [
+     16.52,
+     34.98,
+     1.79
+    ],
+    "Lz": -0.307,
+    "Rz": -0.173,
+    "rms_sigma": {
+     "M": 0.903,
+     "En": 0.168,
+     "Eo": 0.11,
+     "Bn": 0.517,
+     "Bo": 0.251
+    }
+   },
+   "조각 높이 −0.3cm(책상에 놓임 가정)": {
+    "C_cm": [
+     -0.09,
+     16.53,
+     35.79
+    ],
+    "tilt_deg": 4.912,
+    "axis_heading_deg": 179.88,
+    "image_up_heading_deg": 91.647,
+    "d_pose_mm": 2.19,
+    "d_pose_deg": 0.317,
+    "backproj_vs_final_mm": [
+     0.21,
+     0.48
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": -0.586,
+    "ody_cm": -0.286,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 5.426,
+    "edge_px": {
+     "M": 0.903,
+     "En": 0.377,
+     "Eo": 0.286,
+     "Bn": 0.695,
+     "Bo": 0.362
+    },
+    "L": [
+     -25.73,
+     33.26,
+     1.74
+    ],
+    "R": [
+     16.58,
+     35.01,
+     1.81
+    ],
+    "Lz": -0.3,
+    "Rz": -0.3,
+    "rms_sigma": {
+     "M": 0.903,
+     "En": 0.174,
+     "Eo": 0.115,
+     "Bn": 0.518,
+     "Bo": 0.254
+    }
+   },
+   "상자 방향 0° 고정(상자가 로봇 x축과 나란하다고 가정)": {
+    "C_cm": [
+     -0.1,
+     16.32,
+     35.82
+    ],
+    "tilt_deg": 5.041,
+    "axis_heading_deg": 176.16,
+    "image_up_heading_deg": 91.611,
+    "d_pose_mm": 0.2,
+    "d_pose_deg": 0.115,
+    "backproj_vs_final_mm": [
+     0.84,
+     1.14
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": -0.465,
+    "ody_cm": -0.316,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 0.0,
+    "edge_px": {
+     "M": 0.928,
+     "En": 0.37,
+     "Eo": 0.297,
+     "Bn": 1.673,
+     "Bo": 1.365
+    },
+    "L": [
+     -25.72,
+     33.21,
+     1.83
+    ],
+    "R": [
+     16.39,
+     34.92,
+     1.62
+    ],
+    "Lz": 0.0,
+    "Rz": 0.0,
+    "rms_sigma": {
+     "M": 0.928,
+     "En": 0.172,
+     "Eo": 0.12,
+     "Bn": 1.079,
+     "Bo": 0.854
+    }
+   },
+   "방향을 상자로 정하기(옛 판→로봇 방향 버림)": {
+    "C_cm": [
+     1.01,
+     16.27,
+     35.82
+    ],
+    "tilt_deg": 4.953,
+    "axis_heading_deg": 170.87,
+    "image_up_heading_deg": 86.252,
+    "d_pose_mm": 10.92,
+    "d_pose_deg": 5.433,
+    "backproj_vs_final_mm": [
+     14.55,
+     21.8
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": -0.131,
+    "ody_cm": -0.276,
+    "odyaw_deg": 5.433,
+    "box_yaw_deg": 0.0,
+    "edge_px": {
+     "M": 0.928,
+     "En": 0.344,
+     "Eo": 0.276,
+     "Bn": 0.692,
+     "Bo": 0.354
+    },
+    "L": [
+     -22.85,
+     35.46,
+     -3.52
+    ],
+    "R": [
+     19.23,
+     33.25,
+     -3.72
+    ],
+    "Lz": 0.0,
+    "Rz": 0.0,
+    "rms_sigma": {
+     "M": 0.928,
+     "En": 0.16,
+     "Eo": 0.11,
+     "Bn": 0.516,
+     "Bo": 0.246
+    }
+   },
+   "옛 사진 빼기(축척·기울기 = 마커 25mm, 상자 방향은 본 풀이 값)": {
+    "C_cm": [
+     0.02,
+     17.35,
+     36.33
+    ],
+    "tilt_deg": 5.086,
+    "axis_heading_deg": -170.06,
+    "image_up_heading_deg": 91.4,
+    "d_pose_mm": 11.56,
+    "d_pose_deg": 1.259,
+    "backproj_vs_final_mm": [
+     2.95,
+     4.88
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": -0.586,
+    "ody_cm": -0.297,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 5.435,
+    "edge_px": {
+     "M": 0.882,
+     "En": 0.328,
+     "Eo": 6.103,
+     "Bn": 0.648,
+     "Bo": 1.197
+    },
+    "L": [
+     -25.64,
+     33.67,
+     1.15
+    ],
+    "R": [
+     16.69,
+     35.16,
+     1.85
+    ],
+    "Lz": 0.0,
+    "Rz": 0.0,
+    "rms_sigma": {
+     "M": 0.882,
+     "En": 0.153,
+     "Bn": 0.47
+    }
+   },
+   "상자 빼기(옛 자세 판→로봇 그대로 믿음)": {
+    "C_cm": [
+     -0.6,
+     15.98,
+     35.85
+    ],
+    "tilt_deg": 5.034,
+    "axis_heading_deg": 176.23,
+    "image_up_heading_deg": 91.737,
+    "d_pose_mm": 6.17,
+    "d_pose_deg": 0.098,
+    "backproj_vs_final_mm": [
+     6.57,
+     6.91
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": 0.0,
+    "ody_cm": 0.0,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 5.435,
+    "edge_px": {
+     "M": 0.924,
+     "En": 0.347,
+     "Eo": 0.273,
+     "Bn": 7.885,
+     "Bo": 8.018
+    },
+    "L": [
+     -26.26,
+     32.83,
+     1.96
+    ],
+    "R": [
+     15.87,
+     34.63,
+     1.75
+    ],
+    "Lz": 0.0,
+    "Rz": 0.0,
+    "rms_sigma": {
+     "M": 0.924,
+     "En": 0.161,
+     "Eo": 0.109
+    }
+   },
+   "마커 빼기(판·상자만으로 카메라)": {
+    "C_cm": [
+     -0.09,
+     16.34,
+     35.81
+    ],
+    "tilt_deg": 4.929,
+    "axis_heading_deg": 176.63,
+    "image_up_heading_deg": 91.669,
+    "d_pose_mm": 0.28,
+    "d_pose_deg": 0.041,
+    "backproj_vs_final_mm": [
+     0.07,
+     0.18
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": -0.587,
+    "ody_cm": -0.294,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 5.445,
+    "edge_px": {
+     "M": 0.947,
+     "En": 0.347,
+     "Eo": 0.274,
+     "Bn": 0.689,
+     "Bo": 0.346
+    },
+    "L": [
+     -25.65,
+     33.16,
+     1.91
+    ],
+    "R": [
+     16.45,
+     34.94,
+     1.71
+    ],
+    "Lz": 0.0,
+    "Rz": 0.0,
+    "rms_sigma": {
+     "En": 0.16,
+     "Eo": 0.109,
+     "Bn": 0.514,
+     "Bo": 0.241
+    }
+   },
+   "마커 무게 크게(σ 0.03px: 마커만 PnP 와 억지로 맞춤)": {
+    "C_cm": [
+     -0.15,
+     17.22,
+     36.3
+    ],
+    "tilt_deg": 5.061,
+    "axis_heading_deg": -170.18,
+    "image_up_heading_deg": 92.217,
+    "d_pose_mm": 10.27,
+    "d_pose_deg": 1.257,
+    "backproj_vs_final_mm": [
+     2.71,
+     4.97
+    ],
+    "s_mm": 25.0,
+    "s_sd": 0.0,
+    "odx_cm": -0.563,
+    "ody_cm": -0.348,
+    "odyaw_deg": 0.0,
+    "box_yaw_deg": 5.474,
+    "edge_px": {
+     "M": 0.882,
+     "En": 2.621,
+     "Eo": 2.303,
+     "Bn": 1.11,
+     "Bo": 0.939
+    },
+    "L": [
+     -26.03,
+     33.22,
+     2.0
+    ],
+    "R": [
+     16.27,
+     35.33,
+     2.64
+    ],
+    "Lz": 0.0,
+    "Rz": 0.0,
+    "rms_sigma": {
+     "M": 0.882,
+     "En": 1.033,
+     "Eo": 0.937,
+     "Bn": 0.764,
+     "Bo": 0.616
+    }
+   }
+  },
+  "split": {
+   "17:56~17:59 (7장)": {
+    "C_cm": [
+     -0.08,
+     16.26,
+     35.83
+    ],
+    "d_pose_mm": 0.58,
+    "d_pose_deg": 0.083,
+    "backproj_vs_final_mm": [
+     0.05,
+     0.09
+    ],
+    "markers": [
+     0,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     9,
+     10,
+     11,
+     13,
+     14,
+     16
+    ],
+    "L": [
+     -25.68,
+     33.15,
+     2.02
+    ],
+    "R": [
+     16.48,
+     34.99,
+     1.55
+    ]
+   },
+   "18:01 (3장)": {
+    "C_cm": [
+     -0.08,
+     16.33,
+     35.82
+    ],
+    "d_pose_mm": 0.13,
+    "d_pose_deg": 0.018,
+    "backproj_vs_final_mm": [
+     0.02,
+     0.04
+    ],
+    "markers": [
+     0,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     9,
+     10,
+     12,
+     13,
+     14,
+     16
+    ],
+    "L": [
+     -25.63,
+     33.17,
+     1.85
+    ],
+    "R": [
+     16.47,
+     34.92,
+     1.61
+    ]
+   }
+  },
+  "green_ring": {
+   "z7.2": {
+    "left_px": [
+     608.0,
+     591.5
+    ],
+    "right_px": [
+     752.0,
+     749.9
+    ],
+    "center_dx_px": 9.3,
+    "center_dx_cm": 0.47,
+    "width_ratio": 0.909
+   },
+   "z7.7": {
+    "left_px": [
+     605.0,
+     590.1
+    ],
+    "right_px": [
+     754.0,
+     750.8
+    ],
+    "center_dx_px": 9.0,
+    "center_dx_cm": 0.45,
+    "width_ratio": 0.927
+   },
+   "z8.0": {
+    "left_px": [
+     604.0,
+     589.3
+    ],
+    "right_px": [
+     755.0,
+     751.4
+    ],
+    "center_dx_px": 9.2,
+    "center_dx_cm": 0.45,
+    "width_ratio": 0.932
+   },
+   "설명": "[사진, 투영] px. center_dx_cm > 0 이면 원판(회전축)이 상자 기준 x=0 보다 오른쪽에 보인다"
+  }
+ },
+ "old_vs_new": {
+  "old_C_cm_board_based": [
+   1.99,
+   8.28,
+   38.83
+  ],
+  "old_C_cm_box_corrected": [
+   2.58,
+   8.58,
+   38.83
+  ],
+  "new_C_cm": [
+   -0.08,
+   16.32,
+   35.82
+  ],
+  "move_mm": 87.2,
+  "rotate_deg": 4.47,
+  "old_angles": {
+   "tilt_deg": 2.488,
+   "axis_heading_deg": 142.84,
+   "image_up_heading_deg": 94.758
+  },
+  "new_angles": {
+   "tilt_deg": 4.953,
+   "axis_heading_deg": 176.31,
+   "image_up_heading_deg": 91.685
+  },
+  "backproj_if_old_pose_used_mm": [
+   85.12,
+   101.04
+  ],
+  "pixel_shift": {
+   "회전축(0,0,0)": {
+    "old_px": [
+     607.0,
+     611.6
+    ],
+    "new_px": [
+     673.6,
+     738.3
+    ],
+    "shift_px": 143.1
+   },
+   "상자 앞면 가운데(0,4.8,0)": {
+    "old_px": [
+     613.2,
+     536.2
+    ],
+    "new_px": [
+     677.4,
+     665.4
+    ],
+    "shift_px": 144.2
+   },
+   "작업 호 먼 끝(0,27.8,0)": {
+    "old_px": [
+     643.2,
+     189.5
+    ],
+    "new_px": [
+     689.1,
+     275.1
+    ],
+    "shift_px": 97.1
+   },
+   "L 조각 가운데": {
+    "old_px": [
+     348.7,
+     200.3
+    ],
+    "new_px": [
+     355.1,
+     297.0
+    ],
+    "shift_px": 96.9
+   },
+   "R 조각 가운데": {
+    "old_px": [
+     927.7,
+     215.5
+    ],
+    "new_px": [
+     1000.8,
+     284.1
+    ],
+    "shift_px": 100.3
+   }
+  }
+ },
+ "board_to_robot_bias_cm": {
+  "dx": -0.586,
+  "dy": -0.297,
+  "note": "옛 16:22 자세(판→로봇 상수 경유) 좌표 = 참 로봇 + (dx, dy). 상자로 잼. 손목으로 잰 x −6.9mm(11-23 인수인계)와 같은 쪽"
+ },
+ "board_edges_robot_cm": {
+  "left": {
+   "x_at_y15": -24.97,
+   "dx_dy": -0.0461
+  },
+  "right": {
+   "x_at_y15": 24.62,
+   "dx_dy": -0.0203
+  },
+  "far": {
+   "y_at_x0": 34.39,
+   "dy_dx": 0.0362
+  }
+ },
+ "box": {
+  "half_width_cm": 2.39,
+  "yaw_deg": 5.44,
+  "yaw_sd_deg": 0.24,
+  "note": "상자 앞면이 로봇 x 축(KDU 판→로봇 방향)에서 돈 각. 옛·새 사진 모두 같은 값이 나와야 맞다"
+ },
+ "markers_only_pnp": {
+  "C_cm": [
+   -0.08,
+   16.53,
+   35.9
+  ],
+  "n": 14,
+  "rms_px": 1.304,
+  "max_px": 1.935,
+  "piece_shift": {
+   "mm": 4.7,
+   "deg": 0.83
+  },
+  "vs_final": {
+   "mm": 2.26,
+   "deg": 0.342
+  },
+  "backproj_vs_final_mm": [
+   0.34,
+   1.05
+  ],
+  "quality_ok": false,
+  "quality_why": [
+   "조각끼리 안 맞음: R 조각이 지도보다 4.7mm·0.83° 어긋남(한계 2.5mm·0.6°) → 조각이 밀렸거나 지도가 틀림"
+  ]
+ },
+ "edge_outliers_dropped": {
+  "new/board_left": 14,
+  "old/board_top": 1
+ },
+ "motion": {
+  "new_photos": [
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175624_0001.jpg",
+    "n": 12,
+    "mean_dxdy_px": [
+     -0.21,
+     -0.29
+    ],
+    "mean_abs_px": 0.55
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175731_0002.jpg",
+    "n": 10,
+    "mean_dxdy_px": [
+     -0.06,
+     -0.19
+    ],
+    "mean_abs_px": 0.35
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175758_0003.jpg",
+    "n": 10,
+    "mean_dxdy_px": [
+     -0.0,
+     -0.01
+    ],
+    "mean_abs_px": 0.29
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175819_0004.jpg",
+    "n": 11,
+    "mean_dxdy_px": [
+     -0.01,
+     -0.08
+    ],
+    "mean_abs_px": 0.28
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175839_0005.jpg",
+    "n": 12,
+    "mean_dxdy_px": [
+     -0.07,
+     -0.13
+    ],
+    "mean_abs_px": 0.35
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175921_0006.jpg",
+    "n": 10,
+    "mean_dxdy_px": [
+     -0.05,
+     0.03
+    ],
+    "mean_abs_px": 0.25
+   },
+   {
+    "path": "data/material_yolo/ribbon_v7/raw/20261123_175945_0007.jpg",
+    "n": 11,
+    "mean_dxdy_px": [
+     -0.04,
+     -0.02
+    ],
+    "mean_abs_px": 0.31
+   },
+   {
+    "path": "data/lkw/live/ribbon_2.jpg",
+    "n": 12,
+    "mean_dxdy_px": [
+     0.1,
+     0.27
+    ],
+    "mean_abs_px": 0.45
+   },
+   {
+    "path": "data/lkw/live/ribbon_0.jpg",
+    "n": 11,
+    "mean_dxdy_px": [
+     0.2,
+     0.15
+    ],
+    "mean_abs_px": 0.42
+   },
+   {
+    "path": "data/lkw/live/ribbon_1.jpg",
+    "n": 12,
+    "mean_dxdy_px": [
+     0.12,
+     0.17
+    ],
+    "mean_abs_px": 0.42
+   }
+  ],
+  "old_photos": [
+   {
+    "path": "data/lkw/grasp/20261123_160001/6_after_ribbon.jpg",
+    "n": 17,
+    "mean_dxdy_px": [
+     -0.1,
+     0.01
+    ],
+    "mean_abs_px": 0.2
+   },
+   {
+    "path": "data/lkw/grasp/20261123_160350/6_after_ribbon.jpg",
+    "n": 17,
+    "mean_dxdy_px": [
+     -0.02,
+     0.0
+    ],
+    "mean_abs_px": 0.18
+   },
+   {
+    "path": "data/lkw/grasp/20261123_161514/6_after_ribbon.jpg",
+    "n": 11,
+    "mean_dxdy_px": [
+     -0.0,
+     0.01
+    ],
+    "mean_abs_px": 0.2
+   },
+   {
+    "path": "data/lkw/grasp/20261123_162020/6_after_ribbon.jpg",
+    "n": 13,
+    "mean_dxdy_px": [
+     0.16,
+     -0.02
+    ],
+    "mean_abs_px": 0.24
+   }
+  ]
+ },
+ "safety_constants_proposal": {
+  "CAM_XY_CM": [
+   -0.1,
+   16.3
+  ],
+  "CAM_Z_CM": 35.8
+ },
+ "trust": "카메라 자세·조각 배치는 실측 사진 근거(마커 14개, 판 가장자리, 상자). 로봇 좌표 원점은 상자(자 실측) 기준이라 회전축 자체와는 x 수 mm 차이 가능(초록 원판 점검). 칸 25mm 는 맞춤으로 확인(s 풀기).",
+ "sim_check": {
+  "blur0.0": {
+   "found": 14,
+   "of": 14,
+   "ids": [
+    0,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    16
+   ],
+   "ok": true,
+   "why": [],
+   "n_markers": 14,
+   "rms_px": 0.402,
+   "max_px": 0.588,
+   "per_piece": {
+    "L": 7,
+    "R": 7
+   },
+   "piece_shift": {
+    "mm": 0.9,
+    "deg": 0.02
+   },
+   "jump_mm": 0.45,
+   "jump_deg": 0.068,
+   "action": "갱신",
+   "pose_err_mm": 0.45,
+   "pose_err_deg": 0.068,
+   "backproj_mm": [
+    0.08,
+    0.22
+   ]
+  },
+  "blur0.8": {
+   "found": 14,
+   "of": 14,
+   "ids": [
+    0,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    16
+   ],
+   "ok": true,
+   "why": [],
+   "n_markers": 14,
+   "rms_px": 0.502,
+   "max_px": 0.733,
+   "per_piece": {
+    "L": 7,
+    "R": 7
+   },
+   "piece_shift": {
+    "mm": 1.35,
+    "deg": 0.02
+   },
+   "jump_mm": 0.52,
+   "jump_deg": 0.075,
+   "action": "갱신",
+   "pose_err_mm": 0.52,
+   "pose_err_deg": 0.075,
+   "backproj_mm": [
+    0.1,
+    0.23
+   ]
+  },
+  "blur1.2": {
+   "found": 13,
+   "of": 14,
+   "ids": [
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    16
+   ],
+   "ok": true,
+   "why": [],
+   "n_markers": 13,
+   "rms_px": 0.739,
+   "max_px": 1.26,
+   "per_piece": {
+    "L": 6,
+    "R": 7
+   },
+   "piece_shift": {
+    "mm": 1.64,
+    "deg": 0.03
+   },
+   "jump_mm": 1.02,
+   "jump_deg": 0.139,
+   "action": "갱신",
+   "pose_err_mm": 1.02,
+   "pose_err_deg": 0.139,
+   "backproj_mm": [
+    0.23,
+    0.41
+   ]
+  },
+  "real_vs_sim_corner_px": {
+   "mean": 1.39,
+   "max": 2.58,
+   "n": 56
+  },
+  "arm_fk_edges": {
+   "q_assumed": [
+    169.9,
+    150.4,
+    10.0,
+    9.5,
+    85.8,
+    30.0
+   ],
+   "새 자세 + 17:56 사진": {
+    "median": 8.0,
+    "p80": 21.39,
+    "n": 6746
+   },
+   "옛 자세 + 16:20 사진(기준)": {
+    "median": 8.59,
+    "p80": 20.78,
+    "n": 6829
+   },
+   "옛 자세 + 17:56 사진(카메라 움직임 확인)": {
+    "median": 14.0,
+    "p80": 64.97,
+    "n": 6829
+   }
+  }
+ }
+}

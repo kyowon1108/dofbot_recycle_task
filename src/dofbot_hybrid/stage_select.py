@@ -1,0 +1,481 @@
+"""단계 2: 대상 선택. live_map 물체 목록에서 이번에 집을 후보를 고르고 순서를 매긴다.
+
+순서(`select_candidates`):
+  2-1 `_resolve_materials`: 재질 확정. YOLO 고신뢰 색종이 재질은 그대로 쓰고, YOLO `other`·저신뢰만 VLM에 묻는다.
+      VLM이 보류하면 YOLO 색종이 재질로 돌아가고(`other`는 제외), 다른 재질 답은 `vision.json`의 `vlm_override`를 따른다.
+      실측(experiments/20261208_object_card/README.md): 실기 33크롭 YOLO 라벨 32/33, Qwen2.5-VL-3B 재판정 14/33 →
+      VLM이 YOLO 라벨을 망치지 못하게 한다. 같은 판의 같은 자리 물체는 VLM 답을 `vlm_cache`로 재사용한다.
+  2-2 `_rank_by_blocking`: 자기 색종이 위·인접 정렬 구역 물체 제외, 다른 색종이 점유·걸침 물체 표시(최우선 회수)
+  2-3 정렬: 점유 회수 → 뒤쪽 물체 진입을 막지 않는 것(`_sheet_blocks_behind`) → 고립(`_crowded_ids`가 아닌 것)
+      → 고신뢰 → 신뢰도 → 베이스 거리
+`object_obstacle`은 물체를 계획 단계의 원기둥 장애물로 바꾼다(`stage_plan`이 사용).
+단위: cm. 실행 환경: Mac Python 3.12.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import replace
+from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Set, Tuple
+
+import cv2
+import numpy as np
+
+from .config import load_json_config
+from .live_detector import (
+    CUP_UPRIGHT_MIN_WIDTH_CM,
+    CUP_UPRIGHT_STANDING_MAX_ASYM_CM,
+    _analyze_footprint_taper,
+    _lying_plastic_height_cm,
+    estimate_height_and_posture,
+)
+from .orch_settings import (
+    ADJACENT_PLACED_SKIP_RADIUS_CM,
+    SHEET_BLOCK_NEIGHBOR_RADIUS_CM,
+    SHEET_BLOCK_TALL_HEIGHT_CM,
+    SPATIAL_MEMORY_GRID_CM,
+    OrchestratorSettings,
+    finger_gap_cm,
+)
+from .safety import Obstacle
+from .vision_bridge import DetectedObject, VisionBridge, VLMResult
+
+# `vision.json` `vlm_override` 값: VLM이 YOLO 색종이 재질과 다른 재질을 답했을 때 어느 쪽을 따를지(근거는 `_vlm_override_basis`)
+VLM_OVERRIDE_POLICIES: Tuple[str, ...] = ("low_conf_only", "never")
+VLM_OTHER_POLICIES: Tuple[str, ...] = ("allow", "skip")
+
+# VLM 판정 기억 키 = (YOLO 재질, 격자 x, 격자 y). `round_runner._spot_key`와 같은 식이다.
+VLMCacheKey = Tuple[str, int, int]
+
+
+def on_sheet(obj: DetectedObject, settings: OrchestratorSettings) -> Optional[str]:
+    """물체 중심이 어떤 색종이 위(반변+여유 안)이면 그 재질 이름, 아니면 None."""
+    for mat, (cx, cy) in settings.sheet_centers_cm.items():
+        hx, hy = settings.sheet_half_cm[mat]
+        m = settings.on_sheet_margin_cm
+        if abs(obj.x_cm - cx) <= hx + m and abs(obj.y_cm - cy) <= hy + m:
+            return mat
+    return None
+
+
+def object_obstacle(obj: DetectedObject, settings: OrchestratorSettings, *, x_cm: Optional[float] = None,
+                    y_cm: Optional[float] = None) -> Obstacle:
+    w, l = float(obj.width_cm), float(obj.length_cm)
+    r = 0.5 * math.sqrt(max(w, 0.5) * max(l, 0.5)) + settings.obstacle_margin_cm
+    return Obstacle(
+        x_cm=float(obj.x_cm if x_cm is None else x_cm),
+        y_cm=float(obj.y_cm if y_cm is None else y_cm),
+        radius_cm=r,
+        height_cm=float(obj.height_cm),
+        name=f"{obj.material}#{obj.track_id}",
+    )
+
+
+def _footprint_overlaps_mat(
+    footprint_cm: Optional[Sequence[Sequence[float]]],
+    cx: float,
+    cy: float,
+    hx: float,
+    hy: float,
+) -> bool:
+    """다각형 외곽선 점 중 하나라도 `(cx, cy, hx, hy)` 색종이 구역(+0.5cm 여유)을 덮는지 반환한다."""
+    if not footprint_cm:
+        return False
+    for pt in footprint_cm:
+        if len(pt) < 2:
+            continue
+        if abs(float(pt[0]) - cx) <= hx + 0.5 and abs(float(pt[1]) - cy) <= hy + 0.5:
+            return True
+    return False
+
+
+def _footprint_overlaps_sheet(
+    footprint_cm: Optional[Sequence[Sequence[float]]],
+    sheet_centers_cm: Mapping[str, Tuple[float, float]],
+    sheet_half_cm: Mapping[str, Tuple[float, float]],
+) -> Optional[str]:
+    """다각형 외곽선(예: 큰 비닐 자락)이 타 색종이 위를 일부라도 덮고 있으면 해당 색종이 재질을 반환한다."""
+    if not footprint_cm:
+        return None
+    for mat, (sx, sy) in sheet_centers_cm.items():
+        hx, hy = sheet_half_cm[mat]
+        if _footprint_overlaps_mat(footprint_cm, sx, sy, hx, hy):
+            return mat
+    return None
+
+
+def _vlm_cache_key(obj: DetectedObject) -> VLMCacheKey:
+    """VLM 판정 기억 키. `round_runner._spot_key`와 같은 식(재질 + `SPATIAL_MEMORY_GRID_CM` 격자)이다.
+
+    `round_runner`가 이 모듈을 가져오므로 그쪽 함수를 import하면 순환 import가 된다. 그래서 같은 식을 여기 두고
+    `tests/test_stage_select.py`에서 두 키가 같은지 검사한다.
+    """
+    return (
+        str(obj.material),
+        round(float(obj.x_cm) / SPATIAL_MEMORY_GRID_CM),
+        round(float(obj.y_cm) / SPATIAL_MEMORY_GRID_CM),
+    )
+
+
+def _ask_vlm(
+    obj: DetectedObject,
+    bridge: VisionBridge,
+    crop_fn: Callable[[DetectedObject], Any],
+    vlm_cache: Optional[MutableMapping[VLMCacheKey, VLMResult]],
+    notes: List[str],
+) -> Optional[VLMResult]:
+    """VLM 판정 하나. 같은 판의 같은 자리 물체는 `vlm_cache`의 답(보류 포함)을 재사용한다.
+
+    예외는 notes에 남기고 None을 돌려준다. 예외는 기억하지 않아 다음 호출에서 다시 묻는다.
+    """
+    key = _vlm_cache_key(obj)
+    if vlm_cache is not None and key in vlm_cache:
+        res = vlm_cache[key]
+        notes.append(f"VLM 판정 재사용: {obj.material}#{obj.track_id} → {res.label}")
+        return res
+    try:
+        res = bridge.classify_with_fallback(crop_fn(obj), obj.material, obj.confidence)  # type: ignore[arg-type]
+    except Exception as exc:
+        notes.append(f"VLM 재판정 실패: {obj.material}#{obj.track_id}: {exc}")
+        return None
+    if vlm_cache is not None:
+        vlm_cache[key] = res
+    return res
+
+
+def _relabeled(
+    obj: DetectedObject,
+    label: str,
+    confidence: float,
+    source: str,
+    footprint_fn: Optional[Callable[[DetectedObject], Any]],
+    notes: List[str],
+) -> DetectedObject:
+    """재질이 바뀐 물체의 높이·자세를 새 재질로 다시 추정한다.
+
+    plastic으로 바뀌어 `standing`이 나오면 검출기(`LiveRibbonDetector.detect_frame`)의 강등 분기와 같은 검사를 한다:
+    단축 폭 ≥ `CUP_UPRIGHT_MIN_WIDTH_CM`이고 외곽선 테이퍼 비대칭 ≥ `CUP_LYING_DEMOTE_MIN_ASYM_CM`이면 누운 컵(lying),
+    높이는 검출기와 같은 `_lying_plastic_height_cm`. 검출기는 z=0 투영 외곽선으로 재지만 `footprint_fn`은 재투영
+    평면(0.5×높이, 원래 재질 기준 최대 약 3cm) 외곽선이라 비대칭이 최대 약 8% 작게 나온다(카메라 높이 40.1cm 기준
+    40.1/(40.1-3)≈1.08, 추정). 정립 컵 0.06cm·누운 컵 1.09cm(이전 작업자 실측 전달값) 사이 여유에 비해 작아 같은 상수를 쓴다.
+    빨간 바닥 마커 검사와 lying→standing 승격 분기는 따라 하지 않는다.
+    """
+    yaw_rad = math.radians(float(getattr(obj, "grasp_yaw_deg", 0.0)) + 90.0)
+    posture, height_cm = estimate_height_and_posture(
+        label, obj.x_cm, obj.y_cm, obj.width_cm, obj.length_cm, (math.cos(yaw_rad), math.sin(yaw_rad)),
+    )
+    if (
+        label == "plastic"
+        and posture == "standing"
+        and footprint_fn is not None
+        and float(obj.width_cm) >= CUP_UPRIGHT_MIN_WIDTH_CM
+    ):
+        taper = _analyze_footprint_taper(footprint_fn(obj))
+        if taper is not None and taper[4] >= CUP_UPRIGHT_STANDING_MAX_ASYM_CM:
+            posture, height_cm = "lying", _lying_plastic_height_cm(obj.width_cm)
+            notes.append(
+                f"자세 보정: {label}#{obj.track_id} standing→lying(테이퍼 비대칭 {taper[4]:.2f}cm ≥ "
+                f"{CUP_UPRIGHT_STANDING_MAX_ASYM_CM}cm, 높이 {height_cm}cm)"
+            )
+    return replace(obj, material=label, confidence=confidence, source=source, posture=posture, height_cm=height_cm)
+
+
+def _resolve_materials(
+    objects: Sequence[DetectedObject],
+    settings: OrchestratorSettings,
+    bridge: Optional[VisionBridge],
+    crop_fn: Optional[Callable[[DetectedObject], Any]],
+    footprint_fn: Optional[Callable[[DetectedObject], Any]],
+    notes: List[str],
+    vlm_cache: Optional[MutableMapping[VLMCacheKey, VLMResult]],
+    vlm_override: str,
+    vlm_other_policy: str = "allow",
+) -> List[DetectedObject]:
+    """2-1: 재질 확정. VLM이 YOLO 라벨을 망치지 못하게 한다(재질이 바뀌면 `_relabeled`로 높이·자세도 다시 추정).
+
+    - YOLO 색종이 재질 + 신뢰도 ≥ 문턱: VLM을 묻지 않고 그대로 쓴다.
+    - YOLO 색종이 재질 + 저신뢰: VLM이 없거나 보류(`other`·파싱 실패·예외)면 YOLO 라벨 그대로.
+      VLM이 다른 재질을 답하면 `vlm_override`: `low_conf_only`는 YOLO 신뢰도 < 문턱일 때만 VLM을 따르고, `never`는 따르지 않는다.
+    - YOLO `other`: `vlm_other_policy=="skip"`이면 VLM에 묻지 않고 안전하게 제외한다.
+      `allow`면 VLM이 색종이 재질로 답할 때 그 재질로 넣고, VLM이 없거나 보류면 제외한다.
+    """
+    if vlm_other_policy not in VLM_OTHER_POLICIES:
+        raise ValueError(f"알 수 없는 vlm_other_policy: {vlm_other_policy!r} (가능: {list(VLM_OTHER_POLICIES)})")
+    sheets = settings.sheet_centers_cm
+    can_ask = bridge is not None and crop_fn is not None
+    resolved_objects: List[DetectedObject] = []
+    for obj in objects:
+        tag = f"{obj.material}#{obj.track_id}"
+        yolo_known = obj.material in sheets
+        if not yolo_known and vlm_other_policy == "skip":
+            notes.append(f"제외: {tag} 안전 OOD 정책(vlm_other_policy=skip, VLM 미상정)")
+            continue
+        low_conf = obj.confidence < settings.vlm_conf_threshold
+        if yolo_known and not low_conf:
+            resolved_objects.append(obj)
+            continue
+        if not can_ask:
+            if yolo_known:
+                resolved_objects.append(obj)
+            else:
+                notes.append(f"제외: {tag} YOLO {obj.material}, VLM 없음")
+            continue
+        res = _ask_vlm(obj, bridge, crop_fn, vlm_cache, notes)  # type: ignore[arg-type]
+        if res is None or res.label not in sheets:
+            why = "실패" if res is None else f"보류({res.label})"
+            if yolo_known:
+                notes.append(f"VLM {why} → YOLO 라벨 유지: {tag}")
+                resolved_objects.append(obj)
+            else:
+                notes.append(f"제외: {tag} VLM {why}")
+            continue
+        conf = obj.confidence if res.confidence is None else float(res.confidence)
+        if res.label == obj.material:
+            resolved_objects.append(replace(obj, confidence=conf, source=res.source))
+            continue
+        if yolo_known and not (vlm_override == "low_conf_only" and low_conf):
+            notes.append(f"VLM {res.label} 불일치 → YOLO 라벨 유지(vlm_override={vlm_override}): {tag}")
+            resolved_objects.append(obj)
+            continue
+        notes.append(f"VLM 재라벨: {tag} → {res.label}")
+        resolved_objects.append(_relabeled(obj, res.label, conf, res.source, footprint_fn, notes))
+    return resolved_objects
+
+
+def _rank_by_blocking(
+    resolved_objects: Sequence[DetectedObject],
+    occupied_own_sheets: Set[str],
+    settings: OrchestratorSettings,
+    footprint_fn: Optional[Callable[[DetectedObject], Any]],
+    notes: List[str],
+    *,
+    placed_materials: Optional[Set[str]] = None,
+) -> List[Tuple[bool, DetectedObject]]:
+    """2-2: 이미 자기 색종이 위·배치 완료 이탈 히스테리시스·인접 정렬 구역이면 제외하고, 다른 색종이를 점유(중심 또는 외곽선)하면 True로 표시한다."""
+    placed_set = set(placed_materials or ())
+    exit_margin = float(getattr(settings, "on_sheet_exit_margin_cm", 2.2))
+    ranked: List[Tuple[bool, DetectedObject]] = []
+    for obj in resolved_objects:
+        sheet = on_sheet(obj, settings)
+        if sheet == obj.material:
+            notes.append(f"제외: {obj.material}#{obj.track_id} 이미 {sheet} 색종이 위")
+            continue
+        fp = footprint_fn(obj) if footprint_fn is not None else None
+        if sheet is None and obj.material in placed_set and obj.material in settings.sheet_centers_cm:
+            sx, sy = settings.sheet_centers_cm[obj.material]
+            hx, hy = settings.sheet_half_cm[obj.material]
+            if abs(obj.x_cm - sx) <= hx + exit_margin and abs(obj.y_cm - sy) <= hy + exit_margin:
+                notes.append(f"제외: {obj.material}#{obj.track_id} 이미 배치 완료(이탈 히스테리시스)")
+                continue
+            if _footprint_overlaps_mat(fp, sx, sy, hx, hy):
+                notes.append(f"제외: {obj.material}#{obj.track_id} 이미 배치 완료(자기 색종이 외곽선 겹침)")
+                continue
+        if sheet is None and obj.material in occupied_own_sheets:
+            cx, cy = settings.sheet_centers_cm[obj.material]
+            if math.hypot(obj.x_cm - cx, obj.y_cm - cy) <= ADJACENT_PLACED_SKIP_RADIUS_CM:
+                notes.append(f"제외: {obj.material}#{obj.track_id} 이미 {obj.material} 색종이 인접 구역에 정렬됨")
+                continue
+        if sheet is None and fp is not None:
+            fp_sheet = _footprint_overlaps_sheet(fp, settings.sheet_centers_cm, settings.sheet_half_cm)
+            if fp_sheet is not None and fp_sheet != obj.material:
+                sheet = fp_sheet
+        blocking_other = sheet is not None
+        if blocking_other:
+            notes.append(f"우선 회수: {obj.material}#{obj.track_id}가 {sheet} 색종이 위를 점유")
+        ranked.append((blocking_other, obj))
+    return ranked
+
+
+def _sheet_blocks_behind(
+    item: Tuple[bool, DetectedObject],
+    ranked_snapshot: Sequence[Tuple[bool, DetectedObject]],
+    occupied_own_sheets: Set[str],
+    settings: OrchestratorSettings,
+) -> bool:
+    """빈 자기 색종이에 높은 물체를 먼저 놓으면 뒤쪽 미배치 물체의 진입 경로가 막히는지 판별한다."""
+    blk, cand = item
+    if blk or cand.material in occupied_own_sheets or float(cand.height_cm) < SHEET_BLOCK_TALL_HEIGHT_CM:
+        return False
+    sx, sy = settings.sheet_centers_cm[cand.material]
+    r_sheet = math.hypot(sx, sy)
+    return any(
+        other.track_id != cand.track_id
+        and math.hypot(other.x_cm, other.y_cm) > r_sheet
+        and math.hypot(other.x_cm - sx, other.y_cm - sy) <= SHEET_BLOCK_NEIGHBOR_RADIUS_CM
+        for _, other in ranked_snapshot
+    )
+
+
+def _edge_gap_cm(a: DetectedObject, b: DetectedObject, fp_a: Any, fp_b: Any) -> float:
+    """두 물체 가장자리 사이 거리(cm, 겹치면 0).
+
+    외곽선이 둘 다 있으면 각 꼭짓점에서 상대 다각형 경계까지 최소 거리(`cv2.pointPolygonTest`, 서로 떨어진 두 다각형의
+    최소 거리는 한쪽 꼭짓점에서 나온다). 없으면 등가 원(반지름 = √(폭×길이)/2, `object_obstacle`과 같은 식) 사이 거리.
+    """
+    if fp_a is not None and fp_b is not None and len(fp_a) >= 3 and len(fp_b) >= 3:
+        pa = np.asarray(fp_a, dtype=np.float32)[:, :2]
+        pb = np.asarray(fp_b, dtype=np.float32)[:, :2]
+        gap = math.inf
+        for pts, poly in ((pa, pb), (pb, pa)):
+            contour = poly.reshape(-1, 1, 2)
+            for x, y in pts:
+                gap = min(gap, -float(cv2.pointPolygonTest(contour, (float(x), float(y)), True)))
+        return max(0.0, gap)
+    ra = 0.5 * math.sqrt(max(float(a.width_cm), 0.5) * max(float(a.length_cm), 0.5))
+    rb = 0.5 * math.sqrt(max(float(b.width_cm), 0.5) * max(float(b.length_cm), 0.5))
+    return max(0.0, math.hypot(float(a.x_cm) - float(b.x_cm), float(a.y_cm) - float(b.y_cm)) - ra - rb)
+
+
+def _crowded_ids(
+    ranked: Sequence[Tuple[bool, DetectedObject]],
+    settings: OrchestratorSettings,
+    footprint_fn: Optional[Callable[[DetectedObject], Any]],
+    notes: List[str],
+) -> Set[int]:
+    """2-3 보조: 혼잡한 후보의 track_id. 가장 가까운 이웃 후보와의 가장자리 거리가 열린 손가락이 지나갈 여유보다 작으면 혼잡이다.
+
+    이웃은 이번에 집을 다른 후보만 센다. 고립 물체를 먼저 집는 목적이 이웃을 먼저 치워 주는 것이라, 자기 색종이 위에 놓인
+    물체·제외된 물체처럼 이 판에서 옮기지 않을 물체 옆이라는 이유로는 순서를 미루지 않는다.
+    여유 = (열린 집게 손끝 바깥 폭 − min(물체 단축 폭, 열린 안쪽 간격)) / 2: 파지 중심에서 열린 손가락 바깥면까지 거리에서
+    물체 반폭을 뺀 값(물체가 열린 간격보다 넓으면 손가락 두께만). 바깥 폭은 `orchestrator.json`
+    `select_crowd_open_outer_width_cm`(근거 `select_crowd_basis`), 안쪽 간격은 `finger_gap_cm(settings.open_deg)`.
+    """
+    outer_cm = float(load_json_config("orchestrator.json")["select_crowd_open_outer_width_cm"])
+    inner_cm = finger_gap_cm(settings.open_deg)
+    cands = [obj for _, obj in ranked]
+    fps = [footprint_fn(o) if footprint_fn is not None else None for o in cands]
+    crowded: Set[int] = set()
+    for i, cand in enumerate(cands):
+        need_cm = 0.5 * (outer_cm - min(float(cand.width_cm), float(cand.length_cm), inner_cm))
+        gaps = [
+            (_edge_gap_cm(cand, other, fps[i], fps[j]), other)
+            for j, other in enumerate(cands)
+            if j != i
+        ]
+        if not gaps:
+            continue
+        gap_cm, nearest = min(gaps, key=lambda g: g[0])
+        if gap_cm < need_cm:
+            crowded.add(cand.track_id)
+            notes.append(
+                f"혼잡(뒤로): {cand.material}#{cand.track_id} 이웃 {nearest.material}#{nearest.track_id} "
+                f"가장자리 거리 {gap_cm:.2f}cm < 열린 손가락 여유 {need_cm:.2f}cm"
+            )
+    return crowded
+
+
+def _meridian_blocking_graph(
+    ranked: Sequence[Tuple[bool, DetectedObject]],
+    settings: OrchestratorSettings,
+    notes: List[str],
+) -> Tuple[Dict[int, int], Dict[int, int]]:
+    """5-DOF 자오선 평면(원점→목표/색종이) 위 앞쪽 큰 물체(A)가 뒤쪽 물체(B) 접근·놓기를 막는 유향 그래프 A→B."""
+    mb_cfg = dict(getattr(settings, "meridian_blocking", {}) or {})
+    if not mb_cfg or not bool(mb_cfg.get("enabled", True)):
+        return {}, {}
+    corridor_hw = float(mb_cfg.get("corridor_half_width_cm", 3.8))
+    min_h = float(mb_cfg.get("min_blocker_height_cm", 5.0))
+    rad_margin = float(mb_cfg.get("radial_margin_cm", 1.0))
+
+    cands = [obj for _, obj in ranked]
+    blocks: Dict[int, int] = {int(o.track_id): 0 for o in cands}
+    blocked_by: Dict[int, int] = {int(o.track_id): 0 for o in cands}
+    blocked_targets: Dict[int, List[str]] = {int(o.track_id): [] for o in cands}
+
+    def _ray_blocked(ax: float, ay: float, obs_r_a: float, tx: float, ty: float) -> bool:
+        r_t = math.hypot(tx, ty)
+        if r_t < 1e-6:
+            return False
+        proj = (ax * tx + ay * ty) / r_t
+        if not (0.0 < proj < r_t - rad_margin):
+            return False
+        perp = abs(ax * ty - ay * tx) / r_t
+        return perp <= (obs_r_a + corridor_hw)
+
+    for a in cands:
+        if float(a.height_cm) < min_h:
+            continue
+        ax, ay = float(a.x_cm), float(a.y_cm)
+        obs_r_a = object_obstacle(a, settings).radius_cm
+        a_id = int(a.track_id)
+        for b in cands:
+            if a.track_id == b.track_id:
+                continue
+            b_id = int(b.track_id)
+            hit = _ray_blocked(ax, ay, obs_r_a, float(b.x_cm), float(b.y_cm))
+            if not hit and b.material in settings.sheet_centers_cm:
+                sx, sy = settings.sheet_centers_cm[b.material]
+                hit = _ray_blocked(ax, ay, obs_r_a, float(sx), float(sy))
+            if hit:
+                blocks[a_id] += 1
+                blocked_by[b_id] += 1
+                blocked_targets[a_id].append(f"{b.material}#{b.track_id}")
+
+    for a in cands:
+        cnt = blocks.get(int(a.track_id), 0)
+        if cnt > 0:
+            t_str = ", ".join(blocked_targets[int(a.track_id)])
+            notes.append(f"자오선 차단 우선: {a.material}#{a.track_id}가 {cnt}개 대상({t_str}) 경로 차단")
+    return blocks, blocked_by
+
+
+def select_candidates(
+    objects: Sequence[DetectedObject],
+    settings: OrchestratorSettings,
+    *,
+    bridge: Optional[VisionBridge] = None,
+    crop_fn: Optional[Callable[[DetectedObject], Any]] = None,
+    footprint_fn: Optional[Callable[[DetectedObject], Any]] = None,
+    log: Optional[List[str]] = None,
+    vlm_cache: Optional[MutableMapping[VLMCacheKey, VLMResult]] = None,
+    vlm_override: Optional[str] = None,
+    vlm_other_policy: str = "allow",
+    placed_materials: Optional[Set[str]] = None,
+) -> List[DetectedObject]:
+    """집을 후보를 고른다: 재질 확정(VLM 보조) 후 자기 색종이 위 물체 제외, 다른 색종이 점유·걸침 물체 최우선 회수.
+
+    `vlm_cache`: 호출자가 판 시작 때 만든 dict. 주면 VLM 답을 (YOLO 재질, 격자 위치) 키로 기억해 같은 판에서 재사용한다.
+    None이면 기억하지 않는다(입력 dict 말고는 상태가 없다). `vlm_override`: None이면 `vision.json`의 `vlm_override`.
+    `vlm_other_policy`: `"allow"`(기존 동작) 또는 `"skip"`(YOLO `other`를 VLM에 상정하지 않고 제외).
+    `placed_materials`: 이번 판에서 이미 성공 배치한 재질 집합(경계 지터 시 재집기 방지 히스테리시스용).
+    """
+    notes = log if log is not None else []
+    override = str(load_json_config("vision.json")["vlm_override"]) if vlm_override is None else vlm_override
+    if override not in VLM_OVERRIDE_POLICIES:
+        raise ValueError(f"알 수 없는 vlm_override: {override!r} (가능: {list(VLM_OVERRIDE_POLICIES)})")
+    if vlm_other_policy not in VLM_OTHER_POLICIES:
+        raise ValueError(f"알 수 없는 vlm_other_policy: {vlm_other_policy!r} (가능: {list(VLM_OTHER_POLICIES)})")
+    resolved_objects = _resolve_materials(
+        objects, settings, bridge, crop_fn, footprint_fn, notes, vlm_cache, override, vlm_other_policy=vlm_other_policy
+    )
+
+    occupied_own_sheets = {
+        obj.material
+        for obj in resolved_objects
+        if obj.material in settings.sheet_centers_cm and on_sheet(obj, settings) == obj.material
+    } | set(placed_materials or ())
+    ranked = _rank_by_blocking(
+        resolved_objects,
+        occupied_own_sheets,
+        settings,
+        footprint_fn,
+        notes,
+        placed_materials=placed_materials,
+    )
+
+    ranked_snapshot = list(ranked)
+    crowded = _crowded_ids(ranked_snapshot, settings, footprint_fn, notes)
+    blocks_cnt, blocked_by_cnt = _meridian_blocking_graph(ranked_snapshot, settings, notes)
+    ranked.sort(
+        key=lambda item: (
+            not item[0],
+            _sheet_blocks_behind(item, ranked_snapshot, occupied_own_sheets, settings),
+            blocked_by_cnt.get(int(item[1].track_id), 0) > 0,
+            -blocks_cnt.get(int(item[1].track_id), 0),
+            item[1].track_id in crowded,
+            item[1].confidence < settings.vlm_conf_threshold,
+            -item[1].confidence,
+            math.hypot(item[1].x_cm, item[1].y_cm),
+        )
+    )
+    return [obj for _, obj in ranked]

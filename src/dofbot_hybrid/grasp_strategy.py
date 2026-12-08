@@ -1,0 +1,1110 @@
+"""물체 자세·폭 제약 기반 파지 전략 계획기 (J5 축 정렬 + 림 집기 + 외부 VLM 오버라이드).
+
+물리 근거:
+- `fk_frames` 기구학상 수직/경사 하강에서 평행 집게 개방 축(+X_local)의 세계 XY 방위각은 `J1_real - J5_real`.
+  따라서 물체 목표 파지 방위각 `grasp_yaw_deg`에 두 집게를 맞추려면
+  `J5_real ≡ base_angle(x, y) - grasp_yaw_deg (mod 180°)`로 정렬한다.
+- 열린 집게 최대 간격(`finger_gap_cm(40°)` ≈ 5.82cm)을 넘는 컵/용기(`5.82 < w <= 9.2cm`)는
+  중앙 통째 파지(`center_enclose`) 대신 가장자리 얇은 림(`rim_pinch`, 벽 두께 ~1.0cm)을 노린다.
+- 누운 테이퍼 컵(입구 6.53cm·바닥 5.45cm, 이전 작업자 전달값)은 단면이 원이고 바닥 끝이 열린 간격보다 좁으므로,
+  입구가 로봇 쪽이 아니어도 바닥 끝 근처 단면을 컵 축에 수직으로 감싸 쥔다(`lying_bottom_enclose`).
+  폭·높이 규칙의 숫자는 `configs/orchestrator.json` materials.plastic.lying_bottom_enclose(전부 추정)에 있다.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+from .config import get_arm_profile, load_json_config
+from .kinematics import OFFSETS_DEG, base_angle, body_pts_m, pad_mid_offset_cm, tcp_of
+from .live_detector import CupObservation, analyze_cup_observation
+from .placement import gripper_open_deg
+from .vision_bridge import DetectedObject
+
+
+# 파지 전략 전역 상수 (물체 폭·기울기·J5 정렬 한계와 근거)
+DEFAULT_MAX_RIM_CUP_WIDTH_CM: float = 9.2  # 림 핀치를 허용할 컵형 용기 최대 폭(cm)
+DEFAULT_RIM_CLOSE_WIDTH_CM: float = 0.25  # 얇은 컵 테두리(림) 안팎 핀치 시 목표 닫기 폭(cm)
+MIN_BODY_SIDE_CLEARANCE_CM: float = 0.15  # 열린 집게 vs 테이퍼 몸통 편측 최소 여유(cm)
+BODY_POSE_ERROR_CM: float = 0.0  # 테이퍼 몸통 정렬 파지 시 자세 오차 보수 마진(cm)
+ELONGATED_STRICT_J5_MARGIN_CM: float = 0.35  # 긴 변이 (open_gap - 이 값)보다 크면 90° 오정렬 폴백 시 물체를 밀므로 strict_j5 강제(cm)
+ISOTROPIC_ASPECT_MAX: float = 1.18  # 세장비가 이 값 미만이면 등방성(원형·정사각)으로 보고 minAreaRect 각도 튐 방지를 위해 중립 J5 우선
+ISOTROPIC_GAP_MARGIN_CM: float = 0.20  # 등방성 물체의 최대 치수가 집게 간격보다 이 이상 작으면 중립 J5 허용(cm)
+STRICT_J5_FINE_OFFSETS_DEG: Tuple[float, ...] = (-8.0, 8.0, -15.0, 15.0)  # 정렬된 J5 기준 +- 허용 미세 편차(deg, 90° 오정렬 폴백 금지)
+CENTER_RIM_MARGIN_CM: float = 0.35  # allow_rim_pinch 활성 시 컵형 중앙 파지를 제한할 열림 폭 여유(cm)
+RADIUS_MIN_CM: float = 10.0  # 로봇팔 파지 작업 최소 반경(cm)
+RADIUS_MAX_CM: float = 24.5  # 누운/서 있는 컵 파지 허용 최대 반경(cm)
+RIM_RADIUS_MAX_CM: float = 23.0  # 림 삽입/핀치 권장 최대 반경(cm)
+INVERTED_MAX_FLANGE_WIDTH_CM: float = 7.0  # 뒤집힌 컵의 바닥(z=0) 플랜지 최대 허용 폭(cm)
+INVERTED_UPPER_BODY_RATIO: float = 0.79  # 뒤집힌 컵 바닥 플랜지 대비 상단 원통(z≈3.8cm) 실효 지름 비율
+INVERTED_UPPER_BODY_MAX_CM: float = 5.15  # 뒤집힌 컵 상단 원통 파지 가능 최대 지름(cm)
+INVERTED_PAD_Z_MIN_CM: float = 3.4  # 바닥 플랜지 간섭 없이 뒤집힌 컵 상단 원통을 잡는 최소 패드 높이(cm)
+TAPER_BODY_SLICE_CANDIDATES: Tuple[float, ...] = (0.40, 0.35, 0.30)  # 누운 컵 바닥 끝 모서리를 피해 몸통 허리를 잡는 길이 비율 후보
+SYMMETRY_AXIS_SLICE_FRACS: Tuple[float, ...] = (0.18, 0.30, 0.42, 0.54, 0.66, 0.76)  # 사다리꼴 빗변 왜곡 제거용 중심선 추출 단면 비율
+
+
+@dataclass(frozen=True)
+class GraspTargetSpec:
+    """단일 물체에 대해 선택된 파지 전략 및 목표 기하."""
+
+    grasp_primitive: str  # center_enclose | rim_pinch | taper_body_enclose | inverted_body_enclose | lying_bottom_enclose | reposition | external_override | skip
+    target_xy_cm: Tuple[float, float]
+    pad_z_cm: float
+    close_width_cm: float
+    grasp_yaw_deg: float
+    j5_candidates: Tuple[float, ...]  # solve_continuous_pitch(j5_deg=)에 전달되는 실제각(REAL deg)
+    recommended_j5_deg: float
+    reason: str
+    n_aligned_j5: int = 1
+    strict_j5: bool = False
+    insertion_dir_xy: Optional[Tuple[float, float]] = None
+    mouth_xy_cm: Optional[Tuple[float, float]] = None
+    bottom_xy_cm: Optional[Tuple[float, float]] = None
+    requires_wrist_check: bool = False
+    requires_test_lift: bool = False
+    cup_posture: str = ""
+    # 누운 컵 림 삽입 검사용 실제 컵 형상: (실제 바닥 끝 xy, 실제 입구 끝 xy, 바닥 끝 반지름, 입구 끝 반지름) cm.
+    # 관측에 실제 끝점이 없으면 None(림 삽입 검사는 종전대로 20%/80% 단면 중심 기준 원기둥만 쓴다).
+    cup_ends_cm: Optional[Tuple[Tuple[float, float], Tuple[float, float], float, float]] = None
+    # 세운 단단한 물체 손바닥 여유 검사(계획기 IK 쌍 거르기): 물체 중심 xy, 반지름, 몸체 점이 지켜야 할 최저 z(cm). None이면 검사 안 함.
+    top_clear_xy_cm: Optional[Tuple[float, float]] = None
+    top_clear_radius_cm: float = 0.0
+    top_clear_min_z_cm: Optional[float] = None
+
+
+def _j5_limits(profile: str) -> Tuple[float, float]:
+    lo, hi = get_arm_profile(profile)["limits"][4]
+    return float(lo), float(hi)
+
+
+def _aligned_j5_with_count(
+    x_cm: float,
+    y_cm: float,
+    grasp_yaw_deg: float,
+    *,
+    profile: str = "conservative",
+    default_j5_deg: float = 90.0,
+    strict: bool = False,
+) -> Tuple[Tuple[float, ...], int]:
+    """물체 `grasp_yaw_deg`에 집게 개방 축을 정렬하는 J5 실제각(REAL deg) 후보열과 주 정렬 개수를 반환한다."""
+    j5_lo, j5_hi = _j5_limits(profile)
+    b_deg = float(base_angle(float(x_cm), float(y_cm)))
+    target_real_mod = (b_deg - float(grasp_yaw_deg)) % 180.0
+    offset = float(OFFSETS_DEG[4])
+
+    primary: List[float] = []
+    for k in (-1, 0, 1, 2):
+        real_cand = round(target_real_mod + 180.0 * k, 2)
+        servo_cand = real_cand - offset
+        if j5_lo <= servo_cand <= j5_hi:
+            primary.append(real_cand)
+    primary.sort(key=lambda deg: abs(deg - float(default_j5_deg)))
+
+    ordered_primary: List[float] = []
+    for deg in primary:
+        if all(abs(deg - seen) > 0.5 for seen in ordered_primary):
+            ordered_primary.append(deg)
+
+    if strict:
+        ordered = list(ordered_primary)
+        for p_deg in ordered_primary:
+            for d in STRICT_J5_FINE_OFFSETS_DEG:
+                deg = round(p_deg + d, 2)
+                servo_cand = deg - offset
+                if j5_lo <= servo_cand <= j5_hi and all(abs(deg - seen) > 0.5 for seen in ordered):
+                    ordered.append(deg)
+        return tuple(ordered), len(ordered_primary)
+
+    fallbacks = (
+        float(default_j5_deg),
+        90.0,
+        45.0,
+        135.0,
+        round(j5_lo + offset, 2),
+        180.0,
+    )
+    ordered = list(ordered_primary)
+    for deg in fallbacks:
+        servo_cand = deg - offset
+        if j5_lo <= servo_cand <= j5_hi and all(abs(deg - seen) > 0.5 for seen in ordered):
+            ordered.append(round(float(deg), 2))
+    return tuple(ordered), len(ordered_primary)
+
+
+def aligned_j5_candidates(
+    x_cm: float,
+    y_cm: float,
+    grasp_yaw_deg: float,
+    *,
+    profile: str = "conservative",
+    default_j5_deg: float = 90.0,
+) -> Tuple[float, ...]:
+    """물체 `grasp_yaw_deg`에 집게 개방 축을 정렬하는 J5 실제각(REAL deg) 후보열(폴백 포함)을 반환한다."""
+    cands, _ = _aligned_j5_with_count(
+        x_cm,
+        y_cm,
+        grasp_yaw_deg,
+        profile=profile,
+        default_j5_deg=default_j5_deg,
+    )
+    return cands
+
+
+def _pick_taper_body_target(
+    obj: DetectedObject,
+    footprint_cm: Optional[Sequence[Sequence[float]]] = None,
+    open_gap_cm: float = 5.82,
+    *,
+    min_side_clearance_cm: float = MIN_BODY_SIDE_CLEARANCE_CM,
+    pose_error_cm: float = BODY_POSE_ERROR_CM,
+    bottom_xy_cm: Optional[Sequence[float]] = None,
+) -> Optional[Tuple[Tuple[float, float], float, float, float, float]]:
+    """눕혀진 테이퍼 컵의 플랜지 귀·빗변 왜곡을 제거한 진대칭축(중심선) 기준 허리 파지점을 계산한다."""
+    if getattr(obj, "posture", "unknown") in ("standing", "upright"):
+        return None
+    if footprint_cm is None or len(footprint_cm) < 3:
+        return None
+    fp = np.asarray(footprint_cm, dtype=np.float32)
+    if fp.ndim != 2 or fp.shape[1] < 2:
+        return None
+    fp = fp[:, :2]
+    rect = cv2.minAreaRect(fp)
+    box = cv2.boxPoints(rect)
+    e0, e1 = box[1] - box[0], box[2] - box[1]
+    n0, n1 = float(np.linalg.norm(e0)), float(np.linalg.norm(e1))
+    if n0 < 1e-4 or n1 < 1e-4:
+        return None
+
+    pts = np.asarray(
+        [
+            fp[i] * (1.0 - t) + fp[(i + 1) % len(fp)] * t
+            for i in range(len(fp))
+            for t in np.linspace(0.0, 1.0, 32, endpoint=False)
+        ],
+        dtype=np.float32,
+    )
+    mean = pts.mean(axis=0)
+    cov = np.cov((pts - mean).T)
+    _, eigvecs = np.linalg.eigh(cov)
+    pca_minor = eigvecs[:, 0].astype(np.float32)
+    pca_major = eigvecs[:, 1].astype(np.float32)
+    axes_seed = [e0 / n0, e1 / n1, pca_major, pca_minor]
+
+    def _refine_symmetry_axis(ax_init: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """단면 중점들의 주성분(PCA)으로 사다리꼴 양쪽 빗변이 대칭이 되는 진중심선 축을 보정한다."""
+        ax_l = ax_init / max(float(np.linalg.norm(ax_init)), 1e-6)
+        ax_c = np.array([-ax_l[1], ax_l[0]], dtype=np.float32)
+        u0 = (pts - mean) @ ax_l
+        v0 = (pts - mean) @ ax_c
+        umin0, umax0 = float(u0.min()), float(u0.max())
+        span0 = umax0 - umin0
+        if span0 < 2.0:
+            return ax_l, ax_c
+        half0 = max(0.35, span0 * 0.08)
+
+        def _mid(f: float) -> Optional[Tuple[float, np.ndarray]]:
+            uc = umin0 + f * span0
+            band = np.abs(u0 - uc) <= half0
+            if not np.any(band):
+                return None
+            w_s = float(v0[band].max() - v0[band].min())
+            vc = 0.5 * float(v0[band].max() + v0[band].min())
+            return w_s, (mean + uc * ax_l + vc * ax_c)
+
+        m_a, m_b = _mid(0.22), _mid(0.78)
+        reverse_from_end = bool(m_a is not None and m_b is not None and m_a[0] > m_b[0])
+        mid_pts: List[np.ndarray] = []
+        for f in SYMMETRY_AXIS_SLICE_FRACS:
+            res_m = _mid(1.0 - f if reverse_from_end else f)
+            if res_m is not None:
+                mid_pts.append(res_m[1])
+        if len(mid_pts) >= 4:
+            arr_m = np.asarray(mid_pts, dtype=np.float32)
+            centered = arr_m - arr_m.mean(axis=0)
+            _, mvecs = np.linalg.eigh(np.cov(centered.T))
+            ax_sym = mvecs[:, 1].astype(np.float32)
+            if float(ax_sym @ ax_l) < 0.0:
+                ax_sym = -ax_sym
+            ax_sym = ax_sym / max(float(np.linalg.norm(ax_sym)), 1e-6)
+            return ax_sym, np.array([-ax_sym[1], ax_sym[0]], dtype=np.float32)
+        return ax_l, ax_c
+
+    max_allowed_w = float(open_gap_cm) - 2.0 * float(min_side_clearance_cm) - float(pose_error_cm)
+    cands: List[Dict[str, Any]] = []
+    seen_yaws: List[float] = []
+    for ax_seed in axes_seed:
+        ax_long, ax_cross = _refine_symmetry_axis(ax_seed)
+        yaw_deg_l = math.degrees(math.atan2(float(ax_long[1]), float(ax_long[0]))) % 180.0
+        if any(abs((yaw_deg_l - s + 90.0) % 180.0 - 90.0) < 3.0 for s in seen_yaws):
+            continue
+        seen_yaws.append(yaw_deg_l)
+
+        u = (pts - mean) @ ax_long
+        v = (pts - mean) @ ax_cross
+        umin, umax = float(u.min()), float(u.max())
+        span = umax - umin
+        if span < 2.0:
+            continue
+        half = max(0.40, span * 0.09)
+
+        def _slice(f: float) -> Optional[Tuple[float, float, float]]:
+            uc = umin + f * span
+            band = np.abs(u - uc) <= half
+            if not np.any(band):
+                return None
+            return float(v[band].max() - v[band].min()), 0.5 * float(v[band].max() + v[band].min()), uc
+
+        s_lo = _slice(0.22)
+        s_hi = _slice(0.78)
+        if s_lo is None or s_hi is None:
+            continue
+        asym = abs(s_lo[0] - s_hi[0])
+        if bottom_xy_cm is not None and len(bottom_xy_cm) >= 2:
+            xy_lo = mean + s_lo[2] * ax_long + s_lo[1] * ax_cross
+            xy_hi = mean + s_hi[2] * ax_long + s_hi[1] * ax_cross
+            d_lo = math.hypot(float(xy_lo[0]) - float(bottom_xy_cm[0]), float(xy_lo[1]) - float(bottom_xy_cm[1]))
+            d_hi = math.hypot(float(xy_hi[0]) - float(bottom_xy_cm[0]), float(xy_hi[1]) - float(bottom_xy_cm[1]))
+            bottom_is_lo = d_lo <= d_hi
+        else:
+            bottom_is_lo = s_lo[0] <= s_hi[0]
+
+        chosen_slice = None
+        for d_bot in TAPER_BODY_SLICE_CANDIDATES:
+            f_try = d_bot if bottom_is_lo else (1.0 - d_bot)
+            s_try = _slice(f_try)
+            if s_try is None:
+                continue
+            xy_try = mean + s_try[2] * ax_long + s_try[1] * ax_cross
+            if s_try[0] <= max_allowed_w and RADIUS_MIN_CM <= math.hypot(float(xy_try[0]), float(xy_try[1])) <= RADIUS_MAX_CM:
+                chosen_slice = (s_try, xy_try)
+                break
+        if chosen_slice is None:
+            continue
+        s_g, xy_g = chosen_slice
+        yaw_cross = math.degrees(math.atan2(float(ax_cross[1]), float(ax_cross[0]))) % 180.0
+        cands.append(
+            {
+                "asym": asym,
+                "grasp_w": s_g[0],
+                "xy": (float(xy_g[0]), float(xy_g[1])),
+                "yaw": float(yaw_cross),
+            }
+        )
+
+    if not cands:
+        return None
+    max_asym = max(c["asym"] for c in cands)
+    if max_asym >= 0.25:
+        best = max(cands, key=lambda c: c["asym"])
+    else:
+        best = min(cands, key=lambda c: c["grasp_w"])
+
+    gx, gy = best["xy"]
+    grasp_w = float(best["grasp_w"])
+    pad_z = round(max(2.6, min(float(obj.height_cm) * 0.52, 3.3)), 2)
+    close_w = round(max(2.2, min(grasp_w, float(open_gap_cm) - 0.35)), 2)
+    return (round(gx, 2), round(gy, 2)), round(best["yaw"], 1), round(grasp_w, 2), pad_z, close_w
+
+
+def _pick_upright_straight_rim_target(
+    obj: DetectedObject,
+    footprint_cm: Optional[Sequence[Sequence[float]]] = None,
+) -> Optional[Tuple[Tuple[float, float], float, float]]:
+    """서 있는 컵의 사각 플랜지 직선 변(모서리 제외) 중간에서 안팎 림 파지 좌표를 찾는다."""
+    cx, cy = float(obj.x_cm), float(obj.y_cm)
+    h = float(obj.height_cm)
+    if h < 2.5:
+        return None
+    pad_z = round(max(2.5, min(h * 0.68, 4.8)), 2)
+    if footprint_cm is not None and len(footprint_cm) >= 3:
+        pts = np.asarray(footprint_cm, dtype=float)[:, :2]
+        best_score = float("inf")
+        best_res: Optional[Tuple[Tuple[float, float], float, float]] = None
+        for i in range(len(pts)):
+            p0 = pts[i]
+            p1 = pts[(i + 1) % len(pts)]
+            edge = p1 - p0
+            edge_len = float(np.linalg.norm(edge))
+            if edge_len < 2.0:
+                continue
+            mid = 0.5 * (p0 + p1)
+            tx_e, ty_e = float(edge[0] / edge_len), float(edge[1] / edge_len)
+            nx, ny = -ty_e, tx_e
+            if nx * (cx - float(mid[0])) + ny * (cy - float(mid[1])) < 0.0:
+                nx, ny = -nx, -ny
+            rx, ry = float(mid[0]) + 0.40 * nx, float(mid[1]) + 0.40 * ny
+            base_r = math.hypot(rx, ry)
+            reach_pen = 0.0 if 10.0 <= base_r <= 23.0 else abs(base_r - 16.5) * 3.0
+            score = base_r + reach_pen - min(edge_len, 7.0) * 0.5
+            if score < best_score:
+                best_score = score
+                yaw_deg = math.degrees(math.atan2(ny, nx)) % 180.0
+                best_res = ((round(rx, 2), round(ry, 2)), round(yaw_deg, 1), pad_z)
+        if best_res is not None:
+            return best_res
+    r_base = math.hypot(cx, cy)
+    ux, uy = (cx / r_base, cy / r_base) if r_base > 1e-6 else (0.0, 1.0)
+    narrow = min(float(obj.width_cm), float(obj.length_cm))
+    off = max(1.2, 0.5 * narrow - 0.45)
+    rx, ry = round(cx - off * ux, 2), round(cy - off * uy, 2)
+    yaw_deg = round(math.degrees(math.atan2(ry - cy, rx - cx)) % 180.0, 1)
+    return (rx, ry), yaw_deg, pad_z
+
+
+def _pick_verified_lying_rim_target(
+    obj: DetectedObject,
+    cup_obs: CupObservation,
+) -> Optional[Tuple[Tuple[float, float], float, float, Tuple[float, float]]]:
+    """개구부가 접근 방향을 향하는 누운 컵의 상부 림 안팎 파지 좌표를 계산한다.
+
+    기준점은 80% 단면 중심(`mouth_xy_cm`)이다. 실제 입구 끝(`mouth_end_xy_cm`) 기준 전환(V2)은
+    safety.check_rim_insertion_path의 실제 컵 형상 검사가 들어간 뒤에만 켠다(2026-12-08 미완, 형상 검사 없이 켜면 덜 보수적).
+    """
+    if cup_obs.posture != "lying" or not cup_obs.mouth_facing_approach or cup_obs.mouth_xy_cm is None:
+        return None
+    mx, my = float(cup_obs.mouth_xy_cm[0]), float(cup_obs.mouth_xy_cm[1])
+    ax_x, ax_y = float(cup_obs.axis_xy[0]), float(cup_obs.axis_xy[1])
+    norm = math.hypot(ax_x, ax_y)
+    if norm < 1e-6:
+        return None
+    ax_x, ax_y = ax_x / norm, ax_y / norm
+    in_x, in_y = -ax_x, -ax_y
+    rx, ry = mx + 0.45 * in_x, my + 0.45 * in_y
+    if not (10.0 <= math.hypot(rx, ry) <= 23.0):
+        return None
+    pad_z = round(max(2.6, min(float(obj.height_cm) * 0.60, 4.0)), 2)
+    yaw_deg = round(math.degrees(math.atan2(ax_y, ax_x)) % 180.0, 1)
+    return (round(rx, 2), round(ry, 2)), yaw_deg, pad_z, (round(in_x, 4), round(in_y, 4))
+
+
+def _pick_rim_pinch_target(
+    obj: DetectedObject,
+    footprint_cm: Optional[Sequence[Sequence[float]]] = None,
+    rim_hint_xy_cm: Optional[Sequence[float]] = None,
+) -> Optional[Tuple[Tuple[float, float], float, float]]:
+    """서 있는 컵 또는 플랜지 가장자리 림 집기 좌표 `(rx, ry)`, `yaw_deg`, `pad_z_cm`를 계산한다."""
+    cx, cy = float(obj.x_cm), float(obj.y_cm)
+    narrow = min(float(obj.width_cm), float(obj.length_cm))
+    major = max(float(obj.width_cm), float(obj.length_cm))
+    if narrow > DEFAULT_MAX_RIM_CUP_WIDTH_CM or float(obj.height_cm) < 2.5:
+        return None
+    is_standing = getattr(obj, "posture", "unknown") in ("standing", "upright")
+    pad_z = round(
+        max(2.2, min(float(obj.height_cm) * 0.72, 5.5)) if is_standing else max(2.2, min(float(obj.height_cm) * 0.50, 3.0)),
+        2,
+    )
+
+    if rim_hint_xy_cm is not None and len(rim_hint_xy_cm) >= 2:
+        hx, hy = float(rim_hint_xy_cm[0]), float(rim_hint_xy_cm[1])
+        dist_obj = math.hypot(hx - cx, hy - cy)
+        base_r = math.hypot(hx, hy)
+        if math.isfinite(hx) and math.isfinite(hy) and 10.0 <= base_r <= 23.0 and 1.0 <= dist_obj <= major * 0.75:
+            ux, uy = (hx - cx) / dist_obj, (hy - cy) / dist_obj
+            rx, ry = hx - 0.35 * ux, hy - 0.35 * uy
+            yaw_deg = math.degrees(math.atan2(ry - cy, rx - cx)) % 180.0
+            return (round(rx, 2), round(ry, 2)), round(yaw_deg, 1), pad_z
+
+    pts: Optional[np.ndarray] = None
+    if footprint_cm is not None and len(footprint_cm) >= 3:
+        arr = np.asarray(footprint_cm, dtype=float)
+        if arr.ndim == 2 and arr.shape[1] >= 2:
+            pts = arr[:, :2]
+
+    if pts is not None and len(pts) >= 3:
+        best_pt: Optional[np.ndarray] = None
+        best_score = float("inf")
+        for p in pts:
+            dx_c, dy_c = float(p[0]) - cx, float(p[1]) - cy
+            edge_r = math.hypot(dx_c, dy_c)
+            if edge_r < 1.2:
+                continue
+            ux, uy = dx_c / edge_r, dy_c / edge_r
+            rx, ry = float(p[0]) - 0.35 * ux, float(p[1]) - 0.35 * uy
+            base_r = math.hypot(rx, ry)
+            reach_pen = 0.0 if 10.0 <= base_r <= 23.0 else abs(base_r - 16.5) * 3.0
+            score = base_r + reach_pen - (edge_r * 0.6 if not is_standing else 0.0)
+            if score < best_score:
+                best_score = score
+                best_pt = np.array([rx, ry], dtype=float)
+        if best_pt is not None:
+            rx, ry = float(best_pt[0]), float(best_pt[1])
+            yaw_deg = math.degrees(math.atan2(ry - cy, rx - cx)) % 180.0
+            return (round(rx, 2), round(ry, 2)), round(yaw_deg, 1), pad_z
+
+    r_base = math.hypot(cx, cy)
+    ux, uy = (cx / r_base, cy / r_base) if r_base > 1e-6 else (0.0, 1.0)
+    radial_offset = max(1.2, 0.5 * narrow - 0.45)
+    rx = round(cx - radial_offset * ux, 2)
+    ry = round(cy - radial_offset * uy, 2)
+    yaw_deg = math.degrees(math.atan2(ry - cy, rx - cx)) % 180.0
+    return (rx, ry), round(yaw_deg, 1), pad_z
+
+
+def _lying_bottom_cfg(material_cfg: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """`lying_bottom_enclose` 파라미터. 재질 설정에 있으면 그 값을, 없으면(시험·외부 호출) `orchestrator.json` plastic 값을 쓴다."""
+    sub = material_cfg.get("lying_bottom_enclose") if material_cfg else None
+    if isinstance(sub, Mapping):
+        return sub
+    return load_json_config("orchestrator.json")["materials"]["plastic"]["lying_bottom_enclose"]
+
+
+def _strip_v_range(uv: np.ndarray, u0: float, u1: float) -> Optional[Tuple[float, float]]:
+    """다각형(축 좌표 u, 수직 좌표 v)과 띠 `u0 <= u <= u1` 교집합의 v 최소·최대.
+
+    교집합의 v 극값은 띠 안 꼭짓점이나 띠 경계선과 변의 교점에서만 나오므로 표본 없이 정확히 구한다.
+    """
+    vs: List[float] = []
+    n = len(uv)
+    for i in range(n):
+        ua, va = float(uv[i, 0]), float(uv[i, 1])
+        ub, vb = float(uv[(i + 1) % n, 0]), float(uv[(i + 1) % n, 1])
+        if u0 <= ua <= u1:
+            vs.append(va)
+        for cut in (u0, u1):
+            if (ua - cut) * (ub - cut) < 0.0:
+                vs.append(va + (cut - ua) / (ub - ua) * (vb - va))
+    if not vs:
+        return None
+    return min(vs), max(vs)
+
+
+def _cup_ends_cm(
+    cup_obs: CupObservation, footprint_cm: Optional[Sequence[Sequence[float]]]
+) -> Optional[Tuple[Tuple[float, float], Tuple[float, float], float, float]]:
+    """림 삽입 검사용 실제 컵 형상 `(바닥 끝 xy, 입구 끝 xy, 바닥 끝 반지름, 입구 끝 반지름)`. 끝점·발자국이 없으면 None.
+
+    반지름 = 각 끝에서 축 길이의 10% 띠 안 발자국 최대 폭의 절반(`_analyze_footprint_taper`의 ±10% 띠와 같은 비율,
+    끝 꼭짓점 하나로 폭이 0이 되는 잡음 발자국을 피하고 테이퍼 컵에서는 약간 크게 잡는다).
+    """
+    if cup_obs.bottom_end_xy_cm is None or cup_obs.mouth_end_xy_cm is None or footprint_cm is None or len(footprint_cm) < 3:
+        return None
+    b = np.asarray(cup_obs.bottom_end_xy_cm, dtype=float)
+    m = np.asarray(cup_obs.mouth_end_xy_cm, dtype=float)
+    length = float(np.hypot(*(m - b)))
+    if length < 1.5:
+        return None
+    ax = (m - b) / length
+    nrm = np.array([-ax[1], ax[0]])
+    fp = np.asarray(footprint_cm, dtype=float)[:, :2] - b
+    uv = np.stack([fp @ ax, fp @ nrm], axis=1)
+    band = 0.1 * length
+    rb = _strip_v_range(uv, 0.0, band)
+    rm = _strip_v_range(uv, length - band, length)
+    if rb is None or rm is None:
+        return None
+    return (
+        (round(float(b[0]), 2), round(float(b[1]), 2)),
+        (round(float(m[0]), 2), round(float(m[1]), 2)),
+        round(0.5 * (rb[1] - rb[0]), 3),
+        round(0.5 * (rm[1] - rm[0]), 3),
+    )
+
+
+def _palm_clear_min_tip_z_cm(radius_cm: float, palm_clear_cm: float, open_deg: float) -> float:
+    """수직 하강 시 열린 집게 몸체(손바닥·손가락 뿌리)가 누운 원통 윗면보다 `palm_clear_cm` 이상 위에 있게 하는 최소 손끝 높이(cm).
+
+    원통: 반지름 r, 중심 높이 r(옆으로 누워 바닥에 닿음, 추정), 축 방향으로 무한하다고 보수적으로 둔다.
+    몸체 점은 `gripper_geom.npz` body 점(J5 프레임, x = 집게 개방 축, z = 공구 축)이며 손끝 위 높이 = tcp - z.
+    """
+    r = float(radius_cm)
+    tcp_cm = tcp_of(open_deg) * 100.0
+    body = body_pts_m(open_deg) * 100.0
+    if len(body) == 0:
+        return 0.0
+    x_abs = np.abs(body[:, 0])
+    inside = x_abs < r
+    if not np.any(inside):
+        return 0.0
+    top_z = r + np.sqrt(r * r - x_abs[inside] ** 2)
+    above_tip = tcp_cm - body[inside, 2]
+    return float(np.max(top_z + float(palm_clear_cm) - above_tip))
+
+
+def _standing_top_min_pad_z_cm(top_z_cm: float, radius_cm: float, palm_clear_cm: float, open_deg: float) -> float:
+    """세운 물체를 위에서 감싸 집을 때 열린 집게 몸체(손바닥·손가락 뿌리)가 물체 윗면보다 `palm_clear_cm` 위에 남는 최소 패드 중심 높이(cm).
+
+    물체 윗면을 반지름 r 원판(높이 `top_z_cm`)으로 보고, 그 위(|x|<r, |y|<r)에 오는 `gripper_geom.npz` body 점 중
+    손끝 위 높이가 가장 낮은 점(J6=40도에서 손바닥 3.22cm)이 윗면 + 여유 위에 오도록 손끝 높이를 정한 뒤 패드 오프셋을 더한다(수직 하강 기준).
+    """
+    r = max(0.1, float(radius_cm))
+    tcp_cm = tcp_of(open_deg) * 100.0
+    body = body_pts_m(open_deg) * 100.0
+    if len(body) == 0:
+        return 0.0
+    over = (np.abs(body[:, 0]) < r) & (np.abs(body[:, 1]) < r)
+    if not np.any(over):
+        return 0.0
+    above_tip_min = float(np.min(tcp_cm - body[over, 2]))
+    tip_min = float(top_z_cm) + float(palm_clear_cm) - above_tip_min
+    return tip_min + pad_mid_offset_cm(open_deg)
+
+
+def _pick_lying_bottom_enclose_target(
+    cup_obs: CupObservation,
+    footprint_cm: Optional[Sequence[Sequence[float]]],
+    open_gap_cm: float,
+    cfg: Mapping[str, Any],
+    *,
+    open_deg: float,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """누운 테이퍼 컵의 좁은 끝(바닥) 근처 단면을 컵 축에 수직으로 감싸 쥐는 목표를 계산한다. 반환: (목표 dict | None, 실패 사유).
+
+    좁은 조건에서만 내는 후보다(한쪽 여유 약 0.08cm). 한쪽 손가락이 먼저 닿으면 적도보다 위에서 컵을 밀어내므로
+    "굴러서 가운데로 온다"는 가정은 쓰지 않고, 횡·축 오차를 모두 넣은 여유가 없으면 거절한다.
+    - 컵 축: `CupObservation.axis_xy`(테이퍼 분석) 우선, 없으면 발자국 주축(변 표본 PCA)으로 폴백한다.
+      끝 위치는 `bottom_xy_cm`(테이퍼 분석의 20% 단면 중심, 실제 끝에서 0.2 x 길이 안쪽)이 아니라 발자국의 축 방향 최소·최대 투영점이다.
+    - 국소 폭: 끝에서 `end_margin`부터 `pad_span` 길이 띠와 발자국 교집합의 축 수직 범위(띠 안 최대 폭 = 손가락이 넘어야 할 폭).
+      `CupObservation`의 바닥/입구 폭은 20%/80% 단면 띠에서 잰 값(끝 폭보다 넓음)이라 쓰지 않는다.
+    - 여유: 한쪽 여유 = (열린 간격 - (국소 폭 + 띠 x sin(축 오차)))/2 >= 횡 오차.
+    - 방향: 잡는 끝에서 몸통 쪽 방향과 로봇->목표 방사 방향의 코사인이 `min_axis_outward_cos` 미만이면 거절한다.
+      팔은 J2~J4로 방사면 안에서만 기울므로, 몸통이 로봇 쪽이면 손바닥이 윗면을 침범하고, 컵 축이 방사 방향과 어긋나면
+      집게 개방 축이 수평에서 기울어 손가락 면이 컵 옆면을 침범한다(한쪽 여유가 약 0.1cm뿐이라서).
+    - 양 끝 중 국소 폭이 좁은 끝부터 검사한다(테이퍼 컵에서는 바닥 끝). 목표는 띠 중앙, 단면 범위의 가운데.
+    - 패드 높이: 열린 집게 손바닥이 국소 윗면(높이 = 국소 지름)보다 `palm_clear` 위인 가장 낮은 손끝 높이. 이때 손끝이 단면 중심(적도)보다
+      `tip_below_equator` 이상 아래가 아니면 평행 패드가 최대 폭에서 닿지 못하므로 거절한다.
+    """
+    if footprint_cm is None or len(footprint_cm) < 3:
+        return None, "발자국 없음(바닥 끝 위치 불명)"
+    fp = np.asarray(footprint_cm, dtype=float)
+    if fp.ndim != 2 or fp.shape[1] < 2:
+        return None, "발자국 형식 오류"
+    fp = fp[:, :2]
+    ax = np.asarray(cup_obs.axis_xy, dtype=float)
+    axis_src = "테이퍼 축"
+    if cup_obs.bottom_xy_cm is None or float(np.linalg.norm(ax)) < 0.5:
+        edge_pts = np.asarray(
+            [fp[i] * (1.0 - t) + fp[(i + 1) % len(fp)] * t for i in range(len(fp)) for t in np.linspace(0.0, 1.0, 16, endpoint=False)]
+        )
+        _, vecs = np.linalg.eigh(np.cov((edge_pts - edge_pts.mean(axis=0)).T))
+        ax = vecs[:, 1]
+        axis_src = "발자국 주축"
+    ax = ax / float(np.linalg.norm(ax))
+    nrm = np.array([-ax[1], ax[0]])
+    c0 = fp.mean(axis=0)
+    uv = np.stack([(fp - c0) @ ax, (fp - c0) @ nrm], axis=1)
+    u_lo, u_hi = float(uv[:, 0].min()), float(uv[:, 0].max())
+    end_m = float(cfg["end_margin_cm"])
+    span = float(cfg["pad_span_along_axis_cm"])
+    if u_hi - u_lo < 2.0 * (end_m + span):
+        return None, f"발자국 축 길이 {u_hi - u_lo:.2f}cm가 패드 띠에 비해 짧음"
+    lat_err = float(cfg["lateral_error_cm"])
+    axis_widen = span * math.sin(math.radians(float(cfg["axis_error_deg"])))
+    min_out_cos = float(cfg["min_axis_outward_cos"])
+    close_w_in = float(cfg["close_gap_cm"]) / float(load_json_config("orchestrator.json")["close_width_ratio"])
+
+    ends: List[Tuple[float, np.ndarray, np.ndarray, bool]] = []
+    for end_u, sgn in ((u_lo, 1.0), (u_hi, -1.0)):
+        a, b = end_u + sgn * end_m, end_u + sgn * (end_m + span)
+        rng = _strip_v_range(uv, min(a, b), max(a, b))
+        if rng is None:
+            continue
+        v_mid = 0.5 * (rng[0] + rng[1])
+        # 테이퍼 축은 바닥 -> 입구 방향이므로 u_lo 끝이 관측상 바닥이다.
+        ends.append((rng[1] - rng[0], c0 + 0.5 * (a + b) * ax + v_mid * nrm, c0 + end_u * ax + v_mid * nrm, sgn > 0.0))
+    if not ends:
+        return None, "끝 단면 없음"
+    ends.sort(key=lambda e: e[0])
+
+    fails: List[str] = []
+    for w_loc, xy, end_xy, at_lo in ends:
+        side_margin = 0.5 * (float(open_gap_cm) - (w_loc + axis_widen))
+        if side_margin < lat_err:
+            fails.append(f"끝 국소 폭 {w_loc:.2f}cm: 한쪽 여유 {side_margin:.3f}cm < 횡 오차 {lat_err:.2f}cm")
+            continue
+        r_base = math.hypot(float(xy[0]), float(xy[1]))
+        if not (RADIUS_MIN_CM <= r_base <= RADIUS_MAX_CM):
+            fails.append(f"목표 반경 {r_base:.1f}cm가 {RADIUS_MIN_CM:.1f}~{RADIUS_MAX_CM:.1f}cm 밖")
+            continue
+        body_dir = ax if at_lo else -ax  # 잡는 끝에서 컵 몸통 쪽
+        out_cos = float(body_dir @ (xy / r_base))
+        if out_cos < min_out_cos:
+            why = "몸통이 로봇 쪽: 기울인 접근 시 손바닥이 윗면 침범" if out_cos < 0.0 else "컵 축이 방사 방향과 어긋남: 기울인 접근 시 손가락 면이 기울어 옆면 침범"
+            fails.append(f"{why}(몸통 cos {out_cos:.2f} < {min_out_cos:.2f})")
+            continue
+        radius = 0.5 * w_loc
+        tip_z = max(0.0, _palm_clear_min_tip_z_cm(radius, float(cfg["palm_clear_cm"]), open_deg))
+        tip_max = radius - float(cfg["tip_below_equator_cm"])
+        if tip_z > tip_max:
+            fails.append(f"손바닥 여유 손끝 {tip_z:.2f}cm > 적도 아래 한계 {tip_max:.2f}cm")
+            continue
+        yaw_deg = math.degrees(math.atan2(float(nrm[1]), float(nrm[0]))) % 180.0
+        return (
+            {
+                "xy": (round(float(xy[0]), 2), round(float(xy[1]), 2)),
+                "end_xy": (round(float(end_xy[0]), 2), round(float(end_xy[1]), 2)),
+                "yaw": round(yaw_deg, 1),
+                "width": round(w_loc, 2),
+                "side_margin": round(side_margin, 3),
+                "out_cos": round(out_cos, 2),
+                "pad_z": round(tip_z + pad_mid_offset_cm(open_deg), 2),
+                "tip_z": round(tip_z, 2),
+                "tip_max": round(tip_max, 2),
+                "close_w": round(close_w_in, 2),
+                "from_end": round(end_m + 0.5 * span, 2),
+                "axis_src": axis_src,
+                "end_label": ("바닥 끝" if at_lo else "좁은 끝(관측 바닥 반대쪽)") if axis_src == "테이퍼 축" else "좁은 끝",
+            },
+            "",
+        )
+    return None, "; ".join(fails)
+
+
+def _default_pad_z(obj: DetectedObject, material_cfg: Optional[Mapping[str, Any]]) -> float:
+    """재질 설정(`orchestrator.json`) 또는 물체 높이 비율에 따라 기본 파지 패드 높이(cm)를 계산한다."""
+    if material_cfg and "pad_z" in material_cfg:
+        kind, val = material_cfg["pad_z"]
+        return float(obj.height_cm) * float(val) if kind == "frac" else float(val)
+    return max(1.6, float(obj.height_cm) * 0.55)
+
+
+def select_grasp_strategy(
+    obj: DetectedObject,
+    *,
+    open_gap_cm: float,
+    material_cfg: Optional[Mapping[str, Any]] = None,
+    profile: str = "conservative",
+    default_j5_deg: float = 90.0,
+    footprint_cm: Optional[Sequence[Sequence[float]]] = None,
+    rim_hint_xy_cm: Optional[Sequence[float]] = None,
+    allow_rim_pinch: bool = False,
+    allow_reposition: bool = False,
+    cup_obs: Optional[CupObservation] = None,
+    strategy_override: Optional[Mapping[str, Any]] = None,
+    exclude_primitives: Sequence[str] = (),
+) -> Optional[GraspTargetSpec]:
+    """물체 기하·자세·외부 VLM 전략을 바탕으로 목표 좌표/파지 폭/J5 후보를 결정한다.
+
+    `exclude_primitives`: 컵 전용 분기(allow_rim_pinch)에서 건너뛸 프리미티브. 계획기가 한 전략의 IK·충돌 계획에 실패했을 때
+    같은 컵의 다른 전략(예: rim_pinch -> lying_bottom_enclose)으로 넘어가도록 다시 부르는 용도다.
+    """
+    excluded = frozenset(exclude_primitives)
+    if strategy_override is not None:
+        prim = str(strategy_override.get("grasp_primitive", "external_override"))
+        raw_xy = strategy_override.get("target_xy_cm") or [obj.x_cm, obj.y_cm]
+        tx, ty = float(raw_xy[0]), float(raw_xy[1])
+        yaw_deg = float(strategy_override.get("grasp_yaw_deg", getattr(obj, "grasp_yaw_deg", 0.0)))
+        pad_z = float(strategy_override.get("pad_z_cm", _default_pad_z(obj, material_cfg)))
+        close_w = float(strategy_override.get("close_width_cm", DEFAULT_RIM_CLOSE_WIDTH_CM))
+        j5s, n_aligned = _aligned_j5_with_count(tx, ty, yaw_deg, profile=profile, default_j5_deg=default_j5_deg)
+        if not j5s:
+            return None
+        reason = str(strategy_override.get("reason", "외부 전략 오버라이드"))
+        return GraspTargetSpec(
+            grasp_primitive=prim,
+            target_xy_cm=(round(tx, 2), round(ty, 2)),
+            pad_z_cm=round(pad_z, 2),
+            close_width_cm=round(close_w, 2),
+            grasp_yaw_deg=round(yaw_deg, 1),
+            j5_candidates=j5s,
+            recommended_j5_deg=j5s[0],
+            reason=reason,
+            n_aligned_j5=n_aligned,
+        )
+
+    if cup_obs is None and str(obj.material).lower().strip() == "plastic":
+        cup_obs = analyze_cup_observation(obj, footprint_cm)
+
+    cfg_close_w = material_cfg.get("close_width_cm") if material_cfg else None
+    narrow = min(float(obj.width_cm), float(obj.length_cm))
+    major = max(float(obj.width_cm), float(obj.length_cm))
+    aspect = major / max(narrow, 0.1)
+
+    def _reposition_spec(why: str) -> Optional[GraspTargetSpec]:
+        """직접 파지가 불가능한 컵에 대해 1회 사전 재배치(밀기) 전략을 생성한다."""
+        if not allow_reposition:
+            return None
+        yaw_deg = float(getattr(obj, "grasp_yaw_deg", 0.0))
+        j5s, n_aligned = _aligned_j5_with_count(obj.x_cm, obj.y_cm, yaw_deg, profile=profile, default_j5_deg=default_j5_deg)
+        if not j5s:
+            return None
+        return GraspTargetSpec(
+            grasp_primitive="reposition",
+            target_xy_cm=(round(float(obj.x_cm), 2), round(float(obj.y_cm), 2)),
+            pad_z_cm=round(max(2.3, min(float(obj.height_cm) * 0.45, 3.2)), 2),
+            close_width_cm=1.0,
+            grasp_yaw_deg=round(yaw_deg, 1),
+            j5_candidates=j5s,
+            recommended_j5_deg=j5s[0],
+            reason=why,
+            n_aligned_j5=n_aligned,
+            cup_posture=cup_obs.posture if cup_obs else "unknown",
+        )
+
+    # 뒤집힌 컵(막힌 바닥·빨간 원 위): 바닥 플랜지(~6.1cm)가 아닌 상단 좁은 원통 몸통(z>=3.4cm, ~4.75cm)을 대칭 파지한다.
+    if cup_obs is not None and cup_obs.is_cup_like and cup_obs.posture == "inverted" and "inverted_body_enclose" not in excluded:
+        max_inv_w = float(open_gap_cm) - 2.0 * MIN_BODY_SIDE_CLEARANCE_CM - BODY_POSE_ERROR_CM
+        upper_w = (
+            float(cup_obs.bottom_width_cm)
+            if (cup_obs.bottom_width_cm and 3.5 <= float(cup_obs.bottom_width_cm) <= INVERTED_UPPER_BODY_MAX_CM)
+            else min(narrow, min(INVERTED_UPPER_BODY_MAX_CM, max(4.4, narrow * INVERTED_UPPER_BODY_RATIO)))
+        )
+        if narrow <= INVERTED_MAX_FLANGE_WIDTH_CM and upper_w <= max_inv_w:
+            tx, ty = (
+                (float(cup_obs.bottom_xy_cm[0]), float(cup_obs.bottom_xy_cm[1]))
+                if cup_obs.bottom_xy_cm is not None
+                else (float(obj.x_cm), float(obj.y_cm))
+            )
+            yaw_deg = float(getattr(obj, "grasp_yaw_deg", 0.0))
+            is_elong = aspect >= 1.25
+            j5s, n_aligned = _aligned_j5_with_count(
+                tx, ty, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=is_elong
+            )
+            if not is_elong:
+                j5_lo, j5_hi = _j5_limits(profile)
+                def_servo = float(default_j5_deg) - float(OFFSETS_DEG[4])
+                if j5_lo <= def_servo <= j5_hi:
+                    j5s = (round(float(default_j5_deg), 2),) + tuple(d for d in j5s if abs(d - float(default_j5_deg)) > 0.5)
+                    n_aligned = max(1, n_aligned)
+            if not j5s:
+                return _reposition_spec(f"뒤집힌 컵 정렬 J5 한계 밖(yaw={yaw_deg:.1f}°)") if allow_reposition else None
+            eff_yaw = round((base_angle(tx, ty) - float(j5s[0])) % 180.0, 1) if abs(float(j5s[0]) - float(default_j5_deg)) <= 0.5 else round(yaw_deg, 1)
+            pad_z = round(max(INVERTED_PAD_Z_MIN_CM, min(float(obj.height_cm) * 0.65, 4.3)), 2)
+            close_w = round(max(2.6, min(upper_w, float(open_gap_cm) - 0.35)), 2)
+            return GraspTargetSpec(
+                grasp_primitive="inverted_body_enclose",
+                target_xy_cm=(round(tx, 2), round(ty, 2)),
+                pad_z_cm=pad_z,
+                close_width_cm=close_w,
+                grasp_yaw_deg=eff_yaw,
+                j5_candidates=j5s,
+                recommended_j5_deg=j5s[0],
+                reason=f"뒤집힌 컵 상단 원통 대칭 파지 (몸통~{upper_w:.1f}cm, pad_z={pad_z:.1f}cm)",
+                n_aligned_j5=n_aligned,
+                strict_j5=is_elong,
+                bottom_xy_cm=(round(tx, 2), round(ty, 2)),
+                requires_test_lift=True,
+                cup_posture="inverted",
+            )
+        if allow_reposition:
+            return _reposition_spec(f"뒤집힌 컵 상단 폭 초과({upper_w:.2f}>{max_inv_w:.2f}cm)")
+        return None
+
+    # 컵형 플라스틱(정립/누운 요플레 등)은 allow_rim_pinch 활성 시 generic center_enclose가
+    # 짧은 변(narrow<=5.47cm)만으로 가로채지 않도록 컵 전용 전략(테이퍼/직선림/검증림/재배치)을 먼저 평가한다.
+    if allow_rim_pinch and cup_obs is not None and cup_obs.is_cup_like:
+        # 0) 색종이 조각이 붙어 형상을 믿을 수 없는 컵(live_detector 형상 불신 표시)은 정밀 전략(테이퍼 몸통·림·바닥 끝 감싸기)을
+        #    내지 않는다. 재배치가 허용되면 밀어서 색종이에서 떼고 다시 관측하고, 아니면 계획 실패로 넘긴다.
+        if cup_obs.shape_untrusted:
+            return _reposition_spec(f"컵 형상 불신({cup_obs.reason}) → 재배치 필요")
+        # 1) 누운 컵은 대칭축 보정 + 40% 허리 몸통 파지(taper_body_enclose)를 우선 시도한다.
+        if cup_obs.posture == "lying" and "taper_body_enclose" not in excluded:
+            taper = _pick_taper_body_target(
+                obj,
+                footprint_cm=footprint_cm,
+                open_gap_cm=open_gap_cm,
+                bottom_xy_cm=cup_obs.bottom_xy_cm,
+            )
+            if taper is not None:
+                (tx, ty), yaw_cross, grasp_w, pad_z, close_w = taper
+                j5s, n_aligned = _aligned_j5_with_count(
+                    tx, ty, yaw_cross, profile=profile, default_j5_deg=default_j5_deg, strict=True
+                )
+                if j5s:
+                    return GraspTargetSpec(
+                        grasp_primitive="taper_body_enclose",
+                        target_xy_cm=(tx, ty),
+                        pad_z_cm=pad_z,
+                        close_width_cm=close_w,
+                        grasp_yaw_deg=yaw_cross,
+                        j5_candidates=j5s,
+                        recommended_j5_deg=j5s[0],
+                        reason=f"여유 검증 테이퍼 몸통 파지 (폭 {grasp_w:.2f}cm, pad_z={pad_z:.2f}, J5={j5s[0]:.0f}°)",
+                        n_aligned_j5=n_aligned,
+                        strict_j5=True,
+                        mouth_xy_cm=cup_obs.mouth_xy_cm,
+                        bottom_xy_cm=cup_obs.bottom_xy_cm,
+                        requires_test_lift=True,
+                        cup_posture="lying",
+                    )
+
+        # 2) 명시적 림 힌트(MoGe-2 등): 입구 좌표 근처(<=4.5cm)만 허용
+        if rim_hint_xy_cm is not None and len(rim_hint_xy_cm) >= 2 and "rim_pinch" not in excluded:
+            hx, hy = float(rim_hint_xy_cm[0]), float(rim_hint_xy_cm[1])
+            mouth_ok =cup_obs.mouth_xy_cm is None or math.hypot(hx - cup_obs.mouth_xy_cm[0], hy - cup_obs.mouth_xy_cm[1]) <= 4.5
+            if mouth_ok:
+                rim_h = _pick_rim_pinch_target(obj, footprint_cm=footprint_cm, rim_hint_xy_cm=rim_hint_xy_cm)
+                if rim_h is not None:
+                    (rx, ry), yaw_deg, pad_z = rim_h
+                    j5s, n_aligned = _aligned_j5_with_count(rx, ry, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=True)
+                    strict_used = True
+                    if not j5s:
+                        j5s, n_aligned = _aligned_j5_with_count(rx, ry, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=False)
+                        strict_used = False
+                    if j5s:
+                        return GraspTargetSpec(
+                            grasp_primitive="rim_pinch",
+                            target_xy_cm=(rx, ry),
+                            pad_z_cm=pad_z,
+                            close_width_cm=DEFAULT_RIM_CLOSE_WIDTH_CM,
+                            grasp_yaw_deg=yaw_deg,
+                            j5_candidates=j5s,
+                            recommended_j5_deg=j5s[0],
+                            reason=f"림 힌트 파지 ({rx:.1f},{ry:.1f})cm J5={j5s[0]:.0f}°",
+                            n_aligned_j5=n_aligned,
+                            strict_j5=bool(strict_used and n_aligned > 0),
+                            mouth_xy_cm=cup_obs.mouth_xy_cm,
+                            bottom_xy_cm=cup_obs.bottom_xy_cm,
+                            requires_wrist_check=(cup_obs.posture == "lying"),
+                            requires_test_lift=True,
+                            cup_posture=cup_obs.posture,
+                        )
+
+        # 3) 정립 컵(입구 위): 6.8cm 플랜지 통째 파지 대신 직선 변 중간 안팎 림 핀치
+        if cup_obs.posture == "upright":
+            up_rim = _pick_upright_straight_rim_target(obj, footprint_cm=footprint_cm) if "rim_pinch" not in excluded else None
+            if up_rim is not None:
+                (rx, ry), yaw_deg, pad_z = up_rim
+                j5s, n_aligned = _aligned_j5_with_count(rx, ry, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=True)
+                if j5s:
+                    return GraspTargetSpec(
+                        grasp_primitive="rim_pinch",
+                        target_xy_cm=(rx, ry),
+                        pad_z_cm=pad_z,
+                        close_width_cm=DEFAULT_RIM_CLOSE_WIDTH_CM,
+                        grasp_yaw_deg=yaw_deg,
+                        j5_candidates=j5s,
+                        recommended_j5_deg=j5s[0],
+                        reason=f"정립 컵 직선 림 안팎 파지 ({rx:.1f},{ry:.1f})cm J5={j5s[0]:.0f}°",
+                        n_aligned_j5=n_aligned,
+                        strict_j5=True,
+                        mouth_xy_cm=cup_obs.mouth_xy_cm,
+                        requires_test_lift=True,
+                        cup_posture="upright",
+                    )
+            return _reposition_spec("정립 컵 직선 림 IK 범위 밖")
+
+        # 4) 누운 컵(몸통 여유 부족 시): 개구부가 접근 쪽을 향하면 검증된 상부 림(4a),
+        #    아니면(또는 림 제외 시) 좁은 조건의 바닥 끝 단면 감싸기(4b), 둘 다 안 되면 재배치(허용 시 1회 밀고 재관측).
+        #    림을 먼저 두는 이유: 림 핀치는 축 방향으로 ±2.5cm 안에 벽만 들어오면 되지만, 바닥 끝 감싸기는 한쪽 여유가
+        #    약 0.08cm라 검출 위치·J5 오차에 훨씬 민감하다(아스트라 자문 2026-12-08, 실기 미검증, 추정).
+        if cup_obs.posture == "lying":
+            verified_rim = _pick_verified_lying_rim_target(obj, cup_obs) if "rim_pinch" not in excluded else None
+            if verified_rim is not None:
+                (rx, ry), yaw_deg, pad_z, in_dir = verified_rim
+                j5s, n_aligned = _aligned_j5_with_count(rx, ry, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=True)
+                if j5s:
+                    return GraspTargetSpec(
+                        grasp_primitive="rim_pinch",
+                        target_xy_cm=(rx, ry),
+                        pad_z_cm=pad_z,
+                        close_width_cm=DEFAULT_RIM_CLOSE_WIDTH_CM,
+                        grasp_yaw_deg=yaw_deg,
+                        j5_candidates=j5s,
+                        recommended_j5_deg=j5s[0],
+                        reason=f"검증된 누운 컵 개구부 림 파지 (Δ={cup_obs.approach_delta_deg}°, ({rx:.1f},{ry:.1f})cm)",
+                        n_aligned_j5=n_aligned,
+                        strict_j5=True,
+                        insertion_dir_xy=in_dir,
+                        mouth_xy_cm=cup_obs.mouth_xy_cm,
+                        bottom_xy_cm=cup_obs.bottom_xy_cm,
+                        requires_wrist_check=True,
+                        requires_test_lift=True,
+                        cup_posture="lying",
+                        cup_ends_cm=_cup_ends_cm(cup_obs, footprint_cm),
+                    )
+
+            why_lb = "제외됨"
+            if "lying_bottom_enclose" not in excluded:
+                lb_cfg = _lying_bottom_cfg(material_cfg)
+                bottom, why_lb = _pick_lying_bottom_enclose_target(
+                    cup_obs, footprint_cm, open_gap_cm, lb_cfg, open_deg=gripper_open_deg(profile=profile)
+                )
+                if bottom is not None:
+                    bx, by = bottom["xy"]
+                    j5s, n_aligned = _aligned_j5_with_count(
+                        bx, by, bottom["yaw"], profile=profile, default_j5_deg=default_j5_deg, strict=True
+                    )
+                    # 폭 여유가 좁아 strict의 ±8°/±15° 미세 편차 후보도 쓰지 않는다(편차 θ면 유효 폭 ≈ 폭 + 패드 띠×sinθ).
+                    j5s = j5s[:n_aligned]
+                    if j5s:
+                        return GraspTargetSpec(
+                            grasp_primitive="lying_bottom_enclose",
+                            target_xy_cm=(bx, by),
+                            pad_z_cm=bottom["pad_z"],
+                            close_width_cm=bottom["close_w"],
+                            grasp_yaw_deg=bottom["yaw"],
+                            j5_candidates=j5s,
+                            recommended_j5_deg=j5s[0],
+                            reason=(
+                                f"누운 컵 {bottom['end_label']} 단면 감싸기({bottom['axis_src']}, 끝에서 {bottom['from_end']:.2f}cm, "
+                                f"국소 폭 {bottom['width']:.2f}cm 한쪽 여유 {bottom['side_margin']:.3f}cm, 몸통 cos {bottom['out_cos']:.2f}, pad_z={bottom['pad_z']:.2f}cm, "
+                                f"손끝 {bottom['tip_z']:.2f}<={bottom['tip_max']:.2f}cm, J5={j5s[0]:.0f}°)"
+                            ),
+                            n_aligned_j5=n_aligned,
+                            strict_j5=True,
+                            mouth_xy_cm=cup_obs.mouth_xy_cm,
+                            bottom_xy_cm=bottom["end_xy"],
+                            requires_test_lift=True,
+                            cup_posture="lying",
+                        )
+                    why_lb = f"정렬 J5 한계 밖(yaw={bottom['yaw']:.1f}°)"
+
+            # 입구 근거 없는 맹목적 최근접점 림 폴백은 컵형 플라스틱에서 금지한다.
+            return _reposition_spec(f"누운 컵 직접 파지 불가({cup_obs.reason}; 바닥 끝 감싸기: {why_lb}) → 재배치 필요")
+
+        # 5) unknown 자세: 맹목적 림 폴백 금지
+        return _reposition_spec(f"컵 자세 불명({cup_obs.reason}) → 재배치 필요")
+
+    # 일반 물체(야쿠르트·종이·비닐 등): 짧은 변이 열린 집게 간격 안이면 중앙 파지.
+    # 단, 길쭉한 물체(major > open_gap - margin)는 90° 오정렬 J5 폴백을 엄격히 금지(strict_j5=True)한다.
+    mat_l = str(obj.material).lower().strip()
+    center_gap_limit = float(open_gap_cm) - (CENTER_RIM_MARGIN_CM if (allow_rim_pinch and mat_l == "plastic") else 0.0)
+    if cfg_close_w is not None or narrow <= center_gap_limit:
+        close_w = float(cfg_close_w) if cfg_close_w is not None else narrow
+        cap_w = material_cfg.get("close_width_cap_cm") if material_cfg else None
+        if cap_w is not None:
+            close_w = min(close_w, float(cap_w))
+        yaw_deg = float(getattr(obj, "grasp_yaw_deg", 0.0))
+        tx, ty = float(obj.x_cm), float(obj.y_cm)
+        orch_cfg = load_json_config("orchestrator.json")
+        fixed_cyl_j5 = float(orch_cfg.get("standing_cylinder_fixed_j5_deg", default_j5_deg))
+        is_standing_cyl = (
+            mat_l == "plastic"
+            and str(getattr(obj, "posture", "")) in ("standing", "upright")
+            and (cup_obs is None or not cup_obs.is_cup_like)
+        )
+        is_elongated = (major > float(open_gap_cm) - ELONGATED_STRICT_J5_MARGIN_CM) and (aspect >= ISOTROPIC_ASPECT_MAX)
+        # 비닐 봉지처럼 부드럽게 변형되는 물체는 정렬 J5 우선 후 한계 시 중립 J5(90°) 폴백을 허용해 깊은 바닥 파지를 유지한다.
+        use_strict_j5 = is_elongated and (mat_l != "vinyl")
+        if is_standing_cyl:
+            j5_lo, j5_hi = _j5_limits(profile)
+            fixed_servo = fixed_cyl_j5 - float(OFFSETS_DEG[4])
+            if j5_lo <= fixed_servo <= j5_hi:
+                j5s = (round(fixed_cyl_j5, 2),)
+                n_aligned = 1
+                use_strict_j5 = True
+            else:
+                j5s, n_aligned = _aligned_j5_with_count(
+                    tx, ty, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=use_strict_j5
+                )
+        else:
+            j5s, n_aligned = _aligned_j5_with_count(
+                tx, ty, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=use_strict_j5
+            )
+            # 등방성 작은 물체(종이 공 등)는 minAreaRect 90° 각도 튐 영향을 줄이기 위해 중립 J5를 우선 후보로 둔다.
+            if (not is_elongated) and aspect < ISOTROPIC_ASPECT_MAX and major <= float(open_gap_cm) - ISOTROPIC_GAP_MARGIN_CM:
+                j5_lo, j5_hi = _j5_limits(profile)
+                def_servo = float(default_j5_deg) - float(OFFSETS_DEG[4])
+                if j5_lo <= def_servo <= j5_hi:
+                    j5s = (round(float(default_j5_deg), 2),) + tuple(d for d in j5s if abs(d - float(default_j5_deg)) > 0.5)
+                    n_aligned = max(1, n_aligned)
+        if not j5s:
+            return None
+        eff_yaw = round((base_angle(tx, ty) - float(j5s[0])) % 180.0, 1) if abs(float(j5s[0]) - float(default_j5_deg)) <= 0.5 else round(yaw_deg, 1)
+        pad_z = _default_pad_z(obj, material_cfg)
+        # 세운 단단한 물체(야쿠르트 등): 손바닥이 윗면에 걸려 하강이 멈추고 병을 쓰러뜨리지 않도록 패드를 올린다(2026-12-08 실기).
+        top_note = ""
+        top_kw: Dict[str, Any] = {}
+        top_cfg = material_cfg.get("standing_top_clear") if material_cfg else None
+        if top_cfg and str(getattr(obj, "posture", "")) in ("standing", "upright"):
+            top_eff = float(obj.height_cm) + float(top_cfg["height_margin_cm"])
+            palm_clear = float(top_cfg["palm_clear_cm"])
+            min_pad = _standing_top_min_pad_z_cm(top_eff, 0.5 * narrow, palm_clear, gripper_open_deg(profile=profile))
+            if min_pad > pad_z:
+                top_note = f", 윗면 {top_eff:.1f}cm 손바닥 여유로 패드 {pad_z:.2f}→{min_pad:.2f}cm"
+                pad_z = min_pad
+            # 기울어진 접근은 손바닥이 더 낮아지므로 계획기가 실제 IK 자세의 몸체 점으로 다시 검사한다.
+            top_kw = dict(
+                top_clear_xy_cm=(round(tx, 2), round(ty, 2)),
+                top_clear_radius_cm=round(0.5 * narrow, 3),
+                top_clear_min_z_cm=round(top_eff + palm_clear, 3),
+            )
+        return GraspTargetSpec(
+            grasp_primitive="center_enclose",
+            target_xy_cm=(round(tx, 2), round(ty, 2)),
+            pad_z_cm=round(pad_z, 2),
+            close_width_cm=round(close_w, 2),
+            grasp_yaw_deg=eff_yaw,
+            j5_candidates=j5s,
+            recommended_j5_deg=j5s[0],
+            reason=f"중앙 정렬 파지 (폭 {close_w:.1f}cm, {'strict_' if use_strict_j5 else ''}J5={j5s[0]:.0f}°{top_note})",
+            n_aligned_j5=n_aligned,
+            strict_j5=use_strict_j5,
+            **top_kw,
+        )
+
+    allowed_rim_mats = tuple(
+        str(m).lower().strip()
+        for m in (load_json_config("orchestrator.json").get("rim_pinch_allowed_materials") or ("plastic",))
+    )
+    if mat_l not in allowed_rim_mats:
+        if allow_reposition:
+            return _reposition_spec(f"{mat_l} 폭 초과({narrow:.1f}>{open_gap_cm:.2f}cm, rim_pinch 금지) → 끌어오기/재배치 필요")
+        return None
+
+    if not allow_rim_pinch:
+        return None
+
+    taper = _pick_taper_body_target(obj, footprint_cm=footprint_cm, open_gap_cm=open_gap_cm)
+    if taper is not None:
+        (tx, ty), yaw_cross, grasp_w, pad_z, close_w = taper
+        j5s, n_aligned = _aligned_j5_with_count(
+            tx, ty, yaw_cross, profile=profile, default_j5_deg=default_j5_deg, strict=True
+        )
+        if j5s:
+            return GraspTargetSpec(
+                grasp_primitive="taper_body_enclose",
+                target_xy_cm=(tx, ty),
+                pad_z_cm=pad_z,
+                close_width_cm=close_w,
+                grasp_yaw_deg=yaw_cross,
+                j5_candidates=j5s,
+                recommended_j5_deg=j5s[0],
+                reason=f"테이퍼 몸통 정렬 파지 (폭 {grasp_w:.1f}cm, J5={j5s[0]:.0f}°)",
+                n_aligned_j5=n_aligned,
+                strict_j5=True,
+            )
+
+    rim = _pick_rim_pinch_target(obj, footprint_cm=footprint_cm, rim_hint_xy_cm=rim_hint_xy_cm)
+    if rim is None:
+        return None
+    (rx, ry), yaw_deg, pad_z = rim
+    j5s, n_aligned = _aligned_j5_with_count(
+        rx, ry, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=True
+    )
+    if not j5s:
+        j5s, n_aligned = _aligned_j5_with_count(
+            rx, ry, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=False
+        )
+    if not j5s:
+        return None
+    return GraspTargetSpec(
+        grasp_primitive="rim_pinch",
+        target_xy_cm=(rx, ry),
+        pad_z_cm=pad_z,
+        close_width_cm=DEFAULT_RIM_CLOSE_WIDTH_CM,
+        grasp_yaw_deg=yaw_deg,
+        j5_candidates=j5s,
+        recommended_j5_deg=j5s[0],
+        reason=f"폭 초과({narrow:.1f}>{open_gap_cm:.2f}cm) → 림 핀치 ({rx:.1f},{ry:.1f})cm J5={j5s[0]:.0f}°",
+        n_aligned_j5=n_aligned,
+        strict_j5=bool(footprint_cm is not None and len(footprint_cm) >= 3 and getattr(obj, "posture", "unknown") == "standing"),
+    )
+
+
+def load_external_strategies(path: Optional[Path]) -> Dict[int, Dict[str, Any]]:
+    """Astra 6 / 외부 VLM이 반환한 JSON 전략 파일을 `track_id -> 전략 dict`로 읽는다."""
+    if path is None:
+        return {}
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, Mapping):
+        if "by_track_id" in raw and isinstance(raw["by_track_id"], Mapping):
+            return {int(k): dict(v) for k, v in raw["by_track_id"].items()}
+        items = raw.get("strategies") or raw.get("objects") or []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError(f"지원하지 않는 전략 JSON 형식: {type(raw).__name__}")
+
+    out: Dict[int, Dict[str, Any]] = {}
+    for entry in items:
+        if isinstance(entry, Mapping) and "track_id" in entry:
+            out[int(entry["track_id"])] = dict(entry)
+    return out

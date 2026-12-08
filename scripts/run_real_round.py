@@ -1,0 +1,933 @@
+"""실기 1판 Oracle 오케스트레이터 실행기 + 10Hz 자동 녹화 스크립트.
+
+사용 전 주의 (`AGENTS.md`):
+  - 반드시 사용자 명시 승인 후 `--approved` 를 지정해 실행한다.
+  - Pi 카메라 서버(`5558`)와 로봇 서버(`5560`)가 살아 있어야 한다.
+  - 프록시 환경변수(`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`)를 무시하고 직접 연결한다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+import logging
+import math
+import os
+import sys
+import tempfile
+import time
+import urllib.request
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from urllib.request import ProxyHandler, build_opener
+
+import cv2
+import numpy as np
+
+for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    os.environ.pop(_k, None)
+urllib.request.install_opener(build_opener(ProxyHandler({})))
+
+from dofbot_hybrid.collector import EpisodeRecorder
+from dofbot_hybrid.config import PACKAGE_ROOT, load_json_config
+from dofbot_hybrid.depth_height import (
+    correct_box_sidewall_geometry,
+    estimate_moge2_scene_details,
+    fuse_cylinder_posture_log_odds,
+    fuse_height_cm,
+)
+from dofbot_hybrid.grasp_strategy import load_external_strategies
+from dofbot_hybrid.hw_client import HardwareClient
+from dofbot_hybrid.latent_classifier import (
+    LATENT_MODES,
+    build_latent_classifier,
+    latent_detector_kwargs,
+    resolve_latent_mode,
+)
+from dofbot_hybrid.live_detector import (
+    CUP_UPRIGHT_HEIGHT_CM,
+    CUP_UPRIGHT_MIN_WIDTH_CM,
+    CUP_UPRIGHT_PROJ_PLANE_RATIO,
+    YAKULT_MAX_WIDTH_CM,
+    YAKULT_STANDING_HEIGHT_CM,
+    CupObservation,
+    DetectionBatch,
+    LiveRibbonDetector,
+    _choose_grasp_center,
+    _rect_geometry,
+    analyze_cup_observation,
+)
+from dofbot_hybrid.object_card import VLM_POLICIES, build_vlm_classifier, load_object_card_config
+from dofbot_hybrid.orchestrator import (
+    OracleOrchestrator,
+    OrchestratorSettings,
+    PickPlan,
+    build_hardware_orchestrator,
+    load_orchestrator_settings,
+    move_ms,
+)
+from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier
+from dofbot_hybrid.safety import check_pose, check_segment, is_spot_visible
+from dofbot_hybrid.stage_select import VLM_OTHER_POLICIES
+from dofbot_hybrid.vision_bridge import DetectedObject, VisionBridge
+
+LIVE_RUN_STATE_PATH = PACKAGE_ROOT / "experiments" / "live_run_state.json"
+
+# `--test2-policy` 값. assist(기본)=YOLO other·저신뢰만 VLM에 묻고 YOLO 고신뢰 라벨은 유지, force=예전 강제 재판정(모든 물체).
+# 근거: experiments/20261208_object_card/README.md 실기 33크롭 YOLO 라벨 32/33, 강제 재판정(Qwen2.5-VL-3B) 14/33.
+TEST2_POLICIES = ("assist", "force")
+# `--test2-policy force` 강제 재판정 임계값: YOLO 신뢰도(0~1)보다 커서 모든 물체가 VLM 재판정 대상이 된다(무차원).
+TEST2_FORCE_VLM_THRESHOLD: float = 1.01
+
+# 실기 복귀·운반 중 확인·놓기 성공 검증 전역 상수
+SAFE_PARK_LOW_J2_DEG: float = 120.0  # 이 각도 미만이면 바닥 근처로 보고 J2 상승부터 먼저 수행(deg)
+SAFE_PARK_LIFT_J2_DELTA_DEG: float = 28.0  # 복귀 전 바닥 회피용 J2 선상승 폭(deg)
+CARRY_ORIGIN_STILL_RADIUS_CM: float = 2.5  # 운반 중 원래 자리에 물체가 그대로 남아 있는지 볼 반경(cm)
+CARRY_CUP_PUSHED_MIN_CM: float = 2.5  # 밀림 판정 최소 이동 거리(cm)
+CARRY_CUP_PUSHED_MAX_CM: float = 8.0  # 밀림 판정 최대 탐색 반경(cm)
+DROP_VERIFY_SAME_MAT_RADIUS_CM: float = 5.2  # 놓은 뒤 목표 색종이 위 동일 재질 안착 인정 반경(cm)
+DROP_VERIFY_ANY_MAT_RADIUS_CM: float = 4.2  # 재질 라벨 흔들림 시 색종이 정중앙 직접 안착 인정 반경(cm)
+DROP_VERIFY_MIN_CONF: float = 0.35  # 놓기 검증 시 sheet FP 필터 통과 검출에 적용하는 최소 신뢰도
+AFTER_PICK_VISION_CACHE_TTL_S: float = 1.2  # 정지 상태 after_pick_check 프레임·배치 단기 재사용 TTL(s)
+WRIST_BLANK_STD_MIN: float = 4.0  # 손목 카메라 암전/블랭크 판정 표준편차 하한
+
+
+def _prior_same_xy_for(
+    prev_batch: Optional[DetectionBatch],
+    target: DetectedObject,
+) -> List[Tuple[float, float]]:
+    """직전 검출 배치에서 대상과 같은 재질인 다른 물체(이웃)의 XY 좌표 목록을 반환한다."""
+    if prev_batch is None:
+        return []
+    return [
+        (float(o.x_cm), float(o.y_cm))
+        for o in prev_batch.objects
+        if o.material == target.material and o.track_id != target.track_id
+    ]
+
+
+def _is_prior_same_neighbor(
+    obj: DetectedObject,
+    origin_xy: Tuple[float, float],
+    prior_same_xy: Sequence[Tuple[float, float]],
+) -> bool:
+    """검출 물체가 직전 프레임의 동일 재질 이웃 위치(<=2.2cm)에 해당하고 원래 목표점보다 이웃에 더 가까운지."""
+    ox, oy = float(obj.x_cm), float(obj.y_cm)
+    gx, gy = float(origin_xy[0]), float(origin_xy[1])
+    d_origin = math.hypot(ox - gx, oy - gy)
+    for px, py in prior_same_xy:
+        d_prior = math.hypot(ox - px, oy - py)
+        if d_prior <= 2.2 and d_prior < d_origin:
+            return True
+    return False
+
+
+def _evaluate_after_pick(
+    v_batch: DetectionBatch,
+    plan: PickPlan,
+    prev_batch: Optional[DetectionBatch],
+) -> Tuple[bool, str]:
+    """놓기 후 목표 색종이 위 안착 및 원래 자리 이탈 여부를 판정한다(인접 동종 이웃 제외)."""
+    drop_objs = [o for o in v_batch.objects if float(o.confidence) >= DROP_VERIFY_MIN_CONF]
+    tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
+    gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
+    prior_same_xy = _prior_same_xy_for(prev_batch, plan.target)
+    at_drop_same = any(
+        o.material == plan.target.material and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_SAME_MAT_RADIUS_CM
+        for o in drop_objs
+    )
+    at_drop_any = any(math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_ANY_MAT_RADIUS_CM for o in drop_objs)
+    at_drop = bool(at_drop_same or at_drop_any)
+    still_at_origin = any(
+        o.material == plan.target.material
+        and not _is_prior_same_neighbor(o, (gx, gy), prior_same_xy)
+        and math.hypot(o.x_cm - gx, o.y_cm - gy) <= 3.5
+        for o in v_batch.objects
+    )
+    same_place_drop = math.hypot(tx - gx, ty - gy) <= 4.5
+    verified = bool(at_drop and (not still_at_origin or same_place_drop))
+    reason = f"at_drop={at_drop}(same={at_drop_same}),moved_away={not still_at_origin}"
+    return verified, reason
+
+
+class _StationaryVisionCache:
+    """팔 정지 직후 `after_pick_check` 프레임·배치를 단기 TTL 동안 보관해 직후 `live_vision()`에서 재사용한다."""
+
+    def __init__(
+        self,
+        ttl_s: float = AFTER_PICK_VISION_CACHE_TTL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.ttl_s = float(ttl_s)
+        self.clock = clock
+        self.frame: Any = None
+        self.batch: Optional[DetectionBatch] = None
+        self.occupied_sheets: Optional[FrozenSet[str]] = None
+        self.ts: float = 0.0
+
+    def invalidate(self) -> None:
+        self.frame = None
+        self.batch = None
+        self.occupied_sheets = None
+        self.ts = 0.0
+
+    def store(
+        self,
+        frame: Any,
+        batch: Optional[DetectionBatch],
+        occupied_sheets: Set[str],
+    ) -> None:
+        self.frame = frame
+        self.batch = batch
+        self.occupied_sheets = frozenset(occupied_sheets)
+        self.ts = float(self.clock())
+
+    def consume_if_fresh(
+        self,
+        occupied_sheets: Set[str],
+        *,
+        state_judge_enabled: bool = False,
+    ) -> Tuple[Any, Optional[DetectionBatch]]:
+        if self.frame is None:
+            return None, None
+        age = float(self.clock()) - self.ts
+        frame = self.frame
+        batch = self.batch
+        occ = self.occupied_sheets
+        self.invalidate()
+        if age < 0.0 or age > self.ttl_s:
+            return None, None
+        if batch is not None and occ == frozenset(occupied_sheets) and not state_judge_enabled:
+            return frame, batch
+        return frame, None
+
+
+def _attach_arm_move_invalidation(arm: Any, on_move: Callable[[], None]) -> None:
+    """팔 이동 메서드 호출 시마다 정지 비전 캐시를 즉시 무효화하도록 래핑한다."""
+    for attr in ("move", "move_gripper", "move_stream"):
+        orig = getattr(arm, attr, None)
+        if not callable(orig):
+            continue
+
+        @functools.wraps(orig)
+        def _wrapped(*args: Any, _orig: Any = orig, **kwargs: Any) -> Any:
+            on_move()
+            return _orig(*args, **kwargs)
+
+        setattr(arm, attr, _wrapped)
+
+
+def _read_actual(cli: HardwareClient) -> Optional[List[float]]:
+    """로봇 서버 `/state`에서 6축 실측 각도를 읽고 유효하면 float 리스트로 반환한다."""
+    st = cli.get_robot_state()
+    actual = st.get("actual_deg")
+    if not isinstance(actual, list) or len(actual) < 6 or any(v is None for v in actual[:6]):
+        return None
+    return [float(v) for v in actual[:6]]
+
+
+def _safe_return_to_park(robot_url: str, settings) -> None:
+    """바닥 근처 정지 시 반드시 J2를 먼저 들어 올린 뒤 집게를 열고 대기 자세로 안전 복귀한다."""
+    cli = HardwareClient(robot_base_url=robot_url, dry_run=False, timeout_s=5.0)
+    try:
+        q = _read_actual(cli)
+    except Exception:
+        return
+    if q is None:
+        return
+    park = list(settings.park_pose_deg)
+    if max(abs(a - b) for a, b in zip(q, park)) <= 5.0:
+        return
+
+    def _step(goal: List[float]) -> bool:
+        """속도 규칙에 맞는 시간으로 6축 관절을 이동하고 최신 실측 자세를 갱신한다."""
+        nonlocal q
+        assert q is not None
+        ms = move_ms(q, goal, settings) + 600
+        resp = cli.move_joints(goal, ms)
+        if resp.get("ok") is not True:
+            raise RuntimeError(str(resp.get("reason") or resp.get("status") or resp))
+        fresh = _read_actual(cli)
+        if fresh is not None:
+            q = fresh
+        return True
+
+    try:
+        # 1) 바닥 근처(J2<120°)에서 집게를 먼저 열면 손끝이 바닥 금지선(0.2cm)을 침범하므로 반드시 J2를 먼저 든다.
+        if q[1] < SAFE_PARK_LOW_J2_DEG:
+            lift_cands = [
+                [q[0], min(145.0, q[1] + SAFE_PARK_LIFT_J2_DELTA_DEG), max(10.0, q[2] + 5.0), max(10.0, q[3] - 15.0), q[4], q[5]],
+                [q[0], min(145.0, q[1] + 15.0), q[2], q[3], q[4], q[5]],
+                [q[0], min(145.0, q[1] + 8.0), q[2], q[3], q[4], q[5]],
+            ]
+            chosen_lift = next(
+                (c for c in lift_cands if check_segment(q, c, (), profile=settings.profile).ok),
+                next((c for c in reversed(lift_cands) if check_pose(c, profile=settings.profile).ok), lift_cands[0]),
+            )
+            if not check_segment(q, chosen_lift, (), profile=settings.profile).ok:
+                print(json.dumps({"safe_park_warning": "선상승 구간 검사 불통 → 끝점 안전 자세 폴백 사용"}, ensure_ascii=False), flush=True)
+            _step(chosen_lift)
+        # 2) 높이가 확보된 상태에서 열림 각까지 집게를 연다.
+        if q[5] > float(park[5]) + 5.0:
+            open_ms = max(1000, int(abs(q[5] - float(park[5])) * 40.0) + 400)
+            g_resp = cli.move_gripper(float(park[5]), open_ms)
+            if g_resp.get("ok") is not True:
+                raise RuntimeError(str(g_resp.get("reason") or g_resp.get("status") or g_resp))
+            fresh = _read_actual(cli)
+            if fresh is not None:
+                q = fresh
+        park_hold = list(park[:5]) + [q[5]]
+        if max(abs(a - b) for a, b in zip(q, park_hold)) > 2.0:
+            rep_park = check_segment(q, park_hold, (), profile=settings.profile)
+            if not rep_park.ok:
+                print(json.dumps({"safe_park_warning": f"대기 복귀 구간 검사 경고: {rep_park.reason}"}, ensure_ascii=False), flush=True)
+            _step(park_hold)
+        if abs(q[5] - float(park[5])) > 3.0:
+            _step(park)
+    except Exception as exc:
+        print(json.dumps({"safe_park_warning": str(exc)}, ensure_ascii=False), flush=True)
+
+
+def _write_run_state(payload: Dict[str, Any]) -> None:
+    """실기 라운드 진행 상태 스냅샷을 대시보드가 읽을 JSON으로 원자적 저장한다."""
+    data = dict(payload)
+    data["updated_at_epoch"] = round(time.time(), 3)
+    data["updated_at"] = time.strftime("%H:%M:%S")
+    LIVE_RUN_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = LIVE_RUN_STATE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(LIVE_RUN_STATE_PATH)
+
+
+def _configure_logging() -> None:
+    """`dofbot_hybrid.*` INFO 로그(검출기 파지 중심 보정·오케스트레이터 진행)를 표준 출력에 보인다. 외부 라이브러리는 WARNING."""
+    logging.basicConfig(level=logging.WARNING, stream=sys.stdout,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("dofbot_hybrid").setLevel(logging.INFO)
+
+
+def _grasp_center_shift_records(batch: DetectionBatch) -> List[Dict[str, Any]]:
+    """검출 배치에서 파지 중심을 최대 내접원으로 옮긴 물체(`grasp_center_shifts`)를 판 기록용 목록으로 만든다."""
+    material = {o.track_id: o.material for o in batch.objects}
+    return [
+        {"track_id": tid, "material": material.get(tid, "?"), **info}
+        for tid, info in sorted(batch.grasp_center_shifts.items())
+    ]
+
+
+def _cup_observation_for(batch: DetectionBatch, obj: DetectedObject) -> Optional[CupObservation]:
+    """계획 단계에 넘길 컵 관찰. 선택 단계에서 VLM이 재질을 바꾼 물체는 검출 시 재질로 만든 관찰 대신 새 재질로 다시 분석한다.
+
+    예: YOLO vinyl → VLM plastic이면 검출 배치의 관찰은 '비플라스틱'이라 컵 자세가 비어 있다.
+    빨간 바닥 마커 좌표(`red_marker_xy_cm`)는 검출 배치에 남지 않아 넘기지 않는다(마커 비율은 크롭 전체에서 다시 잰다).
+    """
+    detected = next((o for o in batch.objects if o.track_id == obj.track_id), None)
+    if detected is not None and detected.material != obj.material:
+        return analyze_cup_observation(obj, batch.footprints_cm.get(obj.track_id),
+                                       crop_bgr=batch.crops_bgr.get(obj.track_id))
+    return batch.cup_observations.get(obj.track_id)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """실기 라운드 명령행 인자. `--object-card`를 주지 않으면 재질 판정은 기존 경로 그대로다."""
+    ap = argparse.ArgumentParser(description="Dofbot_LKW 실기 1판 Oracle 실행 + 10Hz 녹화")
+    ap.add_argument("--approved", action="store_true", help="사용자 실기 실행 승인 확인 플래그")
+    ap.add_argument("--profile", default="conservative", choices=("conservative", "extended_verified"))
+    ap.add_argument("--max-picks", type=int, default=3)
+    ap.add_argument("--test2", action="store_true",
+                    help="Test 2 모드: YOLO other·저신뢰(vision.json vlm_yolo_conf_threshold 미만) 물체는 반드시 로컬 VLM"
+                         "(Qwen2.5-VL-3B)에 묻고 YOLO 고신뢰 라벨은 유지한다. VLM은 팔을 움직이기 전에 미리 적재한다")
+    ap.add_argument("--test2-policy", choices=TEST2_POLICIES, default=None,
+                    help="--test2와 함께만 쓴다. assist(기본)=위 규칙, force=예전 강제 재판정(모든 물체를 VLM에 다시 묻고 "
+                         "VLM 답을 따름, VLM 보류면 YOLO 라벨 유지). 실측상 force는 손해(실기 33크롭 YOLO 32/33 vs VLM 14/33)")
+    ap.add_argument("--stage-policy", default="off", choices=("off", "risk", "keep"),
+                    help="복귀/대이동 버벅임 해소를 위한 Pi /speed_config stage_policy")
+    ap.add_argument("--allow-rim-pinch", action="store_true", help="폭 초과 컵/용기 가장자리 림 핀치 파지 허용")
+    ap.add_argument("--allow-reposition", action="store_true", help="직접 파지 불가 컵 1회 사전 재배치(B) 허용")
+    ap.add_argument("--enable-qwen-filter", action="store_true", help="색종이 위 저신뢰 배경 오탐 차단용 Qwen 상태 판정기 활성(시작 전 사전 로드)")
+    ap.add_argument("--use-depth", action="store_true", help="별도 MoGe-2 venv로 매트 크롭 깊이 높이 융합 및 림 힌트 사용")
+    ap.add_argument("--strategy-json", type=Path, default=None, help="Astra 6 / 외부 VLM 전략 JSON 파일")
+    ap.add_argument("--cam-url", default="http://169.254.10.10:5558")
+    ap.add_argument("--robot-url", default="http://127.0.0.1:5560")
+    ap.add_argument("--out", type=Path, default=Path("/Volumes/KAPR/Dofbot_LKW/datasets/real_raw"))
+    ap.add_argument(
+        "--after-image",
+        type=Path,
+        default=Path("/Volumes/KAPR/Dofbot_LKW/experiments/20261207_real_round/after_round.jpg"),
+    )
+    ap.add_argument(
+        "--object-card", nargs="?", const="", default=None, metavar="{" + ",".join(VLM_POLICIES) + "}",
+        help="물체 카드 재질 판정 켜기(물체 이름 객관식→재질 표). 값 생략 시 configs/object_card.json의 "
+             "cli_default_policy, consensus는 기존 판정과 불일치하면 other 보류. 미지정 시 기존 경로",
+    )
+    ap.add_argument(
+        "--latent", choices=LATENT_MODES, default=None,
+        help="잠재 재질·자세 분류기 연결. off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙 적용. "
+             "미지정 시 configs/vision.json latent.mode(기본 shadow). 모델 없음·로드 실패면 경고 후 분류기 없이 진행",
+    )
+    ap.add_argument(
+        "--vlm-other-policy", choices=VLM_OTHER_POLICIES, default="allow",
+        help="YOLO other 물체 VLM 상정 정책: allow=VLM에 물어 분류 시 포함, skip=VLM에 묻지 않고 안전 제외",
+    )
+    return ap
+
+
+def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """인자를 읽고 `--object-card` 값을 결합 정책 이름으로, `--test2-policy`를 확정한다(값 생략 시 config·assist 기본값)."""
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    if args.object_card == "":
+        args.object_card = load_object_card_config().cli_default_policy
+    elif args.object_card is not None and args.object_card not in VLM_POLICIES:
+        ap.error(f"--object-card 정책은 {list(VLM_POLICIES)} 중 하나여야 합니다: {args.object_card!r}")
+    if args.test2_policy is not None and not args.test2:
+        ap.error("--test2-policy는 --test2와 함께 써야 합니다")
+    if args.test2 and args.test2_policy is None:
+        args.test2_policy = TEST2_POLICIES[0]
+    args.latent = resolve_latent_mode(load_json_config("vision.json"), args.latent)
+    if args.latent not in LATENT_MODES:
+        ap.error(f"configs/vision.json latent.mode는 {list(LATENT_MODES)} 중 하나여야 합니다: {args.latent!r}")
+    return args
+
+
+def _build_latent(mode: str) -> Tuple[Any, Dict[str, Any]]:
+    """잠재 분류기를 로드하고 더미 크롭으로 1회 예열한다(첫 호출 약 1초). 팔·판 타이머 시작 전에 부른다.
+
+    반환: (분류기 또는 None, 상태 기록). 로드·예열 실패는 경고만 남기고 None으로 기존 경로를 유지한다.
+    """
+    info: Dict[str, Any] = {"latent_mode": mode}
+    if mode == "off":
+        return None, info
+    t_load = time.perf_counter()
+    clf = build_latent_classifier(load_json_config("vision.json"), mode=mode)
+    info["latent_load_ms"] = round((time.perf_counter() - t_load) * 1000, 1)
+    if clf is None:
+        info["latent_warning"] = "분류기 로드 실패 또는 모델 없음 → 분류기 없이 진행"
+        return None, info
+    try:
+        info["latent_warmup_ms"] = clf.warmup()
+    except Exception as exc:
+        info["latent_warning"] = f"분류기 예열 실패({exc}) → 분류기 없이 진행"
+        return None, info
+    info["latent_ood_energy_threshold"] = round(float(clf.ood_energy_threshold), 5)
+    return clf, info
+
+
+def _test2_force(args: argparse.Namespace) -> bool:
+    """예전 강제 재판정(`--test2 --test2-policy force`)인지."""
+    return bool(args.test2) and getattr(args, "test2_policy", None) == "force"
+
+
+def _orchestrator_settings(args: argparse.Namespace, st: OrchestratorSettings) -> OrchestratorSettings:
+    """`--test2-policy force`에서만 `select_candidates`의 VLM 호출 문턱을 올려 고신뢰 YOLO 물체까지 재판정한다.
+
+    브리지 문턱만 올리면 `select_candidates`가 설정 문턱(0.55) 이상 물체를 브리지에 넘기지 않는다.
+    `--test2`(assist)는 설정을 바꾸지 않는다: YOLO other·저신뢰만 VLM에 묻는 선택 단계 기본 규칙 그대로다.
+    """
+    return replace(st, vlm_conf_threshold=TEST2_FORCE_VLM_THRESHOLD) if _test2_force(args) else st
+
+
+def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBridge:
+    """재질 브리지를 만든다. `--object-card`가 없으면 기존 생성 경로와 같고 가중치는 로드하지 않는다.
+
+    생성 백엔드는 `configs/vision.json`의 `vlm_backend`(qwen25_3b|qwen3_mlx_8b)를 `build_vlm_classifier`가 고른다.
+    """
+    bridge = VisionBridge(
+        vlm_conf_threshold=TEST2_FORCE_VLM_THRESHOLD if _test2_force(args) else None,
+        vlm_policy=args.object_card,
+    )
+    # 상태 판정기(3B)와 가중치 공유는 재질 백엔드도 3B일 때만 한다. 8B는 별도 MLX 작업자 프로세스라 공유할 것이 없다.
+    shares_3b = load_json_config("vision.json")["vlm_backend"] == "qwen25_3b"
+    if qwen_judge is not None and shares_3b and (args.test2 or bridge.vlm_classifier is not None):
+        if bridge.vlm_classifier is None:
+            bridge.vlm_classifier = QwenMaterialClassifier(qwen_judge.model_path)
+        qwen_judge.share_backend_with(bridge.vlm_classifier)
+    if args.object_card is not None and isinstance(bridge.vlm_classifier, QwenMaterialClassifier):
+        # 상태 판정기와 백엔드를 공유한 Qwen을 그대로 감싸 모델을 한 번만 적재한다.
+        qwen = bridge.vlm_classifier
+        bridge.vlm_classifier = build_vlm_classifier(args.object_card, qwen.model_path, qwen=qwen)
+    return bridge
+
+
+def main() -> int:
+    args = _parse_args()
+    _configure_logging()
+
+    if not args.approved:
+        raise SystemExit("오류: 실기 팔 구동을 위해서는 --approved 플래그가 필요합니다.")
+
+    st = load_orchestrator_settings(profile=args.profile)
+
+    qwen_judge = None
+    if args.enable_qwen_filter:
+        from dofbot_hybrid.qwen_state_judge import DEFAULT_MODEL_DIR, get_state_judge
+
+        if DEFAULT_MODEL_DIR.is_dir():
+            qwen_judge = get_state_judge(DEFAULT_MODEL_DIR)
+            qwen_judge.load()
+
+    bridge = _build_bridge(args, qwen_judge)
+    if args.object_card is not None or args.test2:
+        # 팔을 움직이기 전에 Qwen 콜드 로드(약 2.2s)와 가중치·MPS 오류를 드러낸다.
+        # --test2는 other·저신뢰 물체를 반드시 VLM에 물어야 하므로, 판 도중 로드 실패로 조용히 제외되지 않게 먼저 적재한다.
+        t_load = time.perf_counter()
+        bridge.ensure_vlm_classifier().load()  # type: ignore[attr-defined]
+        print(json.dumps({"vlm_policy": bridge.vlm_policy,
+                          "vlm_backend": load_json_config("vision.json")["vlm_backend"],
+                          "vlm_preload_ms": round((time.perf_counter() - t_load) * 1000, 1)},
+                         ensure_ascii=False), flush=True)
+
+    def _build_qwen_sheet_filter():
+        """사전 로드된 Qwen 상태 판정기 콜백을 생성한다(미지정 시 지연 콜드로드 방지 위해 비활성)."""
+        if qwen_judge is None:
+            return None
+
+        def _judge_cb(crop_bgr, _mat: str) -> str:
+            return qwen_judge.judge_crop(crop_bgr, hint="near_sheet=check").state
+
+        return _judge_cb
+
+    # 잠재 분류기: 팔을 움직이기 전(아래 _safe_return_to_park 이전)에 로드·예열한다. 검출기는 이 하나뿐이라
+    # live_vision·운반 확인(carry_check_fn)·놓기 확인(after_pick_check)·종료 스냅샷이 같은 분류기 인스턴스를 공유한다.
+    latent_clf, latent_info = _build_latent(args.latent)
+    latent_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_clf, args.latent)
+    latent_info["latent_connected"] = "latent_classifier" in latent_kwargs
+    print(json.dumps(latent_info, ensure_ascii=False), flush=True)
+    detector = LiveRibbonDetector(state_judge=_build_qwen_sheet_filter(), **latent_kwargs)
+    latest_batch: Dict[str, Optional[DetectionBatch]] = {"batch": None}
+    latest_depth: Dict[int, Dict[str, Any]] = {}
+    depth_scene_cache: Dict[str, Any] = {"valid": False, "details": {}}
+    occupied_sheets: Set[str] = set()
+    stationary_cache = _StationaryVisionCache()
+    # 파지 중심 최대 내접원 보정·잠재 분류 shadow 기록(인식 호출 번호별). 상태 파일과 최종 요약에 남긴다.
+    grasp_center_shift_log: List[Dict[str, Any]] = []
+    latent_shadow_log: List[Dict[str, Any]] = []
+    vision_calls = [0]
+
+    # 결정용 인식 프레임 수: 팔 동작 직후 이전 자세 이력이 남지 않도록 매번 이력을 지우고
+    # 연속 프레임을 본다(configs/sheets_5cm.json posture_history.decision_frames 근거 참고).
+    decision_frames = max(1, int(detector.posture_history_cfg.get("decision_frames", 1)))
+
+    def _stable_detect(first_frame: Any) -> Tuple[Any, Any]:
+        """자세 이력을 비우고 첫 프레임 + 새 프레임 (decision_frames-1)장을 연속 판정해 마지막 결과를 쓴다.
+
+        이력 규칙상 자세는 새 값이 confirm_frames 연속일 때만 바뀌므로, 3장이면 첫 프레임 자세를
+        뒤 2장이 모두 반박할 때만 바뀐다(1프레임 깜빡임 제거, 팔 동작 전 자세 잔류 없음).
+        """
+        detector.reset_posture_history()
+        frame_i = first_frame
+        batch_i = detector.detect_frame(frame_i, occupied_sheets=occupied_sheets)
+        for k in range(decision_frames - 1):
+            # 추가 프레임 획득·판정 실패(카메라 순간 타임아웃 등)는 판을 끝내지 않고 직전 결과를 쓴다.
+            try:
+                next_frame = detector.grab_frame(args.cam_url)
+                next_batch = detector.detect_frame(next_frame, occupied_sheets=occupied_sheets)
+            except Exception as exc:
+                logging.getLogger("dofbot_hybrid.run_real_round").warning("결정용 추가 프레임 %d 실패, 직전 결과 사용: %s", k + 2, exc)
+                break
+            frame_i, batch_i = next_frame, next_batch
+        return frame_i, batch_i
+
+    def live_vision() -> List[DetectedObject]:
+        cached_frame, _cached_batch = stationary_cache.consume_if_fresh(
+            occupied_sheets,
+            state_judge_enabled=(detector.state_judge is not None),
+        )
+        if cached_frame is not None:
+            # 캐시 프레임은 팔 정지 직후 프레임이라 대기 없이 첫 프레임으로 재사용한다(판정은 이력 초기화 후 다시).
+            frame, batch = _stable_detect(cached_frame)
+        else:
+            time.sleep(0.35)
+            frame, batch = _stable_detect(detector.grab_frame(args.cam_url))
+        latest_batch["batch"] = batch
+        vision_calls[0] += 1
+        shifts = _grasp_center_shift_records(batch)
+        if shifts:
+            grasp_center_shift_log.append({"vision_call": vision_calls[0], "shifts": shifts})
+        l_notes = list(getattr(batch, "latent_notes", []) or [])
+        l_results = getattr(batch, "latent_results", {}) or {}
+        if l_notes or l_results:
+            latent_rec = {
+                "vision_call": vision_calls[0],
+                "notes": l_notes,
+                "results": {
+                    str(tid): {
+                        "material": lr.material,
+                        "posture": lr.posture,
+                        "energy_target": round(float(lr.energy_target), 4),
+                        "knn_sim": round(float(lr.knn_sim), 4),
+                        "is_ood": bool(lr.is_ood),
+                        "is_bg_fp": bool(lr.is_bg_fp),
+                        "ood_reason": lr.ood_reason,
+                    }
+                    for tid, lr in sorted(l_results.items())
+                },
+            }
+            latent_shadow_log.append(latent_rec)
+            logging.getLogger("dofbot_hybrid.run_real_round").info(
+                "잠재 shadow#%d: notes=%s", vision_calls[0], l_notes
+            )
+        latest_depth.clear()
+        objs_out = list(batch.objects)
+        if args.use_depth and objs_out:
+            def _d_spot(obj: DetectedObject) -> Tuple[str, int, int]:
+                return (str(obj.material), round(float(obj.x_cm) / 2.5), round(float(obj.y_cm) / 2.5))
+
+            cur_spots = {_d_spot(o) for o in objs_out}
+            cached_spots = depth_scene_cache.get("details") or {}
+            if depth_scene_cache["valid"] and cached_spots and cur_spots.issubset(cached_spots.keys()):
+                for o in objs_out:
+                    latest_depth[o.track_id] = dict(cached_spots[_d_spot(o)])
+            else:
+                with tempfile.TemporaryDirectory() as tmpd:
+                    tmp_jpg = Path(tmpd) / "live_depth.jpg"
+                    cv2.imwrite(str(tmp_jpg), frame)
+                    calib_dict = {
+                        "k_mat": detector.k_mat.tolist(),
+                        "d_vec": detector.d_vec.tolist(),
+                        "r_mat": detector.r_mat.tolist(),
+                        "c_rob": detector.c_rob.tolist(),
+                        "arc_center": list(detector.arc_center),
+                        "arc_radius_cm": float(detector.arc_radius_cm),
+                    }
+                    depth_in = [
+                        {"track_id": o.track_id, "mask_px": batch.masks_px.get(o.track_id, [])}
+                        for o in objs_out
+                    ]
+                    raw_depth = estimate_moge2_scene_details(tmp_jpg, depth_in, calib_dict=calib_dict)
+                latest_depth.update(raw_depth)
+                depth_scene_cache["details"] = {
+                    _d_spot(o): dict(raw_depth[o.track_id])
+                    for o in objs_out
+                    if o.track_id in raw_depth
+                }
+                depth_scene_cache["valid"] = bool(depth_scene_cache["details"])
+            fused_objs: List[DetectedObject] = []
+            for o in objs_out:
+                ddet = latest_depth.get(o.track_id) or {}
+                poly = batch.masks_px.get(o.track_id, [])
+                mask_area_px = int(round(cv2.contourArea(np.asarray(poly, dtype=np.float32)))) if len(poly) >= 3 else 0
+                d_h = ddet.get("height_cm")
+                valid_depth = bool(ddet.get("valid_depth", d_h is not None))
+                new_posture = o.posture
+                base_h = o.height_cm
+                if valid_depth and o.material == "plastic" and o.posture != "inverted":
+                    lat_res = (batch.latent_results or {}).get(o.track_id)
+                    probs_pos = getattr(lat_res, "probs_pos", None) if lat_res is not None else None
+                    r0_cam = math.hypot(o.x_cm - float(detector.c_rob[0]), o.y_cm - float(detector.c_rob[1]))
+                    near_guard = r0_cam < float(detector.latent_assist_cfg.get("near_standing_guard_r_cm", 11.0)) and (
+                        o.length_cm / max(o.width_cm, 0.1)
+                    ) <= float(detector.latent_assist_cfg.get("near_standing_guard_max_aspect", 1.25))
+                    _, fused_pos = fuse_cylinder_posture_log_odds(
+                        o.width_cm,
+                        r0_cam,
+                        o.length_cm / max(o.width_cm, 0.1),
+                        depth_height_cm=d_h,
+                        depth_valid=True,
+                        probs_pos=probs_pos,
+                    )
+                    if fused_pos == "lying" and o.posture == "standing" and not near_guard:
+                        new_posture = "lying"
+                        base_h = min(6.6, max(3.2, float(o.width_cm) * 0.92))
+                    elif fused_pos == "standing" and o.posture == "lying":
+                        new_posture = "standing"
+                        base_h = YAKULT_STANDING_HEIGHT_CM if o.width_cm <= YAKULT_MAX_WIDTH_CM else CUP_UPRIGHT_HEIGHT_CM
+
+                fh = (
+                    round(min(16.0, max(0.8, float(d_h))), 2)
+                    if (valid_depth and o.material == "other" and d_h is not None)
+                    else fuse_height_cm(
+                        base_h,
+                        d_h if valid_depth else None,
+                        material=o.material,
+                        posture=new_posture,
+                        mask_area_px=mask_area_px,
+                    )
+                )
+                new_x, new_y, new_w, new_l, new_yaw = o.x_cm, o.y_cm, o.width_cm, o.length_cm, o.grasp_yaw_deg
+                u_min_v: Optional[Tuple[float, float]] = None
+                u_maj_v: Optional[Tuple[float, float]] = None
+                if valid_depth and len(poly) >= 3 and (new_posture != o.posture or abs(fh - o.height_cm) >= 0.4):
+                    is_up_cup = o.material == "plastic" and new_posture in ("standing", "upright") and o.width_cm >= CUP_UPRIGHT_MIN_WIDTH_CM
+                    pz = round(fh * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
+                    rob_re = detector.pixel_to_robot_plane(np.asarray(poly, dtype=float), z_cm=pz)
+                    if len(rob_re) >= 3 and np.all(np.isfinite(rob_re)):
+                        rx, ry, rw, rl, u_maj_v, u_min_v, ryaw = _rect_geometry(rob_re)
+                        (rx, ry), _ = _choose_grasp_center(o.material, rob_re, (rx, ry))
+                        new_x, new_y, new_w, new_l, new_yaw = round(rx, 2), round(ry, 2), round(rw, 2), round(rl, 2), ryaw
+                        batch.footprints_cm[o.track_id] = [[round(float(x), 2), round(float(y), 2)] for x, y in rob_re]
+                if valid_depth and (o.material == "paper" or (o.material == "other" and fh >= 3.5)):
+                    if u_min_v is None or u_maj_v is None:
+                        rad = math.radians(new_yaw)
+                        u_min_v = (math.cos(rad), math.sin(rad))
+                        u_maj_v = (-math.sin(rad), math.cos(rad))
+                    new_x, new_y, new_w, new_l = correct_box_sidewall_geometry(
+                        new_x, new_y, new_w, new_l, u_min_v, u_maj_v, fh, detector.c_rob
+                    )
+                fused_objs.append(
+                    replace(
+                        o,
+                        x_cm=new_x,
+                        y_cm=new_y,
+                        width_cm=new_w,
+                        length_cm=new_l,
+                        height_cm=fh,
+                        posture=new_posture,
+                        grasp_yaw_deg=new_yaw,
+                    )
+                )
+            objs_out = fused_objs
+        _write_run_state(
+            {
+                "phase": "detect",
+                "profile": args.profile,
+                "max_picks": args.max_picks,
+                "occupied_sheets": sorted(occupied_sheets),
+                "detected_count": len(objs_out),
+                "candidates": [
+                    {
+                        "track_id": o.track_id,
+                        "material": o.material,
+                        "confidence": o.confidence,
+                        "x_cm": o.x_cm,
+                        "y_cm": o.y_cm,
+                    }
+                    for o in objs_out
+                ],
+                "grasp_center_shifts": shifts,
+            }
+        )
+        return objs_out
+
+    def crop_fn(obj: DetectedObject):
+        b = latest_batch["batch"]
+        if b is None:
+            return None
+        return b.crops_bgr.get(obj.track_id)
+
+    def footprint_fn(obj: DetectedObject):
+        b = latest_batch["batch"]
+        if b is None:
+            return None
+        return b.footprints_cm.get(obj.track_id)
+
+    def rim_hint_fn(obj: DetectedObject):
+        ddet = latest_depth.get(obj.track_id)
+        return ddet.get("rim_world_xy_cm") if ddet else None
+
+    def cup_obs_fn(obj: DetectedObject):
+        b = latest_batch["batch"]
+        if b is None:
+            return None
+        return _cup_observation_for(b, obj)
+
+    def pre_insert_check_fn(plan: PickPlan, frames) -> tuple[bool, str]:
+        """림 삽입 전 손목 카메라 프레임이 블랙아웃되지 않았는지 확인한다(상단 카메라는 자기가림 구간)."""
+        _, wrist_bytes = frames
+        if wrist_bytes:
+            w_img = cv2.imdecode(np.frombuffer(wrist_bytes, np.uint8), cv2.IMREAD_COLOR)
+            if w_img is None or w_img.size == 0 or float(w_img.std()) < WRIST_BLANK_STD_MIN:
+                return False, "wrist_blank"
+        return True, "ok"
+
+    def carry_check_fn(plan: PickPlan, above_q: tuple[float, ...], actual_j6: float) -> tuple[bool, str]:
+        """운반 도착 후 팔이 원래 자리를 가리지 않을 때 빈손 닫힘·물체 밀림 여부를 조기 확인한다(기존 이웃 제외)."""
+        gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
+        if not is_spot_visible(above_q, (gx, gy), radius_cm=3.0):
+            return True, "occluded_skip"
+        prior_same_xy = _prior_same_xy_for(latest_batch["batch"], plan.target)
+        time.sleep(0.20)
+        c_frame = detector.grab_frame(args.cam_url)
+        c_batch = detector.detect_frame(c_frame, occupied_sheets=occupied_sheets, use_state_judge=False)
+        same_mat = [o for o in c_batch.objects if o.material == plan.target.material]
+        if any(math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_ORIGIN_STILL_RADIUS_CM for o in same_mat):
+            return False, "empty_close"
+        tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
+        for o in same_mat:
+            if any(math.hypot(o.x_cm - px, o.y_cm - py) <= 2.2 for px, py in prior_same_xy):
+                continue
+            if (
+                CARRY_CUP_PUSHED_MIN_CM < math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_CUP_PUSHED_MAX_CM
+                and math.hypot(o.x_cm - tx, o.y_cm - ty) > 4.5
+            ):
+                return False, "cup_pushed"
+        return True, f"origin_cleared_j6_{actual_j6:.1f}"
+
+    def after_pick_check(plan: PickPlan) -> bool:
+        """놓기 후 목표 색종이 위(`at_drop`) 실제 안착 및 원래 자리 이탈 여부를 검증한다."""
+        verified = False
+        reason = "unverified"
+        stationary_cache.invalidate()
+        v_frame = None
+        v_batch = None
+        detect_occupied = set(occupied_sheets) | {plan.target.material}
+        try:
+            time.sleep(0.25)
+            v_frame = detector.grab_frame(args.cam_url)
+            # 방금 놓은 대상 색종이도 점유로 취급해 시안 WB로 색종이 비율이 높은 실제 종이공 오차단을 막고,
+            # 저신뢰(<DROP_VERIFY_MIN_CONF) 빈 색종이 오검출은 걸러낸다.
+            v_batch = detector.detect_frame(
+                v_frame,
+                occupied_sheets=detect_occupied,
+                use_state_judge=False,
+            )
+            verified, reason = _evaluate_after_pick(v_batch, plan, latest_batch["batch"])
+        except Exception as exc:
+            reason = f"verify_err:{exc}"
+
+        if verified:
+            occupied_sheets.add(plan.target.material)
+        if v_frame is not None and v_batch is not None:
+            cache_batch = v_batch if detect_occupied == occupied_sheets else None
+            stationary_cache.store(v_frame, cache_batch, set(occupied_sheets))
+        _write_run_state(
+            {
+                "phase": "placed" if verified else "missed",
+                "profile": args.profile,
+                "active_track_id": plan.target.track_id,
+                "active_material": plan.target.material,
+                "strategy": plan.strategy_primitive,
+                "verified": verified,
+                "verify_reason": reason,
+                "target_xy_cm": [plan.grasp_tip_cm[0], plan.grasp_tip_cm[1]],
+                "drop_xy_cm": [plan.drop.target_xy_cm[0], plan.drop.target_xy_cm[1]],
+                "occupied_sheets": sorted(occupied_sheets),
+            }
+        )
+        return verified
+
+    speed_cli = HardwareClient(robot_base_url=args.robot_url, dry_run=False, timeout_s=5.0)
+    prev_stage_policy = "risk"
+    try:
+        prev_st = speed_cli.get_robot_state()
+        prev_pol = (prev_st.get("speed_config") or {}).get("stage_policy")
+        if prev_pol in ("off", "risk", "all", "light"):
+            prev_stage_policy = str(prev_pol)
+    except Exception:
+        pass
+
+    speed_changed = False
+    result = None
+    if args.stage_policy != "keep":
+        try:
+            speed_cli.set_speed_config(stage_policy=args.stage_policy, note="run_real_round")
+            speed_changed = True
+        except Exception as exc:
+            print(json.dumps({"speed_config_warning": str(exc)}, ensure_ascii=False), flush=True)
+
+    try:
+        _safe_return_to_park(args.robot_url, st)
+        strategy_overrides = load_external_strategies(args.strategy_json)
+        _write_run_state(
+            {
+                "phase": "starting",
+                "profile": args.profile,
+                "max_picks": args.max_picks,
+                "stage_policy": args.stage_policy,
+                "allow_rim_pinch": bool(args.allow_rim_pinch),
+                "latent_mode": args.latent,
+                "latent_connected": latent_info["latent_connected"],
+                "occupied_sheets": [],
+            }
+        )
+
+        recorder = EpisodeRecorder(out_dir=args.out, fps=st.record_fps)
+
+        orch: OracleOrchestrator = build_hardware_orchestrator(
+            Path("/dev/null"),
+            approved=True,
+            robot_base_url=args.robot_url,
+            cam_base_url=args.cam_url,
+            recorder=recorder,
+            settings=_orchestrator_settings(args, st),
+        )
+        def _invalidate_caches() -> None:
+            stationary_cache.invalidate()
+            depth_scene_cache["valid"] = False
+
+        _attach_arm_move_invalidation(orch.arm, _invalidate_caches)
+        orch.vision = live_vision
+        orch.bridge = bridge if (args.test2 or args.object_card is not None) else None
+        orch.crop_fn = crop_fn
+        orch.footprint_fn = footprint_fn
+        orch.rim_hint_fn = rim_hint_fn
+        orch.cup_obs_fn = cup_obs_fn
+        orch.pre_insert_check_fn = pre_insert_check_fn
+        orch.test_lift_check_fn = None
+        orch.carry_check_fn = carry_check_fn
+        orch.allow_rim_pinch = bool(args.allow_rim_pinch)
+        orch.allow_reposition = bool(args.allow_reposition)
+        orch.vlm_other_policy = str(args.vlm_other_policy)
+        orch.strategy_overrides = strategy_overrides
+        orch.success_fn = after_pick_check
+        # 이 판 동안 VLM 답을 (YOLO 재질, 격자 위치) 키로 기억한다(`stage_select.select_candidates`의 `vlm_cache`).
+        vlm_cache: Dict[Any, Any] = {}
+        orch.vlm_cache = vlm_cache  # type: ignore[attr-defined]
+
+        result = orch.run_round(max_picks=args.max_picks)
+    finally:
+        if speed_changed and args.stage_policy != prev_stage_policy:
+            try:
+                speed_cli.set_speed_config(stage_policy=prev_stage_policy, note="restore_after_round")
+            except Exception:
+                pass
+        _safe_return_to_park(args.robot_url, st)
+        # MLX 작업자(8B)처럼 별도 프로세스를 띄운 판정기는 여기서 정리한다(close가 없는 3B는 해당 없음).
+        _close_vlm = getattr(bridge.vlm_classifier, "close", None)
+        if callable(_close_vlm):
+            try:
+                _close_vlm()
+            except Exception:
+                pass
+        _write_run_state(
+            {
+                "phase": "done" if result is not None else "aborted",
+                "profile": args.profile,
+                "stop_reason": result.stop_reason if result is not None else "aborted",
+                "elapsed_s": result.elapsed_s if result is not None else 0.0,
+                "n_success": result.n_success if result is not None else 0,
+                "occupied_sheets": sorted(occupied_sheets),
+            }
+        )
+
+    # 종료 후 최종 리본 카메라 스냅샷 저장
+    try:
+        time.sleep(0.4)
+        final_frame = detector.grab_frame(args.cam_url)
+        final_batch = detector.detect_frame(final_frame, occupied_sheets=occupied_sheets)
+        detector.save_debug_overlay(final_frame, final_batch, args.after_image)
+    except Exception:
+        pass
+
+    summary = {
+        "stop_reason": result.stop_reason,
+        "elapsed_s": result.elapsed_s,
+        "n_success": result.n_success,
+        "picks": [
+            {
+                "material": p.material,
+                "track_id": p.track_id,
+                "strategy_primitive": p.plan.strategy_primitive if p.plan else "",
+                "motion_ok": p.motion_ok,
+                "success": p.success,
+                "failure_mode": p.failure_mode,
+                "reason": p.reason,
+                "frames": p.record.frames,
+                "record_errors": p.record.errors,
+                "episode_dir": p.record.episode_dir,
+            }
+            for p in result.picks
+        ],
+        "log": result.log,
+        "grasp_center_shifts": grasp_center_shift_log,
+        "latent_shadow_log": latent_shadow_log,
+        "latent": latent_info,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

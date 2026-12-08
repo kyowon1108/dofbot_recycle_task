@@ -1,0 +1,67 @@
+/* Toss 스타일 컬러 토큰: 프리미티브(hue) -> 시맨틱(role) 2단계 분리 (better-colors) */
+
+:root {
+  /* 프리미티브: Neutral Gray */
+  --gray-50: #f9fafb;
+  --gray-100: #f2f4f6;
+  --gray-200: #e5e8eb;
+  --gray-300: #d1d6db;
+  --gray-500: #6b7684;
+  --gray-700: #4e5968;
+  --gray-900: #191f28;
+  --white: #ffffff;
+
+  /* 프리미티브: Toss Blue (화이트 텍스트 위 AA 4.5:1 이상은 --blue-600 #1B64DA = 5.37:1 사용) */
+  --blue-50: #e8f3ff;
+  --blue-100: #c9e2ff;
+  --blue-600: #1b64da;
+  --blue-700: #1954b8;
+
+  /* 프리미티브: Status (Accent 블루와 OKLCH hue 15° 이상 분리) */
+  --green-50: #e8f8f0;
+  --green-700: #0a7a4b;
+  --amber-50: #fff6e0;
+  --amber-700: #9a5b00;
+  --red-50: #ffeeee;
+  --red-600: #d92b3a;
+
+  /* 시맨틱 토큰: 컴포넌트는 오직 이 토큰만 참조한다 */
+  --color-bg-canvas: var(--gray-100);
+  --color-bg-surface: var(--white);
+  --color-bg-subtle: var(--gray-50);
+  --color-bg-hover: var(--gray-200);
+
+  --color-text-primary: var(--gray-900);
+  --color-text-secondary: var(--gray-700);
+  --color-text-muted: var(--gray-500);
+  --color-text-on-accent: var(--white);
+
+  --color-accent-solid: var(--blue-600);
+  --color-accent-solid-hover: var(--blue-700);
+  --color-accent-tint: var(--blue-50);
+  --color-accent-text: var(--blue-700);
+
+  --color-status-ok-bg: var(--green-50);
+  --color-status-ok-text: var(--green-700);
+  --color-status-warn-bg: var(--amber-50);
+  --color-status-warn-text: var(--amber-700);
+  --color-status-err-bg: var(--red-50);
+  --color-status-err-text: var(--red-600);
+
+  --color-border-subtle: var(--gray-200);
+  --color-border-strong: var(--gray-300);
+  --color-focus: var(--blue-600);
+  --color-img-outline: oklch(0 0 0 / 0.1);
+
+  /* 타이포그래피 & 곡률 스케일 */
+  --font-sans: "Pretendard Variable", "Pretendard", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --radius-sm: 10px;
+  --radius-md: 12px;
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+
+  --shadow-card: 0 2px 10px oklch(0.2 0.01 250 / 0.04), 0 1px 2px oklch(0.2 0.01 250 / 0.04);
+  --shadow-dialog: 0 20px 48px oklch(0.15 0.01 250 / 0.18);
+}

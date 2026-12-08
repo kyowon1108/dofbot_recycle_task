@@ -1,0 +1,333 @@
+"""5×5cm 색종이 중심 판정 기반 초경량 놓기 계획기.
+
+기존 15cm 색종이 전제 발자국 격자 탐색(`LKW_place_motion.py`) 대신:
+1. 전 재질(`paper`, `vinyl`, `plastic`)을 5cm 색종이 중심 판정으로 통일.
+2. 1순위로 집은 자세에서 J1만 회전(극좌표 보존) + 반경 보정을 시도하고,
+   불가 시 색종이 중심 `±0.5cm`에서 `solve_continuous_pitch`로 최적 해를 고른다.
+3. 운반 높이(`14, 16, 12, 10cm`) 중 이웃 원기둥 충돌을 피하는 경유점을 생성한다.
+4. 놓기·후퇴의 집게 열림 각은 `configs/arm_limits.json`의 `park_pose_deg[5]`를 읽는다
+   (키가 없으면 `DEFAULT_GRIPPER_OPEN_DEG=40.0`, 근거 `experiments/20261207_hw_calib/README.md`).
+
+실행 환경: Mac Python 3.12.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
+
+from .config import get_arm_profile, load_arm_limits, load_sheets_5cm
+from .kinematics import (
+    OFFSETS_DEG,
+    TIP_CORR_CM,
+    base_angle,
+    gripper_low_points_cm,
+    servo_to_real,
+    solve_continuous_pitch,
+    tip_state,
+)
+from .safety import Obstacle, check_segment
+
+
+# 2026-12-07 실기 4조건 대조(`experiments/20261207_hw_calib/README.md`): 열림 출발 30°는 닫기 무반응 3/20,
+# 40°는 0/20. `arm_limits.json`에 `park_pose_deg`가 없을 때만 쓰는 기본값이다(실값은 설정 파일이 우선).
+DEFAULT_GRIPPER_OPEN_DEG: float = 40.0
+_J6 = 5  # 집게 관절 인덱스
+DROP_MIN_PAD_LOW_CM: float = 0.75  # 놓기 자세에서 서보 ~1° 중력 처짐이 발생해도 Pi 금지선(0.20cm)에 걸리지 않도록 확보하는 손끝 최소 여유(cm)
+DROP_Z_RAISE_CANDIDATES_CM: Tuple[float, ...] = (0.0, 0.4, 0.8, 1.2)  # 놓기 자세 바닥 여유 확보를 위해 z를 단계적으로 올리는 후보(cm)
+POLAR_RADIUS_MATCH_TOL_CM: float = 0.5  # 집기↔놓기 반경 차가 색종이 중심 여유(0.5cm) 이내일 때만 J1 극좌표 회전 후보 허용(cm)
+POLAR_TIP_Z_DROP_TOL_CM: float = 0.15  # J1 회전 시 베이스 기울기로 실제 손끝 높이가 drop_z_cm 대비 이 값보다 더 낮아지면 거부(cm)
+OCCUPIED_SHEET_RADIUS_CM: float = 4.5  # 같은 재질 물체가 색종이 중심에 이미 있다고 판단하는 반경(cm)
+ADJACENT_DROP_RADII_CM: Tuple[float, ...] = (6.8, 7.8, 8.6)  # 색종이 점유 시 인접 다중 놓기 반경 후보(cm)
+ADJACENT_DROP_MIN_CLEAR_CM: float = 3.0  # 인접 놓기 시 이웃 장애물 외곽과의 최소 여유 거리(cm)
+ADJACENT_MAX_PER_RADIUS: int = 3  # 인접 다중 놓기 각 반경별 상위 후보 탐색 개수
+WORKSPACE_ARC_CENTER_Y_CM: float = 4.8  # 작업 가능 반경 호 중심 Y 좌표(cm)
+PLACEMENT_CONSERVATIVE_MIN_J34_DEG: float = 1.2  # conservative 프로필 J3/J4 0° 경계 이탈(-0.3° 등) 방지 최소각(deg)
+WORKSPACE_ARC_RADIUS_CM: float = 23.5  # 작업 가능 반경 호 허용 반경(cm)
+DEFAULT_EXTRA_CARRY_HEIGHT_CM: float = 18.0  # 운반 중 이웃 회피를 위한 최상위 추가 통로 높이(cm)
+
+
+def gripper_open_deg(arm_cfg: Optional[Mapping[str, Any]] = None, *, profile: str = "conservative") -> float:
+    """집게 열림 각(도) = `arm_limits.json`의 `park_pose_deg[5]`. 키가 없거나 짧으면 40.0.
+
+    값이 프로필의 J6 한계 밖이면 조용히 자르지 않고 `ValueError`를 낸다(설정 오류를 실기 전에 드러내기 위함).
+    `arm_cfg`는 시험용 주입 인자이며, 생략하면 `configs/arm_limits.json`을 읽는다.
+    """
+    cfg = load_arm_limits() if arm_cfg is None else arm_cfg
+    park = cfg.get("park_pose_deg")
+    value = float(park[_J6]) if isinstance(park, (list, tuple)) and len(park) > _J6 else DEFAULT_GRIPPER_OPEN_DEG
+    lo, hi = (float(v) for v in get_arm_profile(profile)["limits"][_J6])
+    if not lo <= value <= hi:
+        raise ValueError(f"집게 열림 각 {value}°가 '{profile}' J6 한계 [{lo}, {hi}] 밖입니다.")
+    return value
+
+
+@dataclass(frozen=True)
+class DropPlan:
+    """5cm 색종이 놓기 경로 계획 결과."""
+
+    ok: bool
+    material: str
+    method: str  # "polar_j1" | "center_continuous_ik" | "none"
+    reason: str
+    target_xy_cm: Tuple[float, float]
+    drop_z_cm: float
+    carry_height_cm: float
+    waypoints_servo: Tuple[Tuple[float, ...], ...]  # (lift, carry_above, drop, retreat)
+    gripper_open_deg: float = DEFAULT_GRIPPER_OPEN_DEG  # 놓기·후퇴에 쓴 집게 열림 각
+    drop_open_servo: Tuple[float, ...] = ()  # drop 자세에서 J6만 열림 각으로 바꾼 자세(실패 시 빈 튜플)
+
+
+def _polar_j1_candidate(
+    grasp_servo: Sequence[float],
+    target_x_cm: float,
+    target_y_cm: float,
+    drop_z_cm: float,
+    center_margin_cm: float,
+) -> Optional[Tuple[float, ...]]:
+    """집은 자세의 J2~J6을 유지하고 J1만 돌린 뒤 실제 FK가 목표 중심·높이를 만족하는지 검증한다."""
+    j1_servo = base_angle(target_x_cm + float(TIP_CORR_CM[0]), target_y_cm + float(TIP_CORR_CM[1])) - float(OFFSETS_DEG[0])
+    cand = list(grasp_servo)
+    cand[0] = round(j1_servo, 3)
+    real = servo_to_real(cand)
+    tip_m, _, _ = tip_state(real)
+    act_x_cm = float(tip_m[0]) * 100.0
+    act_y_cm = float(tip_m[1]) * 100.0
+    act_z_cm = float(tip_m[2]) * 100.0
+    if math.hypot(act_x_cm - target_x_cm, act_y_cm - target_y_cm) > center_margin_cm:
+        return None
+    if act_z_cm < drop_z_cm - POLAR_TIP_Z_DROP_TOL_CM:
+        return None
+    return tuple(cand)
+
+
+def plan_center_drop(
+    material: str,
+    grasp_servo_deg: Sequence[float],
+    neighbors: Sequence[Obstacle] = (),
+    *,
+    profile: str = "conservative",
+    drop_above_grasp_tip_cm: Optional[float] = None,
+    open_deg: Optional[float] = None,
+    sheet_centers_cm: Optional[Mapping[str, Tuple[float, float]]] = None,
+) -> DropPlan:
+    """집은 물체를 5cm 색종이 중심으로 옮겨 놓는 경유점 계획을 생성한다.
+
+    `open_deg`를 생략하면 `gripper_open_deg()`(= `park_pose_deg[5]`, 기본 40.0)를 쓴다.
+    `sheet_centers_cm`를 주면 해당 좌표를 우선 사용하고, 생략하면 `load_sheets_5cm()`를 읽는다.
+    """
+    open_j6 = gripper_open_deg(profile=profile) if open_deg is None else float(open_deg)
+    cfg = load_sheets_5cm()
+    if sheet_centers_cm is not None:
+        if material not in sheet_centers_cm:
+            raise ValueError(f"알 수 없는 재질: {material}")
+        cx, cy = float(sheet_centers_cm[material][0]), float(sheet_centers_cm[material][1])
+    else:
+        if material not in cfg["bins"]:
+            raise ValueError(f"알 수 없는 재질: {material}")
+        bin_info = cfg["bins"][material]
+        cx, cy = float(bin_info["center_cm"][0]), float(bin_info["center_cm"][1])
+
+    real_grasp = servo_to_real(grasp_servo_deg)
+    grasp_tip_m, _, grasp_tilt = tip_state(real_grasp)
+    grasp_x_cm = float(grasp_tip_m[0]) * 100.0
+    grasp_y_cm = float(grasp_tip_m[1]) * 100.0
+    grasp_z_cm = float(grasp_tip_m[2]) * 100.0
+
+    above = float(cfg["drop_above_grasp_tip_cm"] if drop_above_grasp_tip_cm is None else drop_above_grasp_tip_cm)
+    drop_z_cm = max(1.0, round(grasp_z_cm + above, 2))
+    j5_deg = float(real_grasp[4])
+    j6_deg = float(grasp_servo_deg[5])
+
+    def _drop_floor_ok(q_closed: Sequence[float]) -> bool:
+        """닫힌 놓기 자세와 연 직후(open_j6) 자세 모두 서보 처짐 여유(`DROP_MIN_PAD_LOW_CM`) 이상인지 확인한다."""
+        q_open = tuple(q_closed[:5]) + (open_j6,)
+        for q_chk in (q_closed, q_open):
+            _, _, p_low = gripper_low_points_cm(servo_to_real(q_chk))
+            if p_low < DROP_MIN_PAD_LOW_CM:
+                return False
+        return True
+
+    offset = float(cfg.get("center_margin_cm", 0.5))
+    xy_candidates = [
+        (cx, cy),
+        (cx, cy - offset),
+        (cx, cy + offset),
+        (cx - offset, cy),
+        (cx + offset, cy),
+    ]
+
+    grasp_r = math.hypot(grasp_x_cm, grasp_y_cm)
+    target_r = math.hypot(cx, cy)
+
+    # 후보 놓기 자세 목록 구성: (method, xy, z_try, drop_servo)
+    drop_candidates: List[Tuple[str, Tuple[float, float], float, Tuple[float, ...]]] = []
+
+    # 같은 재질 물체가 이미 색종이 중심에 놓여 있으면 중심 후보 대신 인접 안전 구역(다중 놓기)을 우선 탐색
+    occupied_same_mat = any(
+        obs.name.startswith(f"{material}#") and math.hypot(obs.x_cm - cx, obs.y_cm - cy) <= OCCUPIED_SHEET_RADIUS_CM
+        for obs in neighbors
+    )
+
+    tilts = [float(t) for t in sorted(range(0, 85, 2), key=lambda t: abs(t - grasp_tilt))]
+    min_j34 = PLACEMENT_CONSERVATIVE_MIN_J34_DEG if profile == "conservative" else 0.0
+
+    if not occupied_same_mat:
+        if abs(grasp_r - target_r) <= POLAR_RADIUS_MATCH_TOL_CM:
+            polar_q = _polar_j1_candidate(grasp_servo_deg, cx, cy, drop_z_cm, offset)
+            if polar_q is not None and _drop_floor_ok(polar_q):
+                drop_candidates.append(("polar_j1", (cx, cy), drop_z_cm, polar_q))
+
+        for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
+            z_try = round(drop_z_cm + dz_drop, 2)
+            for px, py in xy_candidates:
+                sol = solve_continuous_pitch(
+                    px,
+                    py,
+                    z_try,
+                    profile=profile,
+                    preferred_mode="auto",
+                    j5_deg=j5_deg,
+                    gripper_deg=j6_deg,
+                    pitch_candidates=tilts,
+                    min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
+                    min_servo_j34_deg=min_j34,
+                    preferred_tilt_deg=grasp_tilt,
+                    also_check_open_deg=open_j6,
+                )
+                if sol is not None and _drop_floor_ok(sol.servo_deg):
+                    drop_candidates.append(("center_continuous_ik", (px, py), z_try, sol.servo_deg))
+                    break
+    else:
+        prof = get_arm_profile(profile)
+        reach_max = float(prof["reach_max_cm"])
+        adj_pts_selected: List[Tuple[float, float]] = []
+        for r_adj in ADJACENT_DROP_RADII_CM:
+            per_r: List[Tuple[float, float, float]] = []
+            for deg in range(0, 360, 30):
+                rad = math.radians(deg)
+                px = cx + r_adj * math.cos(rad)
+                py = cy + r_adj * math.sin(rad)
+                base_r = math.hypot(px, py)
+                arc_r = math.hypot(px, py - WORKSPACE_ARC_CENTER_Y_CM)
+                if not (9.5 <= base_r <= reach_max and arc_r <= WORKSPACE_ARC_RADIUS_CM and py >= 6.0):
+                    continue
+                if any(math.hypot(px - obs.x_cm, py - obs.y_cm) < (obs.radius_cm + ADJACENT_DROP_MIN_CLEAR_CM) for obs in neighbors):
+                    continue
+                per_r.append((math.hypot(px - cx, py - cy), round(px, 2), round(py, 2)))
+            per_r.sort(key=lambda t: t[0])
+            adj_pts_selected.extend((px, py) for _, px, py in per_r[:ADJACENT_MAX_PER_RADIUS])
+        for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
+            z_try = round(drop_z_cm + dz_drop, 2)
+            for px, py in adj_pts_selected:
+                sol = solve_continuous_pitch(
+                    px,
+                    py,
+                    z_try,
+                    profile=profile,
+                    preferred_mode="auto",
+                    j5_deg=j5_deg,
+                    gripper_deg=j6_deg,
+                    pitch_candidates=tilts,
+                    min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
+                    min_servo_j34_deg=min_j34,
+                    preferred_tilt_deg=grasp_tilt,
+                    also_check_open_deg=open_j6,
+                )
+                if sol is not None and _drop_floor_ok(sol.servo_deg):
+                    drop_candidates.append(("adjacent_occupied_sheet", (px, py), z_try, sol.servo_deg))
+
+    if not drop_candidates:
+        return DropPlan(False, material, "none", "놓기 IK 해 없음", (cx, cy), drop_z_cm, 0.0, (), open_j6)
+
+    carry_heights = [float(h) for h in cfg["carry_heights_cm"]]
+    if DEFAULT_EXTRA_CARRY_HEIGHT_CM not in carry_heights:
+        carry_heights.append(DEFAULT_EXTRA_CARRY_HEIGHT_CM)
+    last_err = "운반 경로 안전 검사 실패"
+    prof_reach_max = float(get_arm_profile(profile)["reach_max_cm"])
+
+    for method, (tx, ty), z_try, drop_q in drop_candidates:
+        for ch in carry_heights:
+            if ch <= z_try + 2.0:
+                continue
+            lift_sol = solve_continuous_pitch(
+                grasp_x_cm,
+                grasp_y_cm,
+                ch,
+                profile=profile,
+                preferred_mode="auto",
+                j5_deg=j5_deg,
+                gripper_deg=j6_deg,
+                min_servo_j34_deg=min_j34,
+                preferred_tilt_deg=grasp_tilt,
+            )
+            if lift_sol is None and grasp_r > 1e-6:
+                ux, uy = grasp_x_cm / grasp_r, grasp_y_cm / grasp_r
+                lift_r_cands = [
+                    r for r in (round(grasp_r + 1.5, 2), round(max(9.5, grasp_r - 1.5), 2), 14.0, 15.5, 17.0)
+                    if 9.5 <= r <= prof_reach_max
+                ]
+                for r_lift in lift_r_cands:
+                    if abs(r_lift - grasp_r) <= 0.4:
+                        continue
+                    lift_sol = solve_continuous_pitch(
+                        round(ux * r_lift, 2),
+                        round(uy * r_lift, 2),
+                        ch,
+                        profile=profile,
+                        preferred_mode="auto",
+                        j5_deg=j5_deg,
+                        gripper_deg=j6_deg,
+                        min_servo_j34_deg=min_j34,
+                        preferred_tilt_deg=grasp_tilt,
+                    )
+                    if lift_sol is not None:
+                        break
+            above_sol = solve_continuous_pitch(
+                tx,
+                ty,
+                ch,
+                profile=profile,
+                preferred_mode="auto",
+                j5_deg=j5_deg,
+                gripper_deg=j6_deg,
+                min_servo_j34_deg=min_j34,
+                preferred_tilt_deg=grasp_tilt,
+            )
+            if lift_sol is None or above_sol is None:
+                continue
+
+            # 열림 후 수직 후퇴 자세 (집게 열림 J6 = park_pose_deg[5])
+            retreat_q = tuple(above_sol.servo_deg[:5]) + (open_j6,)
+            drop_open_q = tuple(drop_q[:5]) + (open_j6,)
+
+            segs = [
+                (grasp_servo_deg, lift_sol.servo_deg),
+                (lift_sol.servo_deg, above_sol.servo_deg),
+                (above_sol.servo_deg, drop_q),
+                (drop_q, drop_open_q),  # 놓는 높이에서 집게 열기(손가락이 벌어지며 이웃·바닥 간섭 여부)
+                (drop_open_q, retreat_q),
+            ]
+            ok = True
+            for s0, s1 in segs:
+                rep = check_segment(s0, s1, neighbors=neighbors, steps=31, profile=profile)
+                if not rep.ok:
+                    ok = False
+                    last_err = rep.reason
+                    break
+            if ok:
+                return DropPlan(
+                    ok=True,
+                    material=material,
+                    method=method,
+                    reason="OK",
+                    target_xy_cm=(round(tx, 2), round(ty, 2)),
+                    drop_z_cm=round(z_try, 2),
+                    carry_height_cm=ch,
+                    waypoints_servo=(lift_sol.servo_deg, above_sol.servo_deg, tuple(drop_q), retreat_q),
+                    gripper_open_deg=open_j6,
+                    drop_open_servo=drop_open_q,
+                )
+
+    return DropPlan(False, material, "none", last_err, (cx, cy), drop_z_cm, 0.0, (), open_j6)

@@ -1,0 +1,23 @@
+{
+  "fast_path_check": true,
+  "fast_path_check_basis_ko": "파이 서버 경로 검사를 LKW_safety.check_fast 로(201표본 그대로, 판정·문구 동일, 먼 표본은 경계구 하한으로 생략). 맥 201표본 예 105→2.5ms(물체 0)·210→6ms(물체 3), 경로에 따라 다름. 동등성: members/LKW/LKW_srvfast_equiv.py. false 면 예전 LKW_safety.check.",
+  "arrive_fast": true,
+  "arrive_poll_s": 0.03,
+  "arrive_pair_s": 0.05,
+  "arrive_stable_deg": 0.2,
+  "arrive_j6_tol_deg": 1.0,
+  "arrive_basis_ko": "도착 판독: 명령 시간이 끝난 뒤부터 계속 읽어 J1~J5 가 요청 tol 안, J6 가 1.0° 안이고 0.05초 이상 떨어진 연속 두 판독이 0.2° 안이면 바로 반환. 그렇지 않으면 예전과 같게(명령 시간+0.3초 뒤 읽기, 0.15초 간격 두 판독 0.3° 안, 최대 12번). 근거: 12-05 실기 상태 기록(5Hz) 113개 명령에서 명령 시간 종료 0.1~0.2초 뒤 최종 자세와 0.5° 넘게 다른 판독 11.5%, 1.0° 넘게 3.8%. false 면 예전 그대로.",
+  "stage_light_max_deg": 10.0,
+  "stage_light_load_max": 30.0,
+  "stage_light_j6_open_max": 40.0,
+  "stage_light_basis_ko": "빈 집게(J6 시작·목표·명령 모두 이 값 이하, 쥠·감시 없음)이고 전체 경로 어깨 부하 모형 최댓값이 stage_light_load_max 이하인 이동만 분할 상한을 stage_light_max_deg 로. 기본 10.0 = 지금 동작(STAGE_MAX_DEG 10°). 키우지 않은 근거: 분할 이전 11-25·11-30 6축 첫 명령 1375건에서 열린 집게 무반응 22/376(5.9%), 쥔 집게 4/999(0.4%), 열린 집게·부하≤25 도 4/71, 열린 집게 Δ10~20° 3/19. 빈 집게·저부하가 덜 위험하다는 근거가 없다. 실기 측정 계획은 review_20261205/work_srvfast.md.",
+  "stream_chain": true,
+  "stream_pass_deg": 1.0,
+  "stream_via_tol_deg": 2.0,
+  "stream_basis_ko": "경유점 연쇄 /stream(2026-12-06 w-stream). 실행기(LKW_skills.place)가 맥에서 이웃·쥔 물체·안착 물체까지 검사한 놓기 관절열(올림→손목 회전→위→놓는 높이, 후퇴→빠른 확인/대기)을 한 요청으로 보낸다. 서버는 전체 계획 경로를 먼저 검사(201표본)하고, 경유점마다 직전 실측에서 10° 이하 단계로 나눠 단계마다 실측→명령 경로를 다시 검사, J1~J5 가 경유점의 stream_pass_deg 안에 들면 멈추지 않고 다음 구간을 보낸다. 마지막 점만 /joints 와 같은 정착·도착 보정. 명령 시간+0.3초 안에 못 들면 멈춘 자세가 stream_via_tol_deg(=실행기 중간 도착 허용 PLACE_TRAVEL_TOL 2.0°) 안일 때만 이어 가고 밖이면 '경유 중단'(실행기가 그 실측에서 한 점씩). 맥 실행기는 꺾이는 곳마다 경유점 stream_via_tol_deg 앞에서 다음 점으로 가는 지름길을 같은 검사로 본 뒤에만 연쇄에 넣는다. 실기 미확인. false 면 서버가 /stream 을 거부하고 실행기는 예전처럼 한 점씩(맥은 LKW_STREAM=0 으로도 끔).",
+  "stage_policy": "risk",
+  "stage_risk_j6_open_max": 40.0,
+  "stage_risk_empty_min_deg": 10.0,
+  "stage_risk_held_min_deg": 180.0,
+  "stage_policy_basis_ko": "분할 정책(2026-12-06 w-stream, 사용자 승인). risk = 무반응이 났던 조건만 10° 단계로 나누고 나머지는 한 번에. 근거(분할 전 11-25·11-30 /joints 첫 6축 명령 1,373건, 첫 판독 무반응=서버 재전송 표시, J6 단독 제외, LKW_stage_policy.py table): 빈·열린 집게(J6≤40) 50/375(13.3%; Δ10~20° 5/19, 20~40° 15/178, ≥40° 30/173, 부하 ≤25 13/70 — 크기·부하로 안 갈림) → 10° 넘으면 분할. 쥔·닫힌 집게 9/998(0.9%; Δ20° 이상 0/556, 10~20° 2/88, <10° 7/354 는 원래 분할 안 됨) → 분할 안 함(stage_risk_held_min_deg 180). 한 번에 보낸 이동이 무반응이면 본 루프 재전송(허용 시)·회수 사다리(≤5° 조각 → 단일 서보 쓰기)가 그대로 돈다. 되돌리기: stage_policy 를 \"all\"(12-05 동작: 10° 넘는 이동 전부 분할)로 바꾸고 pi_serve 다시 시작. 실기 미확인."
+}

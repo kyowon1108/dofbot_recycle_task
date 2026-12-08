@@ -1,0 +1,687 @@
+"""Toss 스타일 3D 디지털 트윈·모니터링 대시보드 HTTP 서버 (로컬 + Tailscale 동시 지원).
+
+엔드포인트 (모두 읽기 전용 GET):
+  - /                              정적 웹 UI (index.html)
+  - /favicon.ico                   204 No Content (콘솔 404 방지)
+  - /static/<file>                 CSS / JS / vendor Three.js 정적 자산
+  - /assets/body/<file>            DOFBOT 3D 몸통 OBJ 메시
+  - /assets/gripper/<file>         JYH 그리퍼 STL 메시
+  - /api/status                    카메라·보정·로봇·현황Task·모델·실험 통합 JSON
+  - /api/twin/scene                3D 씬 구성 + 12-07 리본 SVG 오버레이 투영 JSON
+  - /api/twin/pose                 실시간(또는 대기 자세 폴백) 3D 로봇 링크/그리퍼 기하 JSON
+  - /api/twin/vision               실시간 YOLO 검출 · 3D 좌표 · 모델 판단 미리보기 JSON
+  - /api/twin/preview              무구동 연속-피치 IK 경로 미리보기 JSON
+  - /api/experiment/<name>         실험 README.md 원문 JSON
+  - /api/calib/overlay.jpg         리본 카메라 재보정 검증 오버레이 JPEG
+  - /api/cam/<name>/stream.mjpg    Pi 5558 MJPEG 스트림 프록시
+  - /api/cam/<name>/frame.jpg      Pi 5558 단건 JPEG 프록시
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import mimetypes
+import re
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
+
+import numpy as np
+
+from ..config import PACKAGE_ROOT, load_arm_limits, load_sheets_5cm
+from ..grasp_strategy import select_grasp_strategy
+from ..kinematics import base_angle as _base_angle, servo_to_real, tip_state
+from ..latent_classifier import build_latent_classifier, latent_detector_kwargs, resolve_latent_mode
+from ..live_detector import LiveRibbonDetector
+from ..orchestrator import (
+    ADJACENT_PLACED_SKIP_RADIUS_CM,
+    PlanError,
+    RepositionRequired,
+    finger_gap_cm,
+    load_orchestrator_settings,
+    plan_pick_with_fallback,
+    select_candidates as _select_candidates,
+)
+from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
+from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
+from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+_BODY_RE = re.compile(r"^body_(base_link|link[1-5])_(black|brass|dark|green|silver|white)\.obj$")
+_GRIPPER_RE = re.compile(r"^(arm_link5|[lr]link[1-3])\.STL$")
+
+# 대시보드 비전 오버레이·전략 미리보기 전역 상수
+DASHBOARD_VISION_TTL_S: float = 1.2  # 비전 추론 결과 캐시 유지 시간(s)
+DASHBOARD_ADJACENT_SKIP_RADIUS_CM: float = 9.2  # 이미 정렬 완료된 색종이 인접 물체 제외 반경(cm)
+JAW_HALF_SPAN_PREVIEW_CM: float = 2.2  # 오버레이 파지 축 양끝 점 표시 반경(cm)
+PRIMITIVE_KO_LABELS: Dict[str, str] = {
+    "rim_pinch": "림 집기",
+    "taper_body_enclose": "몸통 집기",
+    "inverted_body_enclose": "뒤집힌 컵 몸통",
+    "reposition": "사전 재배치",
+    "center_enclose": "중앙",
+}  # 파지 전략 한글 표시 매핑
+
+
+class DashboardHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address,
+        *,
+        cam_base_url: str = "http://169.254.10.10:5558",
+        robot_base_url: str = "http://127.0.0.1:5560",
+        listen_port: int = 8795,
+        enable_vision: bool = True,
+    ):
+        self.cam_base_url = cam_base_url
+        self.robot_base_url = robot_base_url
+        self.listen_port = listen_port
+        self.enable_vision = enable_vision
+        self._vision_lock = threading.Lock()
+        self._vision_cache: Optional[Dict[str, Any]] = None
+        self._vision_ts: float = 0.0
+        self._detector: Optional[LiveRibbonDetector] = None
+        self.vision_ttl_s: float = DASHBOARD_VISION_TTL_S
+        super().__init__(server_address, DashboardHandler)
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        # 고빈도 폴링 로그 억제
+        return
+
+    def _send_json(self, payload: object, status: int = 200) -> None:
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        try:
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _send_file(self, base_dir: Path, rel_path: str, *, content_type: Optional[str] = None, cache: str = "no-cache") -> None:
+        safe = rel_path.lstrip("/")
+        if ".." in safe or safe.startswith("._"):
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
+        target = (base_dir / safe).resolve()
+        if not target.is_relative_to(base_dir.resolve()) or not target.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        ctype = content_type
+        if ctype is None:
+            ctype, _ = mimetypes.guess_type(str(target))
+            if target.suffix == ".css":
+                ctype = "text/css; charset=utf-8"
+            elif target.suffix in (".js", ".mjs"):
+                ctype = "application/javascript; charset=utf-8"
+            elif target.suffix == ".html":
+                ctype = "text/html; charset=utf-8"
+        data = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype or "application/octet-stream")
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _current_pose_payload(self, srv: DashboardHTTPServer) -> Dict[str, Any]:
+        robot = fetch_robot_state(srv.robot_base_url)
+        actual = robot.get("actual_deg")
+        live = bool(
+            robot.get("online")
+            and isinstance(actual, list)
+            and len(actual) >= 6
+            and all(v is not None for v in actual[:6])
+        )
+        if live:
+            q = [float(v) for v in actual[:6]]
+        else:
+            q = [float(v) for v in load_arm_limits()["park_pose_deg"]]
+        geo = compute_robot_geometry(q)
+        return {
+            "ok": True,
+            "live": live,
+            "busy": bool(robot.get("busy", False)),
+            "stop_reason": robot.get("stop_reason"),
+            "geometry": geo,
+        }
+
+    @staticmethod
+    def _read_live_run_state() -> Optional[Dict[str, Any]]:
+        run_path = PACKAGE_ROOT / "experiments" / "live_run_state.json"
+        if not run_path.is_file():
+            return None
+        try:
+            data = json.loads(run_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if isinstance(data, dict):
+            updated = data.get("updated_at_epoch")
+            if isinstance(updated, (int, float)):
+                data["age_s"] = round(max(0.0, time.time() - float(updated)), 1)
+            return data
+        return None
+
+    def _vision_payload(self, srv: DashboardHTTPServer, *, force: bool = False) -> Dict[str, Any]:
+        run_state = self._read_live_run_state()
+        with srv._vision_lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and srv._vision_cache is not None
+                and (now_mono - srv._vision_ts) < srv.vision_ttl_s
+            ):
+                cached = dict(srv._vision_cache)
+                cached["run_state"] = run_state
+                cached["cached"] = True
+                return cached
+
+            if not srv.enable_vision:
+                return {
+                    "ok": False,
+                    "live": False,
+                    "cached": False,
+                    "updated_at": time.strftime("%H:%M:%S"),
+                    "objects": [],
+                    "decision": None,
+                    "run_state": run_state,
+                    "reason": "vision_disabled",
+                }
+
+            try:
+                if srv._detector is None:
+                    # 실기(run_real_round.py)와 같은 팩토리·설정(configs/vision.json latent.mode)으로 분류기를 연결한다.
+                    latent_mode = resolve_latent_mode()
+                    latent_clf = build_latent_classifier(mode=latent_mode)
+                    srv._detector = LiveRibbonDetector(
+                        **latent_detector_kwargs(LiveRibbonDetector, latent_clf, latent_mode)
+                    )
+                frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
+                batch = srv._detector.detect_frame(frame)
+                bins = load_sheets_5cm().get("bins", {})
+                orch_settings = load_orchestrator_settings("conservative")
+                orch_materials = orch_settings.materials
+                open_gap_cm = round(float(finger_gap_cm(40.0)), 2)
+                start_q = list(orch_settings.park_pose_deg)
+
+                objects_out: List[Dict[str, Any]] = []
+                for obj in batch.objects:
+                    box = batch.boxes_px.get(obj.track_id)
+                    box_list = [int(v) for v in box] if box is not None else []
+                    poly_px = batch.masks_px.get(obj.track_id, [])
+                    footprint_cm = batch.footprints_cm.get(obj.track_id, [])
+                    grasp_axis_px = batch.grasp_axes_px.get(obj.track_id, [])
+                    obj_overlaps = batch.overlaps.get(obj.track_id, [])
+                    if poly_px:
+                        center_px = [
+                            round(sum(p[0] for p in poly_px) / len(poly_px), 1),
+                            round(sum(p[1] for p in poly_px) / len(poly_px), 1),
+                        ]
+                    elif len(box_list) == 4:
+                        center_px = [
+                            round((box_list[0] + box_list[2]) / 2.0, 1),
+                            round((box_list[1] + box_list[3]) / 2.0, 1),
+                        ]
+                    else:
+                        center_px = []
+
+                    sheet_info = bins.get(obj.material)
+                    sheet_center = (
+                        [round(float(sheet_info["center_cm"][0]), 2), round(float(sheet_info["center_cm"][1]), 2)]
+                        if sheet_info
+                        else None
+                    )
+                    dist_sheet = (
+                        round(math.hypot(obj.x_cm - sheet_center[0], obj.y_cm - sheet_center[1]), 2)
+                        if sheet_center is not None
+                        else None
+                    )
+
+                    occupied_mat: Optional[str] = None
+                    for mat_k, s_info in bins.items():
+                        bx, by = float(s_info["center_cm"][0]), float(s_info["center_cm"][1])
+                        sw, sh = [float(v) for v in (s_info.get("size_cm") or [5.0, 5.0])]
+                        if abs(obj.x_cm - bx) <= sw * 0.5 + 1.0 and abs(obj.y_cm - by) <= sh * 0.5 + 1.0:
+                            occupied_mat = mat_k
+                            break
+
+                    on_target_sheet = occupied_mat == obj.material
+                    on_wrong_sheet = occupied_mat if (occupied_mat is not None and occupied_mat != obj.material) else None
+                    cup_obs = batch.cup_observations.get(obj.track_id)
+                    spec = select_grasp_strategy(
+                        obj,
+                        open_gap_cm=open_gap_cm,
+                        material_cfg=orch_materials.get(obj.material),
+                        profile="conservative",
+                        footprint_cm=footprint_cm,
+                        allow_rim_pinch=True,
+                        cup_obs=cup_obs,
+                    )
+                    width_ok = spec is not None
+                    grasp_primitive = spec.grasp_primitive if spec is not None else "too_wide"
+                    gx, gy = spec.target_xy_cm if spec is not None else (obj.x_cm, obj.y_cm)
+                    rec_j5 = spec.recommended_j5_deg if spec is not None else float(orch_settings.default_j5_deg)
+                    proj_z = float(spec.pad_z_cm) if spec is not None else round(float(obj.height_cm) * 0.5, 2)
+
+                    ik_preview_obj: Optional[Dict[str, Any]] = None
+                    ik_ok = False
+                    ik_reason: Optional[str] = None
+                    ik_mode: Optional[str] = None
+                    shoulder_load: Optional[float] = None
+                    pick_z_cm = round(float(spec.pad_z_cm), 2) if spec is not None else round(max(1.2, float(obj.height_cm) * 0.42), 2)
+
+                    if not width_ok:
+                        ik_reason = f"폭 {obj.width_cm:.1f}cm > 열린 집게 {open_gap_cm:.1f}cm"
+                    elif obj.material in orch_settings.materials:
+                        try:
+                            plan = plan_pick_with_fallback(
+                                obj,
+                                batch.objects,
+                                start_q,
+                                orch_settings,
+                                allow_rim_pinch=True,
+                                allow_reposition=False,
+                                footprint_cm=footprint_cm,
+                                cup_obs=cup_obs,
+                            )
+                            grasp_sol = plan.grasp
+                            grasp_primitive = plan.strategy_primitive
+                            gx, gy = float(plan.grasp_tip_cm[0]), float(plan.grasp_tip_cm[1])
+                            rec_j5 = float(grasp_sol.real_deg[4])
+                            # 손끝 기준 z를 넣어 /api/twin/preview 및 3D 유령 팔과 정합시킨다.
+                            pick_z_cm = round(float(grasp_sol.tip_cm[2]), 2)
+                            proj_z = round(float(plan.grasp_pad_z_cm), 2)
+                            ik_ok = True
+                            ik_mode = grasp_sol.approach_class
+                            shoulder_load = grasp_sol.shoulder_load
+                            goal_q = list(grasp_sol.servo_deg)
+                            path_cm: List[List[float]] = []
+                            for alpha in np.linspace(0.0, 1.0, 25):
+                                q_interp = [s_v + float(alpha) * (g_v - s_v) for s_v, g_v in zip(start_q, goal_q)]
+                                tip_m, _, _ = tip_state(servo_to_real(q_interp))
+                                path_cm.append([round(float(v) * 100.0, 2) for v in tip_m])
+                            ik_preview_obj = {
+                                "path_ok": True,
+                                "profile": plan.profile or grasp_sol.profile,
+                                "approach_class": grasp_sol.approach_class,
+                                "tilt_from_vertical_deg": grasp_sol.tilt_from_vertical_deg,
+                                "shoulder_load": grasp_sol.shoulder_load,
+                                "body_low_cm": grasp_sol.body_low_cm,
+                                "pad_low_cm": grasp_sol.pad_low_cm,
+                                "tip_cm": list(grasp_sol.tip_cm),
+                                "servo_deg": goal_q,
+                                "geometry": compute_robot_geometry(goal_q),
+                                "path_cm": path_cm,
+                            }
+                        except (PlanError, RepositionRequired) as plan_exc:
+                            ik_ok = False
+                            ik_reason = str(plan_exc)
+                            ik_preview_obj = {"path_ok": False, "reason": ik_reason}
+                    else:
+                        ik_reason = f"분류 외 재질: {obj.material}"
+
+                    grasp_pt_px = srv._detector.robot_to_pixel_3d(
+                        np.array([[float(gx), float(gy), proj_z]], dtype=float)
+                    )[0]
+                    grasp_px = [round(float(grasp_pt_px[0]), 1), round(float(grasp_pt_px[1]), 1)]
+                    eff_yaw_deg = round((_base_angle(float(gx), float(gy)) - float(rec_j5)) % 180.0, 1)
+                    yaw_rad = math.radians(eff_yaw_deg)
+                    ux, uy = math.cos(yaw_rad), math.sin(yaw_rad)
+                    jaw_pts_cm = np.array(
+                        [
+                            [float(gx) - JAW_HALF_SPAN_PREVIEW_CM * ux, float(gy) - JAW_HALF_SPAN_PREVIEW_CM * uy, proj_z],
+                            [float(gx) + JAW_HALF_SPAN_PREVIEW_CM * ux, float(gy) + JAW_HALF_SPAN_PREVIEW_CM * uy, proj_z],
+                        ],
+                        dtype=float,
+                    )
+                    jaw_proj = srv._detector.robot_to_pixel_3d(jaw_pts_cm)
+                    jaw_axis_px = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in jaw_proj]
+
+                    min_clearance = min((float(x["clearance_cm"]) for x in obj_overlaps), default=None)
+                    eff_posture = cup_obs.posture if (cup_obs is not None and cup_obs.is_cup_like) else obj.posture
+                    latent_res = getattr(batch, "latent_results", {}).get(obj.track_id)
+                    latent_out = (
+                        {
+                            "material": latent_res.material,
+                            "posture": latent_res.posture,
+                            "energy_target": latent_res.energy_target,
+                            "knn_sim": latent_res.knn_sim,
+                            "is_ood": latent_res.is_ood,
+                            "is_bg_fp": latent_res.is_bg_fp,
+                            "ood_reason": latent_res.ood_reason,
+                            "latency_ms": latent_res.latency_ms,
+                        }
+                        if latent_res is not None
+                        else None
+                    )
+                    objects_out.append(
+                        {
+                            "track_id": obj.track_id,
+                            "material": obj.material,
+                            "posture": eff_posture,
+                            "grasp_yaw_deg": eff_yaw_deg,
+                            "grasp_primitive": grasp_primitive,
+                            "grasp_xy_cm": [round(float(gx), 2), round(float(gy), 2)],
+                            "grasp_px": grasp_px,
+                            "jaw_axis_px": jaw_axis_px,
+                            "recommended_j5_deg": round(float(rec_j5), 1),
+                            "strategy_reason": spec.reason if spec is not None else None,
+                            "confidence": round(float(obj.confidence), 4),
+                            "x_cm": obj.x_cm,
+                            "y_cm": obj.y_cm,
+                            "pick_z_cm": pick_z_cm,
+                            "width_cm": obj.width_cm,
+                            "length_cm": obj.length_cm,
+                            "height_cm": obj.height_cm,
+                            "width_ok": width_ok,
+                            "source": obj.source,
+                            "box_px": box_list,
+                            "mask_px": poly_px,
+                            "footprint_cm": footprint_cm,
+                            "grasp_axis_px": grasp_axis_px,
+                            "center_px": center_px,
+                            "overlaps": obj_overlaps,
+                            "min_clearance_cm": min_clearance,
+                            "sheet_center_cm": sheet_center,
+                            "dist_to_sheet_cm": dist_sheet,
+                            "on_target_sheet": on_target_sheet,
+                            "on_wrong_sheet": on_wrong_sheet,
+                            "ik_ok": ik_ok,
+                            "ik_mode": ik_mode,
+                            "shoulder_load": shoulder_load,
+                            "ik_reason": ik_reason,
+                            "ik_preview": ik_preview_obj,
+                            "latent": latent_out,
+                        }
+                    )
+
+                ordered_objs = _select_candidates(
+                    batch.objects,
+                    orch_settings,
+                    footprint_fn=lambda o: batch.footprints_cm.get(o.track_id),
+                )
+                ordered_ids = {o.track_id: idx for idx, o in enumerate(ordered_objs)}
+                occupied_own = {o["material"] for o in objects_out if o["on_target_sheet"]}
+                for o in objects_out:
+                    if (
+                        (not o["on_target_sheet"])
+                        and (o["on_wrong_sheet"] is None)
+                        and o["material"] in occupied_own
+                        and o["dist_to_sheet_cm"] is not None
+                        and float(o["dist_to_sheet_cm"]) <= DASHBOARD_ADJACENT_SKIP_RADIUS_CM
+                    ):
+                        o["on_target_sheet"] = True
+
+                candidates = [
+                    o
+                    for o in objects_out
+                    if (o["track_id"] in ordered_ids) and (not o["on_target_sheet"]) and o["material"] in ("paper", "vinyl", "plastic")
+                ]
+                decision: Optional[Dict[str, Any]] = None
+                if candidates:
+                    candidates.sort(
+                        key=lambda o: (
+                            0 if o["ik_ok"] else 1,
+                            ordered_ids.get(o["track_id"], 999),
+                        )
+                    )
+                    chosen = candidates[0]
+                    note_prefix = f"[{chosen['on_wrong_sheet']} 색종이 점유] " if chosen["on_wrong_sheet"] else ""
+                    prim_ko = PRIMITIVE_KO_LABELS.get(chosen["grasp_primitive"], "중앙")
+                    gxy = chosen["grasp_xy_cm"]
+                    decision = {
+                        "next_track_id": chosen["track_id"],
+                        "material": chosen["material"],
+                        "posture": chosen["posture"],
+                        "grasp_primitive": chosen["grasp_primitive"],
+                        "recommended_j5_deg": chosen["recommended_j5_deg"],
+                        "height_cm": chosen["height_cm"],
+                        "confidence": chosen["confidence"],
+                        "target_xy_cm": [gxy[0], gxy[1]],
+                        "pick_z_cm": chosen["pick_z_cm"],
+                        "sheet_center_cm": chosen["sheet_center_cm"],
+                        "ik_ok": chosen["ik_ok"],
+                        "ik_mode": chosen["ik_mode"],
+                        "shoulder_load": chosen["shoulder_load"],
+                        "reason": (
+                            f"{note_prefix}#{chosen['track_id']} {chosen['material']}({chosen['posture']} h={chosen['height_cm']:.1f}cm, {chosen['confidence'] * 100:.1f}%) "
+                            f"[{prim_ko} J5={chosen['recommended_j5_deg']:.0f}°] → ({gxy[0]:.1f}, {gxy[1]:.1f})cm "
+                            + (
+                                f"IK {chosen['ik_mode']} 통과 (부하 {chosen['shoulder_load']})"
+                                if chosen["ik_ok"]
+                                else f"제외 ({chosen['ik_reason']})"
+                            )
+                        ),
+                    }
+                elif objects_out:
+                    decision = {
+                        "next_track_id": None,
+                        "material": None,
+                        "ik_ok": False,
+                        "reason": "분류 대상(paper/vinyl/plastic) 미분류 물체가 없거나 모두 해당 색종이 위에 있습니다.",
+                    }
+                else:
+                    decision = {
+                        "next_track_id": None,
+                        "material": None,
+                        "ik_ok": False,
+                        "reason": "작업판 위에서 검출된 물체가 없습니다.",
+                    }
+
+                payload: Dict[str, Any] = {
+                    "ok": True,
+                    "live": True,
+                    "cached": False,
+                    "updated_at": time.strftime("%H:%M:%S"),
+                    "count": len(objects_out),
+                    "latent_enabled": bool(getattr(srv._detector, "latent_classifier", None) is not None),
+                    "latent_notes": list(getattr(batch, "latent_notes", ()) or ()),
+                    "objects": objects_out,
+                    "decision": decision,
+                    "run_state": run_state,
+                }
+                srv._vision_cache = dict(payload)
+                srv._vision_ts = time.monotonic()
+                return payload
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "live": False,
+                    "cached": False,
+                    "updated_at": time.strftime("%H:%M:%S"),
+                    "count": 0,
+                    "objects": [],
+                    "decision": None,
+                    "run_state": run_state,
+                    "reason": str(exc),
+                }
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        srv: DashboardHTTPServer = self.server  # type: ignore[assignment]
+
+        if path == "/" or path == "/index.html":
+            self._send_file(STATIC_DIR, "index.html")
+            return
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path.startswith("/static/"):
+            self._send_file(STATIC_DIR, path[len("/static/") :])
+            return
+        if path.startswith("/assets/body/"):
+            fname = path[len("/assets/body/") :]
+            if not _BODY_RE.match(fname):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(BODY_DIR, fname, content_type="text/plain; charset=utf-8", cache="public, max-age=3600")
+            return
+        if path.startswith("/assets/gripper/"):
+            fname = path[len("/assets/gripper/") :]
+            if not _GRIPPER_RE.match(fname):
+                self.send_error(HTTPStatus.NOT_FOUND)
+                return
+            self._send_file(GRIPPER_DIR, fname, content_type="application/octet-stream", cache="public, max-age=3600")
+            return
+        if path == "/api/twin/scene":
+            self._send_json(build_scene_config())
+            return
+        if path == "/api/twin/pose":
+            self._send_json(self._current_pose_payload(srv))
+            return
+        if path == "/api/twin/vision":
+            qs = parse_qs(parsed.query)
+            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(self._vision_payload(srv, force=force))
+            return
+        if path == "/api/twin/preview":
+            qs = parse_qs(parsed.query)
+            try:
+                x = float(qs.get("x", ["0"])[0])
+                y = float(qs.get("y", ["18"])[0])
+                z = float(qs.get("z", ["5"])[0])
+                j5 = float(qs.get("j5", ["90"])[0])
+                j6 = float(qs.get("j6", ["40"])[0])
+            except (TypeError, ValueError):
+                self._send_json({"path_ok": False, "reason": "좌표 파라미터가 올바르지 않습니다."}, status=400)
+                return
+            profile = qs.get("profile", ["extended_verified"])[0]
+            mode = qs.get("mode", ["auto"])[0]
+            pose_now = self._current_pose_payload(srv)
+            cur_q: List[float] = pose_now["geometry"]["servo_deg"]
+            self._send_json(
+                compute_ik_preview(
+                    x,
+                    y,
+                    z,
+                    profile=profile,
+                    mode=mode,
+                    j5_deg=j5,
+                    j6_deg=j6,
+                    current_servo_deg=cur_q,
+                )
+            )
+            return
+        if path == "/api/calib/overlay.jpg":
+            ov_path = PACKAGE_ROOT / "experiments" / "20261207_cam_recal" / "verify_overlay.jpg"
+            if not ov_path.is_file():
+                self._send_json({"error": "보정 오버레이 이미지가 아직 없습니다"}, status=404)
+                return
+            data = ov_path.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+        if path == "/api/status":
+            payload = collect_dashboard_status(
+                cam_base_url=srv.cam_base_url,
+                robot_base_url=srv.robot_base_url,
+                port=srv.listen_port,
+            )
+            self._send_json(payload)
+            return
+        if path.startswith("/api/experiment/"):
+            name = path[len("/api/experiment/") :].strip("/")
+            md = read_experiment_markdown(name)
+            if md is None:
+                self._send_json({"error": "실험 보고서를 찾을 수 없습니다"}, status=404)
+                return
+            self._send_json({"name": name, "markdown": md})
+            return
+        if path.startswith("/api/cam/"):
+            parts = path[len("/api/cam/") :].split("/")
+            if len(parts) == 2 and parts[0] in ALLOWED_CAMERAS:
+                cam_name, action = parts
+                if action == "frame.jpg":
+                    try:
+                        jpg, meta = fetch_frame_jpeg(srv.cam_base_url, cam_name)
+                    except Exception as exc:
+                        self._send_json({"error": f"카메라 프레임 오류: {exc}"}, status=502)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "no-store")
+                    for k, v in meta.items():
+                        if v:
+                            self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(jpg)))
+                    self.end_headers()
+                    self.wfile.write(jpg)
+                    return
+                if action == "stream.mjpg":
+                    try:
+                        ctype, chunks = stream_mjpeg(srv.cam_base_url, cam_name)
+                    except Exception as exc:
+                        self._send_json({"error": f"카메라 스트림 오류: {exc}"}, status=502)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    try:
+                        for chunk in chunks:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+        self.send_error(HTTPStatus.NOT_FOUND)
+
+
+def create_server(
+    host: str = "0.0.0.0",
+    port: int = 8795,
+    *,
+    cam_base_url: str = "http://169.254.10.10:5558",
+    robot_base_url: str = "http://127.0.0.1:5560",
+    enable_vision: bool = True,
+) -> DashboardHTTPServer:
+    return DashboardHTTPServer(
+        (host, int(port)),
+        cam_base_url=cam_base_url,
+        robot_base_url=robot_base_url,
+        listen_port=int(port),
+        enable_vision=enable_vision,
+    )
+
+
+def run_server(
+    host: str = "0.0.0.0",
+    port: int = 8795,
+    *,
+    cam_base_url: str = "http://169.254.10.10:5558",
+    robot_base_url: str = "http://127.0.0.1:5560",
+) -> None:
+    srv = create_server(host, port, cam_base_url=cam_base_url, robot_base_url=robot_base_url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()

@@ -1,0 +1,41 @@
+{
+  "_source": "wt/real/members/LKW/LKW_place_sheets.json (2026-12-07 실측 5x5cm 색종이) + 하이브리드 중심 판정 규칙",
+  "sheet_size_cm": [5.0, 5.0],
+  "placement_mode": "center_on_sheet",
+  "center_margin_cm": 0.5,
+  "detector_min_side_cm": 3.5,
+  "detector_max_side_cm": 8.0,
+  "_mode_basis": "5x5cm 색종이에서는 어떤 물체도 전체 발자국이 들어가지 않음(LKW_test_place 4건 실패). 과제 규정 '맞는 색종이로 옮겨 그리퍼를 놓으면 성공'에 맞춰 전 재질 중심 판정으로 통일.",
+  "bin_colors": {
+    "paper": "blue",
+    "vinyl": "green",
+    "plastic": "orange"
+  },
+  "bins": {
+    "paper": {
+      "center_cm": [-0.1, 23.4],
+      "size_cm": [5.0, 5.0],
+      "yaw_deg": 0.0,
+      "quick_view_deltas_deg": [[-20, 15, 0, 0, 0, 0], [-25, 8, 0, 0, 0, 0]]
+    },
+    "vinyl": {
+      "center_cm": [11.7, 10.9],
+      "size_cm": [5.0, 5.0],
+      "yaw_deg": 0.0,
+      "quick_view_deltas_deg": [[0, -15, 20, 20, 0, 0], [0, -8, 20, 20, 0, 0]]
+    },
+    "plastic": {
+      "center_cm": [-13.1, 7.7],
+      "size_cm": [5.0, 5.0],
+      "yaw_deg": 0.0,
+      "quick_view_deltas_deg": [[15, 15, 0, 0, 0, 0], [20, 15, 0, 0, 0, 0]]
+    }
+  },
+  "carry_heights_cm": [14.0, 16.0, 12.0, 10.0],
+  "drop_above_grasp_tip_cm": 0.5,
+  "edge_margin_cm": 0.3,
+  "obstacle_margin_cm": 0.5,
+  "min_drop_joint_margin_deg": 2.0,
+  "settle_s": 0.6,
+  "arrival_deg": 1.0
+}

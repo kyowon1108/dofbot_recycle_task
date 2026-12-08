@@ -1,0 +1,143 @@
+{
+  "updated_at": "18:03",
+  "tasks": [
+    {
+      "id": "bootstrap",
+      "title": "워크스페이스 · 규칙 매핑",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "dofbot_hybrid 8모듈, configs/*.json, YOLO v10 + SmolVLA base 배치 완료",
+      "updated_at": "16:25"
+    },
+    {
+      "id": "grip-diag",
+      "title": "집게(J6) 4조건 실기 진단",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "80회 대조: 30° 출발 무반응(3/20) 확정, 40°는 0x16·0x1D 모두 0/20 무반응",
+      "updated_at": "17:06"
+    },
+    {
+      "id": "cam-recal",
+      "title": "리본 카메라 + 5cm 색종이 재매핑",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "마커 9개 평균 1.45px + 빛 가림 실측 반영: plastic(-13.13, 8.34), vinyl(11.33, 10.94), paper(-0.1, 23.4)",
+      "updated_at": "17:37"
+    },
+    {
+      "id": "option3-data",
+      "title": "옵션 3 LeRobot 이중 빌드",
+      "status": "done",
+      "owner": "Claude (t7h)",
+      "summary": "full + grasp_only LeRobot v3.0 빌더 및 19/19 테스트 통과 (set_phase 연결 예정)",
+      "updated_at": "17:19"
+    },
+    {
+      "id": "dashboard",
+      "title": "3D DOFBOT 운영 콕핏",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "Three.js 3D CAD + 리본 실시간 SVG 오버레이 + 무구동 IK 미리보기 (:8795)",
+      "updated_at": "17:53"
+    },
+    {
+      "id": "vlm-upgrade",
+      "title": "Test 2 상위 VLM 벤치마크",
+      "status": "done",
+      "owner": "Codex (t7p)",
+      "summary": "Qwen2.5-VL-3B-Instruct 비닐 형태 재확인 도입: 9크롭 4/9 → 9/9 (플라스틱 3/3, ~734~823ms)",
+      "updated_at": "17:53"
+    },
+    {
+      "id": "hybrid-orch",
+      "title": "실기 1판 오케스트레이터",
+      "status": "done",
+      "owner": "Claude (t7w)",
+      "summary": "40/40 테스트 통과, dry-run 67.3초, 10Hz 격리 녹화 + 40° 열림 반영",
+      "updated_at": "17:57"
+    },
+    {
+      "id": "smolvla-mps",
+      "title": "SmolVLA M4 Pro MPS 검증",
+      "status": "done",
+      "owner": "Antigravity Subagent",
+      "summary": "MPS 실측(풀청크 410.7ms / 큐 21.7ms), transformers 5.24.1 호환 패치 2건",
+      "updated_at": "17:56"
+    },
+    {
+      "id": "arm-load-test",
+      "title": "토크 ON 어깨 부하 실측",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "부하 65.4→76.4 전 구간 통과(|ΔJ2|≤0.94°, Δz -0.81~-0.95cm), extended_verified 승격 + 40° 반영",
+      "updated_at": "17:40"
+    },
+    {
+      "id": "near-load-test",
+      "title": "초근거리 음수 관절 실기 검증",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "r=11→9.42cm(J3=-8.4~-16.9°) 전 구간 통과(|ΔJ3|≤0.36°, |Δxy|≤0.32cm)",
+      "updated_at": "18:05"
+    },
+    {
+      "id": "real-round",
+      "title": "실기 1판 Oracle 실행 + 녹화",
+      "status": "pending",
+      "owner": "Antigravity",
+      "summary": "5560 실기 연결·YOLO 검출기·run_real_round.py 준비 완료 (작업판 물체 배치 대기)",
+      "updated_at": "18:07"
+    }
+  ],
+  "models": [
+    {
+      "category": "비전 1차",
+      "name": "YOLO v10",
+      "model_id": "seg26m_v10_best.pt",
+      "role": "실시간 세그멘테이션 · 재질 탐지 (54.5 MB)",
+      "status": "ready",
+      "metric": "SHA-256 검증"
+    },
+    {
+      "category": "VLA 정책",
+      "name": "SmolVLA Base",
+      "model_id": "lerobot/smolvla_base",
+      "role": "전구간 · 국소 파지 파인튜닝 베이스 (872.4 MB)",
+      "status": "ready",
+      "metric": "로컬 가중치"
+    },
+    {
+      "category": "Test 2 VLM",
+      "name": "Qwen2.5-VL-3B",
+      "model_id": "Qwen/Qwen2.5-VL-3B-Instruct",
+      "role": "2단 미지 물체 재질 분류 (비닐 형태 재확인)",
+      "status": "ready",
+      "metric": "9/9 (734~823ms)"
+    },
+    {
+      "category": "메인 에이전트",
+      "name": "Antigravity",
+      "model_id": "Gemini 4 Neon",
+      "role": "전체 조율 · 카메라 보정 · 실기 안전 검증 · 대시보드",
+      "status": "active",
+      "metric": "오케스트레이터"
+    },
+    {
+      "category": "서브챗 (hc)",
+      "name": "Codex",
+      "model_id": "gpt-6.2-sol",
+      "role": "Test 2 VLM 업그레이드 · vision_bridge 벤치마크",
+      "status": "active",
+      "metric": "vlm-upgrade"
+    },
+    {
+      "category": "서브챗 (hc)",
+      "name": "Claude",
+      "model_id": "opus · effort high",
+      "role": "실기 1판 오케스트레이터 · collector set_phase 통합",
+      "status": "active",
+      "metric": "hybrid-orch"
+    }
+  ]
+}

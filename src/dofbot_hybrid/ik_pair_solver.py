@@ -1,0 +1,1090 @@
+"""집기 쌍 탐색·안전 평가·명령 조립기(`ik_pair_solver.py`).
+
+`stage_plan.py`에서 핵심 연속-피치 IK 쌍 탐색(탐욕 피치 / 공동 피치 Co-Solve /
+비닐 단축 정렬 비대칭-Z 핀치-스쿱 / 세운 물체 손바닥 여유 / 위 대기 / 림 삽입 / 구간 검사)을
+단일 책임 모듈로 분리한다. `stage_plan`에 대한 순환 참조가 없다.
+단위: cm·서보도. 실행 환경: Mac Python 3.12.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Set, Tuple
+
+from .config import get_arm_profile
+from .grasp_strategy import GraspTargetSpec, select_grasp_strategy
+from .kinematics import (
+    IKSolution,
+    NEAR_INWARD_TILT_MIN_DEG,
+    NEAR_RADIUS_CM,
+    body_pts_m,
+    fk_frames,
+    pad_mid_offset_cm,
+    solve_continuous_pitch,
+    solve_continuous_pitch_candidates,
+)
+from .live_detector import CupObservation
+from .orch_settings import (
+    CLOSE_COMP_MIDPOINT_MIN_DELTA_DEG,
+    CLOSE_TILT_TOL_DEG,
+    COMPRESSIBLE_MATERIALS,
+    CONSERVATIVE_MIN_J34_DEG,
+    GRASP_HIGH_LOAD_THRESH,
+    GRASP_MIN_PAD_LOW_HIGH_LOAD_CM,
+    GRASP_MIN_PAD_LOW_LOW_LOAD_CM,
+    GRASP_MIN_PAD_LOW_SOFT_CM,
+    GRASP_MIN_PAD_LOW_SOFT_HIGH_LOAD_CM,
+    MAX_IK_CANDIDATES_TO_CHECK,
+    MIN_RELOCATE_SHIFT_CM,
+    PAD_OFFSET_FALLBACK_CM,
+    PAD_OFFSET_PRIMARY_CM,
+    PREGRASP_MIN_TOP_CLEAR_CM,
+    PREGRASP_PAD_Z_EXTRA_CM,
+    VINYL_ALIGNED_CLOSE_OFFSETS_CM,
+    VINYL_ALIGNED_CLOSE_TILT_TOL_DEG,
+    VINYL_ALIGNED_MAX_CLOSED_TIP_Z_CM,
+    VINYL_ALIGNED_OPEN_OFFSETS_CM,
+    VINYL_ELONGATED_MIN_ASPECT,
+    OrchestratorSettings,
+    Servo,
+    close_angle_for_width,
+    finger_gap_cm,
+)
+from .placement import DropPlan, plan_center_drop
+from .plan_types import (
+    MoveStep,
+    PlanError,
+    RepositionRequired,
+    _check,
+    _droop_j34_for_load,
+    _plan_close_path,
+)
+from .safety import Obstacle, check_rim_insertion_path
+from .vision_bridge import DetectedObject
+
+__all__ = [
+    "_IKPair",
+    "_Chosen",
+    "_DIRECT_PRIMITIVES",
+    "_GraspSearch",
+    "_select_spec",
+    "_close_deg_for",
+    "_make_search",
+    "_closed_min_pad_low",
+    "_signed_tilt",
+    "_close_tilt_candidates",
+    "_vinyl_closed_pair",
+    "_collect_vinyl_aligned_pairs",
+    "_general_cost_key",
+    "_top_clear_low_z",
+    "_top_clear_violation",
+    "_general_pair",
+    "_later_tiers_cannot_rank",
+    "_collect_general_pairs",
+    "_solve_pregrasp",
+    "_plan_rim_insert",
+    "_check_pick_segments",
+    "_evaluate_candidate",
+    "_choose_candidate",
+    "_assemble_steps",
+]
+
+# IK 후보 쌍: (비용 키, 닫힌 패드 z, 열린 집기 자세, 중간 닫기 자세|None, 닫힌 보상 자세)
+_IKPair = Tuple[Tuple[Any, ...], float, IKSolution, Optional[Servo], IKSolution]
+# 선택 결과: (닫힌 손끝 z, 닫힌 자세, 위 대기, 림 진입 대기|None, 놓기 계획, 닫힘 서보, 열림 서보, 중간 닫기|None, 패드 z)
+_Chosen = Tuple[float, IKSolution, IKSolution, Optional[Servo], DropPlan, Servo, Servo, Optional[Servo], float]
+
+_DIRECT_PRIMITIVES: Tuple[str, ...] = (
+    "center_enclose",
+    "rim_pinch",
+    "taper_body_enclose",
+    "inverted_body_enclose",
+    "lying_bottom_enclose",
+    "external_override",
+)
+
+
+@dataclass
+class _GraspSearch:
+    """`plan_pick` 후보 탐색 공통 값. 파지 사양에서 한 번 계산하고, 탐색 중에는 `last_err`만 갱신한다."""
+
+    target: DetectedObject
+    settings: OrchestratorSettings
+    spec: GraspTargetSpec
+    others: Tuple[Obstacle, ...]
+    tx: float
+    ty: float
+    pad_z: float
+    open_deg: float
+    close_deg: float
+    j5_all: List[float]
+    soft_j5_groups: List[List[float]]
+    pad_tiers: Tuple[Tuple[float, ...], ...]
+    is_soft: bool
+    is_elongated_vinyl: bool
+    min_j34: float
+    min_low_pad: float
+    min_high_pad: float
+    open_pad_cap: float
+    close_pad_cap: float
+    allow_mid: bool
+    j6_mid: float
+    mid_pad_cap: float
+    n_aligned_cnt: int
+    aligned_j5_set: Set[float]
+    last_err: str
+    regrasp_from_grasp: bool = False
+    max_closed_tip_z: Optional[float] = None
+    regrasp_ref_j5: Optional[float] = None
+    use_cosolve: bool = False
+
+    @property
+    def profile(self) -> str:
+        return self.settings.profile
+
+    def closed_tip_too_high(self, closed_cand: IKSolution) -> bool:
+        return self.max_closed_tip_z is not None and float(closed_cand.tip_cm[2]) > self.max_closed_tip_z
+
+
+def _select_spec(
+    target: DetectedObject,
+    settings: OrchestratorSettings,
+    *,
+    footprint_cm: Optional[Sequence[Sequence[float]]],
+    rim_hint_xy_cm: Optional[Sequence[float]],
+    allow_rim_pinch: bool,
+    allow_reposition: bool,
+    cup_obs: Optional[CupObservation],
+    strategy_override: Optional[Mapping[str, Any]],
+    exclude_primitives: Sequence[str] = (),
+    select_strategy_fn: Callable[..., Optional[GraspTargetSpec]] = select_grasp_strategy,
+) -> GraspTargetSpec:
+    """3-1: 파지 사양(목표 좌표·패드 z·닫기 폭·J5 후보·프리미티브)을 고른다. 직접 집을 수 없으면 예외."""
+    open_gap = finger_gap_cm(settings.open_deg)
+    spec = select_strategy_fn(
+        target,
+        open_gap_cm=open_gap,
+        material_cfg=settings.materials[target.material],
+        profile=settings.profile,
+        default_j5_deg=float(settings.default_j5_deg),
+        footprint_cm=footprint_cm,
+        rim_hint_xy_cm=rim_hint_xy_cm,
+        allow_rim_pinch=allow_rim_pinch,
+        allow_reposition=allow_reposition,
+        cup_obs=cup_obs,
+        strategy_override=strategy_override,
+        exclude_primitives=tuple(exclude_primitives),
+    )
+    if spec is None:
+        narrow = min(float(target.width_cm), float(target.length_cm))
+        raise PlanError(f"물체 폭 {narrow:.1f}cm > 열린 집게 간격 {open_gap:.2f}cm")
+    if spec.grasp_primitive == "reposition":
+        raise RepositionRequired(spec, cup_obs=cup_obs)
+    if spec.grasp_primitive == "skip":
+        raise PlanError(f"전략 제외(skip): {spec.reason}")
+    return spec
+
+
+def _close_deg_for(spec: GraspTargetSpec, settings: OrchestratorSettings) -> float:
+    """3-2: 닫기 폭 → 닫힘 J6(소수 2자리), J6 관절 한계로 자른다. 열림 각+3° 이하면 PlanError."""
+    width = spec.close_width_cm
+    try:
+        close_deg = round(close_angle_for_width(width, settings.close_width_ratio), 2)
+    except ValueError as exc:
+        raise PlanError(str(exc)) from exc
+    lo, hi = get_arm_profile(settings.profile)["limits"][5]
+    close_deg = min(max(close_deg, float(lo)), float(hi))
+    if close_deg <= settings.open_deg + 3.0:
+        raise PlanError(f"닫힘 각 {close_deg}°가 열림 각 {settings.open_deg}°와 거의 같음")
+    return close_deg
+
+
+def _make_search(
+    target: DetectedObject,
+    settings: OrchestratorSettings,
+    spec: GraspTargetSpec,
+    others: Tuple[Obstacle, ...],
+    target_xy: Tuple[float, float],
+    close_deg: float,
+    *,
+    regrasp_ref_j5: Optional[float] = None,
+) -> _GraspSearch:
+    """3-3: 후보 탐색 공통 값을 계산한다."""
+    mat = target.material
+    profile = settings.profile
+    open_deg = settings.open_deg
+    pad_z = spec.pad_z_cm
+    j5_all = list(spec.j5_candidates)
+    if spec.strict_j5:
+        j5_groups = [j5_all]
+    else:
+        split_idx = max(1, min(len(j5_all), int(spec.n_aligned_j5))) if spec.n_aligned_j5 > 0 else len(j5_all)
+        j5_groups = [j5_all[:split_idx]] + ([j5_all[split_idx:]] if split_idx < len(j5_all) else [])
+
+    is_soft = mat in COMPRESSIBLE_MATERIALS
+    soft_j5_groups = [j5_all] if is_soft else j5_groups
+    pad_tiers = (
+        (PAD_OFFSET_PRIMARY_CM, PAD_OFFSET_FALLBACK_CM)
+        if float(settings.pad_mid_from_tip_cm) > 0.0
+        else ((0.0,),)
+    )
+    min_j34 = CONSERVATIVE_MIN_J34_DEG if profile == "conservative" else 0.0
+    min_low_pad = GRASP_MIN_PAD_LOW_SOFT_CM if is_soft else GRASP_MIN_PAD_LOW_LOW_LOAD_CM
+    min_high_pad = GRASP_MIN_PAD_LOW_SOFT_HIGH_LOAD_CM if is_soft else GRASP_MIN_PAD_LOW_HIGH_LOAD_CM
+    open_pad_cap = pad_mid_offset_cm(open_deg, float(settings.pad_mid_from_tip_cm))
+    close_pad_cap = pad_mid_offset_cm(close_deg, float(settings.pad_mid_from_tip_cm))
+    allow_mid = (close_deg - open_deg) > CLOSE_COMP_MIDPOINT_MIN_DELTA_DEG
+    j6_mid = round(0.5 * (open_deg + close_deg), 2)
+    mid_pad_cap = pad_mid_offset_cm(j6_mid, float(settings.pad_mid_from_tip_cm))
+    if regrasp_ref_j5 is not None and spec.n_aligned_j5 <= 0:
+        n_aligned_cnt = 0
+        aligned_j5_set: Set[float] = set()
+    else:
+        n_aligned_cnt = max(1, int(spec.n_aligned_j5)) if spec.n_aligned_j5 > 0 else len(j5_all)
+        aligned_j5_set = {round(float(v), 2) for v in j5_all[:n_aligned_cnt]}
+    last_err = (
+        f"집기 IK 해 없음 (패드 z {pad_z:.2f}cm부터 +{settings.grasp_z_raise_steps_cm[-1]}cm까지, "
+        f"pad_low>={min_low_pad:.2f}cm)"
+    )
+    narrow_obj = min(float(target.width_cm), float(target.length_cm))
+    long_obj = max(float(target.width_cm), float(target.length_cm))
+    is_elongated_vinyl = (mat == "vinyl") and (long_obj / max(narrow_obj, 0.1) >= VINYL_ELONGATED_MIN_ASPECT)
+    return _GraspSearch(
+        target=target, settings=settings, spec=spec, others=others, tx=target_xy[0], ty=target_xy[1],
+        pad_z=pad_z, open_deg=open_deg, close_deg=close_deg, j5_all=j5_all, soft_j5_groups=soft_j5_groups,
+        pad_tiers=pad_tiers, is_soft=is_soft, is_elongated_vinyl=is_elongated_vinyl, min_j34=min_j34,
+        min_low_pad=min_low_pad, min_high_pad=min_high_pad, open_pad_cap=open_pad_cap, close_pad_cap=close_pad_cap,
+        allow_mid=allow_mid, j6_mid=j6_mid, mid_pad_cap=mid_pad_cap, n_aligned_cnt=n_aligned_cnt,
+        aligned_j5_set=aligned_j5_set, last_err=last_err, regrasp_ref_j5=regrasp_ref_j5,
+    )
+
+
+def _closed_min_pad_low(s: _GraspSearch, closed_cand: IKSolution) -> float:
+    """닫힌 자세의 손끝 최저 여유 하한: 고부하(어깨 부하 >= GRASP_HIGH_LOAD_THRESH)면 처짐을 감안해 더 높인다."""
+    return s.min_high_pad if closed_cand.shoulder_load >= GRASP_HIGH_LOAD_THRESH else s.min_low_pad
+
+
+def _signed_tilt(cand: IKSolution) -> float:
+    """방사 방향 부호 있는 실제 기울기(deg). 레거시/목업 객체에서 0이면 절댓값 각도로 폴백한다."""
+    if cand.signed_tilt_deg == 0.0 and cand.tilt_from_vertical_deg > 0.0:
+        return float(cand.signed_tilt_deg if False else cand.tilt_from_vertical_deg)
+    return float(cand.signed_tilt_deg)
+
+
+def _close_tilt_candidates(
+    open_cand: IKSolution,
+    tol_deg: Sequence[float],
+    radius_cm: float,
+) -> List[float]:
+    """열린 접근 기울기 기준 닫힘 보상 피치 후보 목록(근거리 안쪽 기울기 부호 보존)."""
+    s_open = _signed_tilt(open_cand)
+    t_open = round(s_open)
+    if s_open < 0.0 or radius_cm < NEAR_RADIUS_CM:
+        tols = VINYL_ALIGNED_CLOSE_TILT_TOL_DEG if s_open < 0.0 else tol_deg
+        lo = float(NEAR_INWARD_TILT_MIN_DEG)
+        seen: Set[float] = set()
+        out: List[float] = []
+        for dt in tols:
+            val = max(lo, float(t_open + dt))
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+        return out
+    return [max(0.0, t_open + dt) for dt in tol_deg]
+
+
+def _vinyl_closed_pair(
+    s: _GraspSearch,
+    j5_deg: float,
+    open_cand: IKSolution,
+    open_off: float,
+    *,
+    open_pad_z: Optional[float] = None,
+    close_pad_z: Optional[float] = None,
+    close_offsets: Sequence[float] = VINYL_ALIGNED_CLOSE_OFFSETS_CM,
+    allow_smaller_close_off: bool = False,
+    preferred_mode: str = "vertical",
+    plan_close_fn: Callable[..., Optional[Servo]] = _plan_close_path,
+) -> Optional[_IKPair]:
+    """3-4a 안쪽: 열린 자세 1개에 대해 닫힘 오프셋을 차례로 풀어 처음 통과한 비대칭 스쿱 쌍(비용 키 -1, 최우선)을 돌려준다."""
+    open_pz = s.pad_z if open_pad_z is None else float(open_pad_z)
+    close_pz = s.pad_z if close_pad_z is None else float(close_pad_z)
+    mid_pz = 0.5 * (open_pz + close_pz)
+    max_tip_z = float(getattr(s.settings, "vinyl_aligned_max_closed_tip_z_cm", VINYL_ALIGNED_MAX_CLOSED_TIP_Z_CM))
+    t_open_signed = _signed_tilt(open_cand)
+    close_tilts = _close_tilt_candidates(
+        open_cand, VINYL_ALIGNED_CLOSE_TILT_TOL_DEG, math.hypot(s.tx, s.ty)
+    )
+    for close_off_raw in close_offsets:
+        close_off = min(float(close_off_raw), s.close_pad_cap)
+        if not allow_smaller_close_off and close_off < open_off - 1e-6:
+            continue
+        closed_cand = solve_continuous_pitch(
+            s.tx,
+            s.ty,
+            close_pz,
+            profile=s.profile,
+            preferred_mode=preferred_mode,
+            j5_deg=j5_deg,
+            gripper_deg=s.close_deg,
+            pitch_candidates=close_tilts,
+            pad_offset_cm=close_off,
+            min_pad_low_cm=s.min_low_pad,
+            min_servo_j34_deg=s.min_j34,
+            preferred_tilt_deg=t_open_signed,
+        )
+        if closed_cand is None:
+            continue
+        min_closed_pad_low = _closed_min_pad_low(s, closed_cand)
+        if (
+            closed_cand.pad_low_cm < min_closed_pad_low
+            or float(closed_cand.tip_cm[2]) > max_tip_z
+            or s.closed_tip_too_high(closed_cand)
+        ):
+            continue
+        mid_off_v = min(0.5 * (open_off + close_off), s.mid_pad_cap)
+        dj34_v = _droop_j34_for_load(s.settings, open_cand.shoulder_load)
+        try:
+            mid_q_c = plan_close_fn(
+                tuple(open_cand.servo_deg),
+                tuple(closed_cand.servo_deg),
+                s.others,
+                s.profile,
+                (
+                    lambda: solve_continuous_pitch(
+                        s.tx,
+                        s.ty,
+                        mid_pz,
+                        profile=s.profile,
+                        preferred_mode=preferred_mode,
+                        j5_deg=j5_deg,
+                        gripper_deg=s.j6_mid,
+                        pitch_candidates=close_tilts,
+                        pad_offset_cm=mid_off_v,
+                        min_pad_low_cm=min_closed_pad_low,
+                        min_servo_j34_deg=s.min_j34,
+                        preferred_tilt_deg=t_open_signed,
+                    )
+                )
+                if s.allow_mid
+                else None,
+                s.settings.j2_gravity_droop_deg,
+                droop_j34_deg=dj34_v,
+            )
+        except PlanError as exc:
+            s.last_err = str(exc)
+            continue
+        cost_key_v: Tuple[Any, ...] = (
+            -1,
+            0.0,
+            0,
+            round(float(closed_cand.tip_cm[2]), 3),
+            float(closed_cand.shoulder_load),
+        )
+        return (cost_key_v, close_pz, open_cand, mid_q_c, closed_cand)
+    return None
+
+
+def _collect_vinyl_aligned_pairs(
+    s: _GraspSearch,
+    ik_pairs: List[_IKPair],
+    *,
+    plan_close_fn: Callable[..., Optional[Servo]] = _plan_close_path,
+) -> None:
+    """3-4a: 길쭉한 비닐은 단축 정렬 J5마다 수직 스쿱 → 실패 시 비대칭-Z 핀치-스쿱(open_pz > close_pz)을 수집한다."""
+    asym_cfg = dict(getattr(s.settings, "vinyl_aligned_asym_z", {}) or {})
+    asym_enabled = bool(asym_cfg.get("enabled", True))
+    open_pzs = [float(v) for v in asym_cfg.get("open_pad_z_cm", (2.2, 2.5, 2.8, 3.0))]
+    close_pzs = [float(v) for v in asym_cfg.get("close_pad_z_cm", (1.2, 1.3, 1.4, 1.5))]
+    asym_open_offs = [float(v) for v in asym_cfg.get("open_pad_offsets_cm", (0.35, 0.2, 0.0))]
+    asym_close_offs = [float(v) for v in asym_cfg.get("close_pad_offsets_cm", (0.75, 0.55, 0.35, 0.0))]
+
+    for j5_deg in s.j5_all[: s.n_aligned_cnt]:
+        found_j5 = False
+        # 1) 동일 pad_z (dz=0.0 -> 0.2) 스쿱
+        for dz_v in (0.0, 0.2):
+            pz_v = s.pad_z + dz_v
+            for open_off_raw in VINYL_ALIGNED_OPEN_OFFSETS_CM:
+                open_off = min(float(open_off_raw), s.open_pad_cap)
+                open_cand = solve_continuous_pitch(
+                    s.tx,
+                    s.ty,
+                    pz_v,
+                    profile=s.profile,
+                    preferred_mode="vertical",
+                    j5_deg=j5_deg,
+                    gripper_deg=s.open_deg,
+                    pitch_candidates=range(0, 65, 2),
+                    pad_offset_cm=open_off,
+                    min_pad_low_cm=s.min_low_pad,
+                    min_servo_j34_deg=s.min_j34,
+                )
+                if open_cand is None:
+                    continue
+                pair = _vinyl_closed_pair(
+                    s, j5_deg, open_cand, open_off,
+                    open_pad_z=pz_v, close_pad_z=pz_v, plan_close_fn=plan_close_fn,
+                )
+                if pair is not None:
+                    ik_pairs.append(pair)
+                    found_j5 = True
+                    break
+            if found_j5:
+                break
+        if found_j5 or not asym_enabled:
+            continue
+
+        # 2) 비대칭-Z 핀치-스쿱 (J5 크게 회전 시 열린 하단 손가락 처짐 회피 → 닫힘과 동시에 하강; vertical→auto 순서)
+        for pref_mode in ("vertical", "auto"):
+            pitch_cands = range(0, 65, 2) if pref_mode == "vertical" else None
+            for open_pz in open_pzs:
+                for open_off_raw in asym_open_offs:
+                    open_off = min(float(open_off_raw), s.open_pad_cap)
+                    open_cand = solve_continuous_pitch(
+                        s.tx,
+                        s.ty,
+                        open_pz,
+                        profile=s.profile,
+                        preferred_mode=pref_mode,
+                        j5_deg=j5_deg,
+                        gripper_deg=s.open_deg,
+                        pitch_candidates=pitch_cands,
+                        pad_offset_cm=open_off,
+                        min_pad_low_cm=s.min_low_pad,
+                        min_servo_j34_deg=s.min_j34,
+                    )
+                    if open_cand is None:
+                        continue
+                    for close_pz in close_pzs:
+                        if close_pz >= open_pz - 1e-6:
+                            continue
+                        pair = _vinyl_closed_pair(
+                            s,
+                            j5_deg,
+                            open_cand,
+                            open_off,
+                            open_pad_z=open_pz,
+                            close_pad_z=close_pz,
+                            close_offsets=asym_close_offs,
+                            allow_smaller_close_off=True,
+                            preferred_mode=pref_mode,
+                            plan_close_fn=plan_close_fn,
+                        )
+                        if pair is not None:
+                            ik_pairs.append(pair)
+                            found_j5 = True
+                            break
+                    if found_j5:
+                        break
+                if found_j5:
+                    break
+            if found_j5:
+                break
+
+
+def _general_cost_key(
+    s: _GraspSearch,
+    tier_idx: int,
+    dz: float,
+    j5_deg: float,
+    open_cand: IKSolution,
+    closed_cand: IKSolution,
+) -> Tuple[Any, ...]:
+    """일반 쌍 비용 키(작을수록 먼저).
+
+    길쭉한 비닐은 `tip_band` 직후 `is_aligned`를 `tier/dz`보다 먼저 두어 중립 J5=86° 역전을 막는다.
+    일반 압축성(비닐·종이)은 `tier → dz → 정렬 J5`, 그 외 강체는 `정렬 J5 → tier → dz`.
+    """
+    is_aligned = round(float(j5_deg), 2) in s.aligned_j5_set
+    target_tip_ref = max(0.35, s.pad_z - s.open_pad_cap)
+    tip_excess = max(0.0, float(open_cand.tip_cm[2]) - target_tip_ref)
+    if s.regrasp_ref_j5 is not None:
+        j5_delta = round(abs(float(j5_deg) - s.regrasp_ref_j5), 2)
+        flip_pen = 0 if j5_delta < 90.0 else 1
+        if s.is_soft:
+            tip_band = 0 if float(closed_cand.tip_cm[2]) <= 1.55 else 1
+            return (
+                tip_band,
+                flip_pen,
+                tier_idx,
+                float(dz),
+                0 if is_aligned else 1,
+                j5_delta,
+                round(tip_excess, 3),
+                float(closed_cand.shoulder_load),
+            )
+        return (
+            0 if is_aligned else 1,
+            flip_pen,
+            tier_idx,
+            float(dz),
+            j5_delta,
+            round(tip_excess, 3),
+            float(closed_cand.shoulder_load),
+        )
+    if s.is_soft:
+        tip_band = 0 if float(closed_cand.tip_cm[2]) <= 1.55 else 1
+        if s.is_elongated_vinyl:
+            return (
+                tip_band,
+                0 if is_aligned else 1,
+                tier_idx,
+                float(dz),
+                round(tip_excess, 3),
+                float(closed_cand.shoulder_load),
+            )
+        return (
+            tip_band,
+            tier_idx,
+            float(dz),
+            0 if is_aligned else 1,
+            round(tip_excess, 3),
+            float(closed_cand.shoulder_load),
+        )
+    return (
+        0 if is_aligned else 1,
+        tier_idx,
+        float(dz),
+        round(tip_excess, 3),
+        float(closed_cand.shoulder_load),
+    )
+
+
+def _top_clear_low_z(spec: GraspTargetSpec, cand: IKSolution, gripper_deg: float) -> Optional[float]:
+    """세운 물체 위(중심 반지름 안)에 오는 집게 몸체 점의 최저 z(cm). 검사 대상이 아니거나 위에 오는 점이 없으면 None."""
+    if spec.top_clear_min_z_cm is None or spec.top_clear_xy_cm is None:
+        return None
+    mat, _ = fk_frames(cand.real_deg[:5])
+    pts = (body_pts_m(gripper_deg) @ mat[:3, :3].T + mat[:3, 3]) * 100.0
+    if len(pts) == 0:
+        return None
+    cx, cy = float(spec.top_clear_xy_cm[0]), float(spec.top_clear_xy_cm[1])
+    over = ((pts[:, 0] - cx) ** 2 + (pts[:, 1] - cy) ** 2) < float(spec.top_clear_radius_cm) ** 2
+    if not over.any():
+        return None
+    return float(pts[over, 2].min())
+
+
+def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IKSolution) -> Optional[str]:
+    """열린·닫힌 집기 자세 모두 세운 물체 윗면 위 몸체 여유(`spec.top_clear_min_z_cm`)를 지키는지 본다."""
+    need = s.spec.top_clear_min_z_cm
+    if need is None:
+        return None
+    for label, cand, j6 in (("열림", open_cand, s.open_deg), ("닫힘", closed_cand, s.close_deg)):
+        low = _top_clear_low_z(s.spec, cand, j6)
+        if low is not None and low < float(need):
+            return f"손바닥 윗면 여유 부족({label}: 몸체 최저 {low:.2f}cm < {float(need):.2f}cm)"
+    return None
+
+
+def _general_pair(
+    s: _GraspSearch,
+    tier_idx: int,
+    dz: float,
+    pad_z_cand: float,
+    j5_deg: float,
+    pad_off: float,
+    *,
+    plan_close_fn: Callable[..., Optional[Servo]] = _plan_close_path,
+) -> Optional[_IKPair]:
+    """3-4b 안쪽: 조합 1개 = 열린 집기 IK → 같은 기울기 근처 닫힌 보상 IK → 닫힌 손끝 여유 → 닫기 경로 → 비용 키."""
+    open_off = min(float(pad_off), s.open_pad_cap)
+    close_off = min(float(pad_off), s.close_pad_cap)
+    mid_off_g = min(float(pad_off), s.mid_pad_cap)
+
+    def _eval_pair(
+        pref_mode: str,
+        open_cand: IKSolution,
+        closed_cand: IKSolution,
+        close_tilts: Sequence[float],
+    ) -> Tuple[Optional[_IKPair], Optional[str]]:
+        min_closed_pad_low = _closed_min_pad_low(s, closed_cand)
+        if closed_cand.pad_low_cm < min_closed_pad_low or s.closed_tip_too_high(closed_cand):
+            return None, None
+        top_err = _top_clear_violation(s, open_cand, closed_cand)
+        if top_err is not None:
+            return None, top_err
+
+        t_open_signed = _signed_tilt(open_cand)
+        dj34_g = _droop_j34_for_load(s.settings, open_cand.shoulder_load)
+        try:
+            mid_q_c = plan_close_fn(
+                tuple(open_cand.servo_deg),
+                tuple(closed_cand.servo_deg),
+                s.others,
+                s.profile,
+                (
+                    lambda: solve_continuous_pitch(
+                        s.tx,
+                        s.ty,
+                        pad_z_cand,
+                        profile=s.profile,
+                        preferred_mode=pref_mode,
+                        j5_deg=j5_deg,
+                        gripper_deg=s.j6_mid,
+                        pitch_candidates=close_tilts,
+                        pad_offset_cm=mid_off_g,
+                        min_pad_low_cm=min_closed_pad_low,
+                        min_servo_j34_deg=s.min_j34,
+                        preferred_tilt_deg=t_open_signed,
+                    )
+                )
+                if s.allow_mid
+                else None,
+                s.settings.j2_gravity_droop_deg,
+                droop_j34_deg=dj34_g,
+            )
+        except PlanError as exc:
+            return None, str(exc)
+        return (
+            _general_cost_key(s, tier_idx, dz, j5_deg, open_cand, closed_cand),
+            pad_z_cand,
+            open_cand,
+            mid_q_c,
+            closed_cand,
+        ), None
+
+    def _try_mode(pref_mode: str) -> Tuple[Optional[_IKPair], Optional[str]]:
+        open_cand = solve_continuous_pitch(
+            s.tx,
+            s.ty,
+            pad_z_cand,
+            profile=s.profile,
+            preferred_mode=pref_mode,
+            j5_deg=j5_deg,
+            gripper_deg=s.open_deg,
+            pad_offset_cm=open_off,
+            min_pad_low_cm=s.min_low_pad,
+            min_servo_j34_deg=s.min_j34,
+        )
+        if open_cand is None:
+            return None, None
+        t_open_signed = _signed_tilt(open_cand)
+        close_tilts = _close_tilt_candidates(
+            open_cand, CLOSE_TILT_TOL_DEG, math.hypot(s.tx, s.ty)
+        )
+        closed_cand = solve_continuous_pitch(
+            s.tx,
+            s.ty,
+            pad_z_cand,
+            profile=s.profile,
+            preferred_mode=pref_mode,
+            j5_deg=j5_deg,
+            gripper_deg=s.close_deg,
+            pitch_candidates=close_tilts,
+            pad_offset_cm=close_off,
+            min_pad_low_cm=s.min_low_pad,
+            min_servo_j34_deg=s.min_j34,
+            preferred_tilt_deg=t_open_signed,
+        )
+        if closed_cand is None:
+            return None, None
+        return _eval_pair(pref_mode, open_cand, closed_cand, close_tilts)
+
+    def _try_cosolve_mode(pref_mode: str) -> Tuple[Optional[_IKPair], Optional[str]]:
+        open_cands = solve_continuous_pitch_candidates(
+            s.tx,
+            s.ty,
+            pad_z_cand,
+            profile=s.profile,
+            preferred_mode=pref_mode,
+            j5_deg=j5_deg,
+            gripper_deg=s.open_deg,
+            pad_offset_cm=open_off,
+            min_pad_low_cm=s.min_low_pad,
+            min_servo_j34_deg=s.min_j34,
+        )
+        if not open_cands:
+            return None, None
+        closed_cands = solve_continuous_pitch_candidates(
+            s.tx,
+            s.ty,
+            pad_z_cand,
+            profile=s.profile,
+            preferred_mode=pref_mode,
+            j5_deg=j5_deg,
+            gripper_deg=s.close_deg,
+            pad_offset_cm=close_off,
+            min_pad_low_cm=s.min_low_pad,
+            min_servo_j34_deg=s.min_j34,
+        )
+        if not closed_cands:
+            return None, None
+        max_dt = float(getattr(s.settings, "close_tilt_co_solve_max_delta_deg", 6.0))
+        paired: List[Tuple[float, float, IKSolution, IKSolution]] = []
+        for o_cost, oc in open_cands:
+            t_o = _signed_tilt(oc)
+            for c_cost, cc in closed_cands:
+                dt = abs(_signed_tilt(cc) - t_o)
+                if dt <= max_dt + 1e-6:
+                    paired.append((round(dt, 3), o_cost + c_cost, oc, cc))
+        if not paired:
+            return None, None
+        paired.sort(key=lambda item: (item[0], item[1]))
+        radius_cm = math.hypot(s.tx, s.ty)
+        last_cosolve_err: Optional[str] = None
+        for _, _, oc, cc in paired[:24]:
+            t_o = round(_signed_tilt(oc))
+            t_c = round(_signed_tilt(cc))
+            mid_t = round(0.5 * (t_o + t_c))
+            close_tilts = list(dict.fromkeys([t_o, mid_t, t_c] + _close_tilt_candidates(oc, CLOSE_TILT_TOL_DEG, radius_cm)))
+            pair, err_c = _eval_pair(pref_mode, oc, cc, close_tilts)
+            if pair is not None:
+                return pair, None
+            if err_c is not None:
+                last_cosolve_err = err_c
+        return None, last_cosolve_err
+
+    if s.use_cosolve:
+        pair_cs, err_cs = _try_cosolve_mode("auto")
+        if pair_cs is not None:
+            return pair_cs
+        if err_cs is not None:
+            s.last_err = err_cs
+        if (s.others and (err_cs is None or "이웃" in err_cs)) or (err_cs is not None and "손바닥 윗면" in err_cs):
+            pair_vcs, err_vcs = _try_cosolve_mode("vertical")
+            if pair_vcs is not None:
+                return pair_vcs
+            if err_vcs is not None:
+                s.last_err = err_vcs
+        return None
+
+    pair, err = _try_mode("auto")
+    if pair is not None:
+        return pair
+    if err is not None:
+        s.last_err = err
+    if (s.others and (err is None or "이웃" in err)) or (err is not None and "손바닥 윗면" in err):
+        pair_v, err_v = _try_mode("vertical")
+        if pair_v is not None:
+            return pair_v
+        if err_v is not None:
+            s.last_err = err_v
+    return None
+
+
+def _later_tiers_cannot_rank(s: _GraspSearch, ik_pairs: Sequence[_IKPair], next_tier: int) -> bool:
+    """다음 tier(next_tier 이상)의 쌍이 정렬 뒤 상위 MAX_IK_CANDIDATES_TO_CHECK개에 들 수 없으면 True."""
+    if s.is_elongated_vinyl and s.regrasp_ref_j5 is None:
+        # 길쭉한 비닐은 비용 키가 (tip_band, is_aligned, tier_idx, ...)이므로 tier=1에 있는 정렬 J5를 조기 중단으로 버리지 않는다.
+        return False
+    bound: Tuple[Any, ...] = (0, next_tier)
+    ahead = sum(1 for pair in ik_pairs if pair[0] < bound)
+    return ahead >= MAX_IK_CANDIDATES_TO_CHECK
+
+
+def _collect_general_pairs(
+    s: _GraspSearch,
+    ik_pairs: List[_IKPair],
+    *,
+    plan_close_fn: Callable[..., Optional[Servo]] = _plan_close_path,
+    early_stop_fn: Callable[[_GraspSearch, Sequence[_IKPair], int], bool] = _later_tiers_cannot_rank,
+) -> None:
+    """3-4b: 패드 tier × J5 그룹 × 높이 상향 dz × J5 × 패드 오프셋 순서로 쌍을 수집한다."""
+    for tier_idx, pad_tier in enumerate(s.pad_tiers):
+        if tier_idx > 0 and early_stop_fn(s, ik_pairs, tier_idx):
+            break
+        for j5_group in s.soft_j5_groups:
+            for dz in s.settings.grasp_z_raise_steps_cm:
+                pad_z_cand = s.pad_z + dz
+                for j5_deg in j5_group:
+                    for pad_off in pad_tier:
+                        pair = _general_pair(
+                            s, tier_idx, dz, pad_z_cand, j5_deg, pad_off, plan_close_fn=plan_close_fn
+                        )
+                        if pair is not None:
+                            ik_pairs.append(pair)
+                    if len(ik_pairs) >= MAX_IK_CANDIDATES_TO_CHECK * 2:
+                        break
+                if len(ik_pairs) >= MAX_IK_CANDIDATES_TO_CHECK * 2:
+                    break
+            if len(ik_pairs) >= MAX_IK_CANDIDATES_TO_CHECK * 2:
+                break
+
+
+def _solve_pregrasp(
+    s: _GraspSearch,
+    open_cand: IKSolution,
+    j5_deg: float,
+    open_off: float,
+    tilts: List[float],
+) -> IKSolution:
+    """3-5a 위 대기 자세: 손끝 기준 → 막히면 패드 오프셋 추가 높이 → 근거리면 방사 외측 대각선 위 대기."""
+    actual_tip_z = float(open_cand.tip_cm[2])
+    pre_z = max(
+        actual_tip_z + s.settings.approach_above_tip_cm,
+        float(s.target.height_cm) + s.settings.approach_clear_above_top_cm,
+    )
+    pref_tilt = _signed_tilt(open_cand)
+    prefer_nonneg = (
+        s.profile != "conservative" and s.settings.profile_fallback_server_check_profile == "conservative"
+    )
+    pre_cand = solve_continuous_pitch(
+        s.tx,
+        s.ty,
+        pre_z,
+        profile=s.profile,
+        j5_deg=j5_deg,
+        gripper_deg=s.open_deg,
+        pitch_candidates=tilts,
+        min_servo_j34_deg=s.min_j34,
+        preferred_tilt_deg=pref_tilt,
+        prefer_nonneg_j34=prefer_nonneg,
+    )
+    if pre_cand is None and open_off > 0.0:
+        min_pre_pad_low = max(
+            GRASP_MIN_PAD_LOW_LOW_LOAD_CM,
+            float(s.target.height_cm) + PREGRASP_MIN_TOP_CLEAR_CM,
+        )
+        for dz_pre in PREGRASP_PAD_Z_EXTRA_CM:
+            cand_pre = solve_continuous_pitch(
+                s.tx,
+                s.ty,
+                pre_z + dz_pre,
+                profile=s.profile,
+                j5_deg=j5_deg,
+                gripper_deg=s.open_deg,
+                pitch_candidates=tilts,
+                pad_offset_cm=open_off,
+                min_pad_low_cm=min_pre_pad_low,
+                min_servo_j34_deg=s.min_j34,
+                preferred_tilt_deg=pref_tilt,
+                prefer_nonneg_j34=prefer_nonneg,
+            )
+            if cand_pre is not None:
+                pre_cand = cand_pre
+                break
+    if pre_cand is None:
+        r_cm = math.hypot(s.tx, s.ty)
+        if 1e-6 < r_cm < 12.0:
+            ux, uy = s.tx / r_cm, s.ty / r_cm
+            for dr in (1.5, 2.5, 3.5, 4.5):
+                r_pre = r_cm + dr
+                if r_pre > 15.0:
+                    continue
+                cand_pre = solve_continuous_pitch(
+                    ux * r_pre,
+                    uy * r_pre,
+                    pre_z,
+                    profile=s.profile,
+                    j5_deg=j5_deg,
+                    gripper_deg=s.open_deg,
+                    pitch_candidates=tilts,
+                    min_servo_j34_deg=s.min_j34,
+                    preferred_tilt_deg=pref_tilt,
+                    prefer_nonneg_j34=prefer_nonneg,
+                )
+                if cand_pre is not None:
+                    pre_cand = cand_pre
+                    break
+    if pre_cand is None:
+        raise PlanError(f"위 대기 IK 해 없음 (z={pre_z:.1f}cm, J5={j5_deg}°)")
+    return pre_cand
+
+
+def _plan_rim_insert(
+    s: _GraspSearch,
+    open_cand: IKSolution,
+    closed_cand: IKSolution,
+    pad_z_cand: float,
+    j5_deg: float,
+    open_off: float,
+    tilts: List[float],
+) -> Optional[Servo]:
+    """3-5c 림 진입 대기 자세(삽입 방향이 있는 림 파지만): 입구 반대쪽으로 물러난 점에서 삽입 경로를 검사한다."""
+    spec = s.spec
+    if not (
+        spec.grasp_primitive == "rim_pinch"
+        and spec.insertion_dir_xy is not None
+        and spec.mouth_xy_cm is not None
+        and spec.bottom_xy_cm is not None
+    ):
+        return None
+    in_x, in_y = float(spec.insertion_dir_xy[0]), float(spec.insertion_dir_xy[1])
+    pi_x, pi_y = s.tx - MIN_RELOCATE_SHIFT_CM * in_x, s.ty - MIN_RELOCATE_SHIFT_CM * in_y
+    if not (9.5 <= math.hypot(pi_x, pi_y) <= 23.0):
+        return None
+    pi_cand = solve_continuous_pitch(
+        pi_x,
+        pi_y,
+        pad_z_cand + 1.2,
+        profile=s.profile,
+        j5_deg=j5_deg,
+        gripper_deg=s.open_deg,
+        pitch_candidates=tilts,
+        pad_offset_cm=open_off,
+        min_pad_low_cm=GRASP_MIN_PAD_LOW_LOW_LOAD_CM,
+        min_servo_j34_deg=s.min_j34,
+        preferred_tilt_deg=_signed_tilt(open_cand),
+    )
+    if pi_cand is None:
+        return None
+    rep_ins = check_rim_insertion_path(
+        pi_cand.servo_deg,
+        tuple(open_cand.servo_deg),
+        tuple(closed_cand.servo_deg),
+        mouth_xy_cm=spec.mouth_xy_cm,
+        bottom_xy_cm=spec.bottom_xy_cm,
+        cup_height_cm=float(s.target.height_cm),
+        profile=s.profile,
+        neighbors=s.others,
+    )
+    if not rep_ins.ok:
+        raise PlanError(f"림 삽입 검사 실패: {rep_ins.reason}")
+    return tuple(pi_cand.servo_deg)
+
+
+def _check_pick_segments(
+    s: _GraspSearch,
+    start_servo: Sequence[float],
+    pre_cand: IKSolution,
+    pre_insert_q: Optional[Servo],
+    grasp_open_c: Servo,
+    drop_cand: DropPlan,
+    target_obs: Obstacle,
+    *,
+    object_obstacle_fn: Callable[..., Obstacle],
+    check_fn: Callable[..., None] = _check,
+) -> None:
+    """3-5d 구간 안전 검사: 시작→위 대기(대상 포함) · 위 대기→림 진입 대기 또는 집기 · 후퇴→대기(놓인 대상 포함)."""
+    placed_c = object_obstacle_fn(s.target, s.settings, x_cm=drop_cand.target_xy_cm[0], y_cm=drop_cand.target_xy_cm[1])
+    retreat_q_c = drop_cand.waypoints_servo[3]
+    park = tuple(s.settings.park_pose_deg)
+    if s.regrasp_from_grasp:
+        lift_q = tuple(pre_cand.servo_deg[:5]) + (float(start_servo[5]),)
+        check_fn("재파지 상승", start_servo, lift_q, s.others, s.profile)
+        check_fn("재파지 열기", lift_q, pre_cand.servo_deg, s.others, s.profile)
+    else:
+        check_fn("시작→위 대기", start_servo, pre_cand.servo_deg, s.others + (target_obs,), s.profile)
+    if pre_insert_q is not None:
+        check_fn("위 대기→림 진입 대기", pre_cand.servo_deg, pre_insert_q, s.others, s.profile)
+    else:
+        check_fn("위 대기→집기", pre_cand.servo_deg, grasp_open_c, s.others, s.profile)
+    check_fn("후퇴→대기", retreat_q_c, park, s.others + (placed_c,), s.profile)
+
+
+def _evaluate_candidate(
+    s: _GraspSearch,
+    pair: _IKPair,
+    start_servo: Sequence[float],
+    target_obs: Obstacle,
+    *,
+    object_obstacle_fn: Optional[Callable[..., Obstacle]] = None,
+    check_fn: Callable[..., None] = _check,
+) -> _Chosen:
+    """3-5: IK 쌍 1개를 위 대기 → 놓기 계획 → 림 진입 대기 → 구간 안전 순으로 검사한다. 막히면 PlanError."""
+    if object_obstacle_fn is None:
+        from .stage_select import object_obstacle as object_obstacle_fn  # 지연 임포트로 모듈 계층 유지
+
+    _, pad_z_cand, open_cand, mid_q_c, closed_cand = pair
+    j5_deg = float(open_cand.real_deg[4])
+    open_off = min(s.open_pad_cap, max(0.0, round(pad_z_cand - float(open_cand.tip_cm[2]), 2)))
+    grasp_open_c = tuple(open_cand.servo_deg)
+    grasp_closed_c = tuple(closed_cand.servo_deg)
+    r_cm = math.hypot(s.tx, s.ty)
+    t_ref = _signed_tilt(open_cand)
+    min_t = NEAR_INWARD_TILT_MIN_DEG if r_cm < NEAR_RADIUS_CM else 0
+    tilts = [
+        float(t)
+        for t in sorted(range(min_t, 85, 2), key=lambda t: abs(t - t_ref))
+    ]
+    pre_cand = _solve_pregrasp(s, open_cand, j5_deg, open_off, tilts)
+
+    drop_cand = plan_center_drop(
+        s.target.material,
+        grasp_closed_c,
+        neighbors=s.others,
+        profile=s.profile,
+        open_deg=s.open_deg,
+        sheet_centers_cm=s.settings.sheet_centers_cm,
+    )
+    if not drop_cand.ok:
+        raise PlanError(f"놓기 계획 실패: {drop_cand.reason}")
+
+    pre_insert_q = _plan_rim_insert(s, open_cand, closed_cand, pad_z_cand, j5_deg, open_off, tilts)
+    _check_pick_segments(
+        s,
+        start_servo,
+        pre_cand,
+        pre_insert_q,
+        grasp_open_c,
+        drop_cand,
+        target_obs,
+        object_obstacle_fn=object_obstacle_fn,
+        check_fn=check_fn,
+    )
+    return (
+        float(closed_cand.tip_cm[2]),
+        closed_cand,
+        pre_cand,
+        pre_insert_q,
+        drop_cand,
+        grasp_closed_c,
+        grasp_open_c,
+        mid_q_c,
+        float(pad_z_cand),
+    )
+
+
+def _choose_candidate(
+    s: _GraspSearch,
+    ik_pairs: Sequence[_IKPair],
+    start_servo: Sequence[float],
+    target_obs: Obstacle,
+    *,
+    object_obstacle_fn: Optional[Callable[..., Obstacle]] = None,
+    check_fn: Callable[..., None] = _check,
+) -> _Chosen:
+    """3-5: 비용 순 상위 후보부터 처음 통과한 것을 고른다. 모두 막히면 마지막 실패 사유로 PlanError."""
+    for pair in ik_pairs[:MAX_IK_CANDIDATES_TO_CHECK]:
+        try:
+            return _evaluate_candidate(
+                s,
+                pair,
+                start_servo,
+                target_obs,
+                object_obstacle_fn=object_obstacle_fn,
+                check_fn=check_fn,
+            )
+        except PlanError as exc:
+            s.last_err = str(exc)
+    raise PlanError(s.last_err)
+
+
+def _assemble_steps(chosen: _Chosen, park: Servo, regrasp_j6: Optional[float] = None) -> Tuple[MoveStep, ...]:
+    """3-6: 위 대기 → (림 진입 대기) → 집기 하강 → (중간 닫기) → 닫기 → 들기 → 운반 → 놓는 높이 → 열기 → 후퇴 → 대기."""
+    _tip_z0, _grasp, pregrasp, pre_insert_q, drop, grasp_closed, grasp_open, grasp_mid, _pad_z = chosen
+    lift_q, above_q, drop_q, retreat_q = drop.waypoints_servo
+
+    if regrasp_j6 is None:
+        approach_steps: List[MoveStep] = [MoveStep("approach", "위 대기", tuple(pregrasp.servo_deg))]
+        if pre_insert_q is not None:
+            approach_steps.append(MoveStep("approach", "림 진입 대기", pre_insert_q))
+        approach_steps.append(MoveStep("approach", "집기 하강", grasp_open))
+    else:
+        approach_steps = [
+            MoveStep("grasp", "재파지 상승", tuple(pregrasp.servo_deg[:5]) + (float(regrasp_j6),)),
+            MoveStep("grasp", "재파지 열기", tuple(pregrasp.servo_deg)),
+        ]
+        if pre_insert_q is not None:
+            approach_steps.append(MoveStep("grasp", "재파지 림 진입 대기", pre_insert_q))
+        approach_steps.append(MoveStep("grasp", "재파지 하강", grasp_open))
+
+    grasp_seq: Tuple[MoveStep, ...] = (
+        (
+            MoveStep("grasp", "집게 중간 닫기", grasp_mid),
+            MoveStep("grasp", "집게 닫기", grasp_closed, settle=True),
+        )
+        if grasp_mid is not None
+        else (MoveStep("grasp", "집게 닫기", grasp_closed, settle=True),)
+    )
+
+    return tuple(approach_steps) + grasp_seq + (
+        MoveStep("lift", "들기", tuple(lift_q)),
+        MoveStep("carry", "색종이 위 운반", tuple(above_q)),
+        MoveStep("drop", "놓는 높이 하강", tuple(drop_q)),
+        MoveStep("drop", "집게 열기", tuple(drop.drop_open_servo), settle=True),
+        MoveStep("retreat", "수직 후퇴", tuple(retreat_q)),
+        MoveStep("retreat", "대기 자세", park),
+    )

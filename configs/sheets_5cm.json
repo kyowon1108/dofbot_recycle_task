@@ -1,0 +1,152 @@
+{
+  "_source": "2026-12-07 17:37 리본 재보정 + 빛 가린 실측 역투영 갱신 (wt/real 12-07 기준 → measure_sheets_5cm.py 실측 보완)",
+  "sheet_size_cm": [
+    5.0,
+    5.0
+  ],
+  "placement_mode": "center_on_sheet",
+  "center_margin_cm": 0.5,
+  "detector_min_side_cm": 3.5,
+  "detector_max_side_cm": 8.0,
+  "_fp_rule_basis": "빈 색종이 오검출 3단 규칙(R0 면적 거부권 → R1 마스크 내부 순색 → R2 기존 규칙+가림). 근거: .omc/handoffs/solutions-fable-20261208.md 1.2~1.3절(재생 36에피소드 502프레임 + 조정 미사용 12에피소드 108프레임). 구역 밖 면적은 오검출 최대 1.74cm²(95%가 0) vs 걸친 실물 최소 14.6cm²(현재 장면 요플레), 3~8cm² 구간에서 결과 동일. 마스크 내부 색 비율은 순색형 오검출 최소 0.87 vs 실물 최대 0.69(0.60은 121035_paper 파랑 위 종이공 0.67~0.69로 깨져 0.80 채택). 가림 비율은 R2 구간 오검출 최대 0.36 vs 실물 최소 0.36이라 단독으로 쓰지 않고 기존 규칙과 AND로만 쓴다.",
+  "fp_outside_area_veto_cm2": 4.0,
+  "fp_mask_color_min_ratio": 0.8,
+  "fp_occlusion_keep_min": 0.4,
+  "_empty_visible_ratio_basis": "빈 색종이 5x5cm 사각형 안 색종이 HSV 화소 비율(검출과 무관, 프레임당 1회). 오검출 표본 중앙값(fable 1.6절): 파랑·초록 0.99, 주황 0.57(테이프 반사가 주황 HSV 밖). 가림 비율 = 1 - min(1, 보이는 비율/이 값). 조명·테이프가 바뀌면 빈 매트 한 장으로 다시 잰다.",
+  "empty_visible_ratio": {
+    "paper": 0.99,
+    "vinyl": 0.99,
+    "plastic": 0.57
+  },
+  "cup_mask_trust": {
+    "_basis": "fable 1.4절: 색종이에 걸친 컵은 YOLO 마스크에 노출 색종이 조각이 붙어 테이퍼가 뒤집힌다(현재 장면 요플레 bottom_width 2.11cm, asym 4.85cm). 재생 자료 실제 누운 컵 비대칭 최댓값 2.85cm(detector_replay README 2.3절), 실측 요플레 바닥 폭 5.07cm. 겹침 2cm² 이상 플라스틱 컵만 엄격 색으로 마스크를 정리하고, 그래도 바닥 폭<3.5 또는 비대칭>3.0이면 형상 불신.",
+    "sheet_overlap_min_cm2": 2.0,
+    "min_bottom_width_cm": 3.5,
+    "max_taper_asym_cm": 3.0
+  },
+  "posture_history": {
+    "_basis": "세운 컵이 세장비 1.164↔1.183 지터로 lying과 오가는 깜빡임(agy 보고) 방지. 같은 자리(재질 동일, 2.5cm 안 — 격자 경계 지터를 피하려고 셀 대신 반경으로 맞춤) 물체의 자세는 새 값이 2프레임 연속일 때만 바꾼다. 첫 관측은 그대로. 이력은 detect_frame 호출 10회 동안 안 보이면 지운다(팔 가림으로 몇 번 안 보여도 유지, 추정값).",
+    "same_place_cm": 2.5,
+    "confirm_frames": 2,
+    "max_age_frames": 10,
+    "decision_frames": 3,
+    "_decision_frames_basis": "실기 결정용 live_vision은 매번 이력을 지우고 3프레임 연속 판정한다(2026-12-08 Claude). 첫 프레임 자세는 뒤 2장이 모두 반박할 때만 바뀌어 1프레임 깜빡임을 걸러 낸다. 추가 비용은 프레임 2장 획득+YOLO(추정 약 0.3~0.5초/결정). 팔 동작 직후 이전 자세가 남는 문제(1프레임 지연)도 초기화로 없앤다."
+  },
+  "latent_assist": {
+    "_basis": "latent_mode=assist 전용(fable 2.3절 + Round 7 (-15.42, 16.15) 누운 야쿠르트 보정). 누운 컵/원통 보정은 cup_lying/lying_cyl 확률 0.70 이상(Round 7에서 dinov2 5/5 lying_cyl 일치; 단 r<11cm 정립 근거리 방어). 재질 보정은 YOLO 신뢰도 0.55 미만이거나 other일 때 3재질 최댓값 0.80 이상만 채택.",
+    "cup_lying_min_prob": 0.7,
+    "lying_cyl_min_prob": 0.7,
+    "near_standing_guard_r_cm": 11.0,
+    "near_standing_guard_max_aspect": 1.25,
+    "mask_crop_dilate_px": 2,
+    "material_yolo_conf_max": 0.55,
+    "material_min_prob": 0.8
+  },
+  "_mode_basis": "5x5cm 색종이에서는 어떤 물체도 전체 발자국이 들어가지 않음(LKW_test_place 4건 실패). 과제 규정 '맞는 색종이로 옮겨 그리퍼를 놓으면 성공'에 맞춰 전 재질 중심 판정으로 통일.",
+  "bin_colors": {
+    "paper": "blue",
+    "vinyl": "green",
+    "plastic": "orange"
+  },
+  "bins": {
+    "paper": {
+      "center_cm": [
+        -0.1,
+        23.4
+      ],
+      "size_cm": [
+        5.0,
+        5.0
+      ],
+      "yaw_deg": 0.0,
+      "quick_view_deltas_deg": [
+        [
+          -20,
+          15,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          -25,
+          8,
+          0,
+          0,
+          0,
+          0
+        ]
+      ]
+    },
+    "vinyl": {
+      "center_cm": [
+        11.33,
+        10.94
+      ],
+      "size_cm": [
+        5.0,
+        5.0
+      ],
+      "yaw_deg": -0.5,
+      "quick_view_deltas_deg": [
+        [
+          0,
+          -15,
+          20,
+          20,
+          0,
+          0
+        ],
+        [
+          0,
+          -8,
+          20,
+          20,
+          0,
+          0
+        ]
+      ]
+    },
+    "plastic": {
+      "center_cm": [
+        -13.13,
+        8.34
+      ],
+      "size_cm": [
+        5.0,
+        5.0
+      ],
+      "yaw_deg": -0.9,
+      "quick_view_deltas_deg": [
+        [
+          15,
+          15,
+          0,
+          0,
+          0,
+          0
+        ],
+        [
+          20,
+          15,
+          0,
+          0,
+          0,
+          0
+        ]
+      ]
+    }
+  },
+  "carry_heights_cm": [
+    14.0,
+    16.0,
+    12.0,
+    10.0
+  ],
+  "drop_above_grasp_tip_cm": 0.5,
+  "edge_margin_cm": 0.3,
+  "obstacle_margin_cm": 0.5,
+  "min_drop_joint_margin_deg": 2.0,
+  "settle_s": 0.6,
+  "arrival_deg": 1.0
+}

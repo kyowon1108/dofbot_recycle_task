@@ -1,0 +1,27 @@
+{
+  "vlm_yolo_conf_threshold": 0.55,
+  "vlm_model_directory": "qwen2.5-vl-3b-instruct",
+  "vlm_policy": "legacy",
+  "vlm_backend": "qwen3_mlx_8b",
+  "_vlm_backend_basis": "2026-12-08 연결 경로(Qwen3MLXClassifier→qwen3_mlx_worker.py) 실측: 실기 33크롭 Qwen3-VL-8B(MLX 8bit) 32/33(paper 9/9, vinyl 7/7, plastic 16/16, 빈 색종이 1개만 plastic 오답), 9크롭 9/9. 같은 33크롭에서 qwen25_3b(MATERIAL_LABEL_PROMPT+비닐 형태 재확인) 14/33. 약점: 매트 밖 우리 4종 외 물체 11개 중 10개를 rigid plastic으로 답함(3B는 8/11, 공구 6/6 other) → YOLO other 물체를 VLM에 물을 때 플라스틱으로 넣을 위험. 되돌리기: qwen25_3b. 근거: experiments/20261208_vlm_real_crops/README.md, results_qwen3_mlx_8b.json, results_qwen25_3b_other_objects.json",
+  "qwen3_mlx": {
+    "python": "/Users/kapr/.venvs/dofbot_mlx_vlm/bin/python",
+    "model_directory": "qwen3-vl-8b-instruct-mlx-8bit",
+    "prompt": "MATERIAL_PROMPT",
+    "verify_film": false,
+    "max_new_tokens": 12,
+    "load_timeout_s": 180,
+    "request_timeout_s": 20,
+    "_basis": "2026-12-08 M4 Pro 48GB 실측(experiments/20261208_vlm_real_crops/results_qwen3_mlx_8b.json, results_qwen3_shape_check.json). prompt=MATERIAL_PROMPT: 실기 33에서 32/33, MATERIAL_LABEL_PROMPT는 29/33(plastic 3개를 film으로). verify_film=false: 비닐 형태 재확인은 33·9·외부물체 11에서 정답 변화 0, 평균 +156~182ms(최대 1.77s)만 늘어 끔. 크롭당 지연 평균 0.78~0.85s, 최대 1.13s → request_timeout_s 20은 최대치의 약 17배. 작업자 로드 2.7~5.2s(디스크 캐시가 데워진 상태) → load_timeout_s 180은 외장 exFAT 9.2GB 콜드 읽기 여유(콜드 로드 시간 미확인). 작업자 최대 RSS 10.25GB. max_new_tokens 12는 가장 긴 라벨 'thin plastic film'(3단어)보다 넉넉한 값(최적화 미확인)."
+  },
+  "_basis": "기존 YOLO 임계값 0.55 유지. Test 2(run_real_round.py --test2)는 기본 assist=YOLO other·이 임계값 미만 물체만 로컬 VLM에 묻고 고신뢰 YOLO 라벨은 유지, --test2 --test2-policy force만 모든 물체를 VLM에 다시 묻는다. 임계값 최적화 미확인.",
+  "_vlm_policy_basis": "2026-12-08 물체 카드 추가. legacy=기존 QwenMaterialClassifier(재질 질문+비닐 형태 재확인)만, card=물체 이름 객관식→configs/object_card.json 표 매핑, consensus=둘 다 묻고 불일치면 other 보류. 기본 legacy는 기존 동작 유지용. run_real_round.py --object-card가 이 값을 덮어쓴다. 평가: experiments/20261208_object_card/README.md",
+  "vlm_override": "low_conf_only",
+  "_vlm_override_basis": "2026-12-08 선택 단계 규칙(stage_select._resolve_materials). 선택 단계는 YOLO other·vlm_yolo_conf_threshold 미만 물체만 VLM에 묻는다(run_real_round.py --test2 기본 assist도 같고, --test2-policy force만 문턱 1.01로 모두 묻는다). VLM이 YOLO 색종이 재질(paper/vinyl/plastic)과 다른 재질을 답했을 때 low_conf_only=YOLO 신뢰도가 선택 문턱(settings.vlm_conf_threshold) 미만일 때만 VLM을 따른다, never=YOLO 색종이 재질을 바꾸지 않고 VLM은 YOLO other만 판정한다. VLM 보류(other·파싱 실패·예외)면 어느 값이든 YOLO 색종이 재질로 돌아간다. 근거: experiments/20261208_object_card/README.md 실기 33크롭에서 YOLO v10 라벨 32/33, Qwen2.5-VL-3B 재판정(legacy) 14/33으로 VLM이 YOLO보다 나쁘다. 더 큰 VLM 평가 결과로 다시 정한다(미확인).",
+  "latent": {
+    "mode": "shadow",
+    "model_dir": "models/latent_distill",
+    "ood_energy_threshold": 1.47321,
+    "_basis": "2026-12-08 잠재 분류기 연결(scripts/run_real_round.py --latent, dashboard/server.py 공용 팩토리 build_latent_classifier). mode: off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙. 기본 shadow 근거: .omc/handoffs/solutions-merged-20261208.md 3절 채택안(실기 2판 shadow 로그 확인 후 assist). OOD 정책 is_ood = pred_other OR energy_target < ood_energy_threshold, kNN은 정보용(회전만으로 아는 물체 kNN 0.71~0.73). ood_energy_threshold 1.47321: experiments/20261208_latent_distill/recalibrate_ood.py 실측(recalibrate_ood_result.json) — 번들 도메인 3재질 585크롭 x 회전·반전 8종 LOEO 오거절 ≤2% 동작점(93/4680=1.99%). 같은 조건 기존 thr95_energy 1.95131(ood_stats.npz)은 10.8%, 기존 에너지 AND kNN은 27.3%. 빈 색종이 오검출 2136/2136 차단 유지, 공구 6개 x8 차단은 47/48→12/48로 감소(위험). null이면 ood_stats.npz thr95_energy. is_bg_fp는 이 값과 무관(thr95_energy 기준 유지)."
+  }
+}

@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dofbot_LKW 3D 운영 콕핏</title>
+  <link rel="stylesheet" href="/static/tokens.css" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three.module.min.js",
+        "three/addons/": "/static/vendor/addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">본문으로 건너뛰기</a>
+  <div id="live-status" class="sr-only" role="status" aria-live="polite"></div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <h1 class="brand-title">Dofbot_LKW · 3D 운영</h1>
+        <ul class="status-pills" aria-label="실시간 연결 및 보정 상태">
+          <li><span class="badge badge-warn" id="top-ribbon">리본 대기</span></li>
+          <li><span class="badge badge-warn" id="top-wrist">손목 대기</span></li>
+          <li><span class="badge badge-warn" id="top-robot">로봇 대기</span></li>
+          <li><span class="badge badge-info" id="top-calib">보정 확인 중</span></li>
+        </ul>
+        <span class="meta-time num" id="last-updated">--:--:--</span>
+      </div>
+      <div class="toolbar">
+        <button type="button" class="btn btn-ghost" id="btn-copy-local">로컬 복사</button>
+        <button type="button" class="btn btn-ghost" id="btn-copy-ts" disabled>Tailscale 복사</button>
+        <button type="button" class="btn" id="btn-toggle-auto" aria-pressed="false">일시정지</button>
+        <button type="button" class="btn btn-primary" id="btn-refresh">새로고침</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="cockpit">
+    <!-- 좌열: 리본(위) 카메라 + 실시간 보정 SVG 오버레이 -->
+    <section class="panel col-ribbon" aria-labelledby="h-ribbon">
+      <div class="panel-head">
+        <div class="head-left">
+          <h2 class="panel-title" id="h-ribbon">리본(위) 카메라</h2>
+          <span class="badge badge-warn" id="badge-ribbon">확인 중</span>
+        </div>
+        <div class="layer-toggles" role="group" aria-label="리본 오버레이 레이어">
+          <label class="toggle-chip"><input type="checkbox" id="ov-objects" checked /><span>물체(YOLO)</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="ov-sheets" checked /><span>5cm 색종이</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="ov-arc" checked /><span>23cm 호</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="ov-markers" checked /><span>마커</span></label>
+        </div>
+      </div>
+      <div class="cam-stage">
+        <div class="ribbon-wrap">
+          <img id="img-ribbon" alt="리본 위 카메라 실시간 영상" src="/api/cam/ribbon/stream.mjpg" />
+          <svg id="ribbon-overlay" class="ribbon-overlay" viewBox="0 0 1296 972" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+        </div>
+      </div>
+      <div class="panel-foot">
+        <p class="panel-meta num" id="meta-ribbon">해상도 · FPS 불러오는 중</p>
+        <button type="button" class="btn btn-sm" id="btn-open-calib" disabled>보정 검증</button>
+      </div>
+    </section>
+
+    <!-- 중열: 3D DOFBOT 로봇 모델(상) + 손목 카메라(하) -->
+    <div class="col-mid">
+      <section class="panel panel-twin" aria-labelledby="h-twin">
+        <div class="panel-head">
+          <div class="head-left">
+            <h2 class="panel-title" id="h-twin">3D DOFBOT 모델</h2>
+            <span class="badge badge-warn" id="badge-robot">대기 자세</span>
+          </div>
+          <div class="head-actions">
+            <button type="button" class="btn btn-sm" id="btn-twin-reset">시점</button>
+            <button type="button" class="btn btn-sm" id="btn-twin-compare">측면</button>
+            <button type="button" class="btn btn-sm" id="btn-twin-clear">유령 지우기</button>
+          </div>
+        </div>
+        <div id="viewport" class="viewport-stage" aria-label="DOFBOT 3D 디지털 트윈">
+          <div id="model-note" class="model-note" role="status">3D 모델 준비 중</div>
+        </div>
+        <div class="twin-telemetry">
+          <p class="panel-meta num" id="robot-summary">손끝·어깨 부하 계산 중</p>
+          <div class="joint-strip num" id="joint-grid"></div>
+        </div>
+      </section>
+
+      <section class="panel panel-wrist" aria-labelledby="h-wrist">
+        <div class="panel-head">
+          <h2 class="panel-title" id="h-wrist">손목 카메라</h2>
+          <span class="badge badge-warn" id="badge-wrist">확인 중</span>
+        </div>
+        <div class="cam-stage">
+          <img id="img-wrist" alt="손목 카메라 실시간 영상" src="/api/cam/wrist/stream.mjpg" />
+        </div>
+        <p class="panel-meta num" id="meta-wrist">해상도 · FPS 불러오는 중</p>
+      </section>
+    </div>
+
+    <!-- 우열: 판단 · 실행 집중 패널 (2탭) -->
+    <section class="panel col-tabs" aria-labelledby="h-tabs">
+      <h2 class="sr-only" id="h-tabs">판단 경로 및 진행 기록</h2>
+      <div class="tablist" role="tablist" aria-label="판단 및 진행 탭">
+        <button type="button" class="tab-btn" role="tab" id="tab-decide" aria-selected="true" aria-controls="panel-decide" tabindex="0">판단 · 경로</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-progress" aria-selected="false" aria-controls="panel-progress" tabindex="-1">진행 · 기록</button>
+      </div>
+
+      <div class="tab-body">
+        <div id="panel-decide" role="tabpanel" aria-labelledby="tab-decide" class="tab-panel">
+          <div class="sub-head">
+            <h3 class="sub-title">실시간 YOLO · 모델 판단</h3>
+            <div class="head-actions">
+              <span class="badge badge-warn" id="badge-vision">대기</span>
+              <button type="button" class="btn btn-sm" id="btn-vision-refresh">스캔</button>
+            </div>
+          </div>
+
+          <div id="live-decision-box" class="vision-decision num" role="status">리본 카메라 YOLO 검출 대기 중...</div>
+          <ul class="vision-list" id="live-objects-list" aria-label="검출된 물체 목록"></ul>
+
+          <div class="sub-head">
+            <h3 class="sub-title">무구동 IK 경로 미리보기</h3>
+            <span class="badge badge-info" id="badge-ik">계산 전용</span>
+          </div>
+
+          <div class="preset-row" role="group" aria-label="5cm 색종이 및 원거리 프리셋">
+            <button type="button" class="btn btn-sm btn-ghost preset-btn" data-preset="paper">종이</button>
+            <button type="button" class="btn btn-sm btn-ghost preset-btn" data-preset="vinyl">비닐</button>
+            <button type="button" class="btn btn-sm btn-ghost preset-btn" data-preset="plastic">플라스틱</button>
+            <button type="button" class="btn btn-sm btn-ghost preset-btn" data-preset="far">원거리 26.5</button>
+          </div>
+
+          <form id="ik-form" class="ik-form">
+            <div class="ik-inputs">
+              <label class="field"><span>X cm</span><input id="ik-x" type="number" step="0.1" value="-13.13" required /></label>
+              <label class="field"><span>Y cm</span><input id="ik-y" type="number" step="0.1" value="8.34" required /></label>
+              <label class="field"><span>Z cm</span><input id="ik-z" type="number" step="0.1" value="3.5" required /></label>
+            </div>
+            <div class="ik-selects">
+              <label class="field"><span>프로필</span>
+                <select id="ik-profile">
+                  <option value="extended_verified" selected>extended_verified</option>
+                  <option value="conservative">conservative</option>
+                </select>
+              </label>
+              <label class="field"><span>모드</span>
+                <select id="ik-mode">
+                  <option value="auto" selected>auto</option>
+                  <option value="vertical">vertical</option>
+                  <option value="angled">angled</option>
+                  <option value="frontal">frontal</option>
+                </select>
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-ik-run">미리보기</button>
+            </div>
+          </form>
+
+          <div id="ik-result" class="ik-result num" role="status">프리셋 또는 목표 좌표를 입력하면 3D 유령 팔과 관절 해를 미리 봅니다.</div>
+
+          <div class="sub-head">
+            <h3 class="sub-title">활성 안전 규칙</h3>
+            <span class="badge badge-ok">12-07 실측 반영</span>
+          </div>
+          <ul class="list" id="rules-list"></ul>
+
+          <div class="sub-head">
+            <h3 class="sub-title">판단 · 학습 모델</h3>
+            <span class="badge badge-info num" id="badge-models">0종</span>
+          </div>
+          <ul class="list" id="models-list"></ul>
+        </div>
+
+        <div id="panel-progress" role="tabpanel" aria-labelledby="tab-progress" class="tab-panel" hidden>
+          <div class="sub-head">
+            <h3 class="sub-title">진행 현황</h3>
+            <span class="badge badge-info num" id="badge-tasks">0건</span>
+          </div>
+          <ul class="list" id="tasks-list"></ul>
+
+          <div class="sub-head">
+            <h3 class="sub-title">실험 보고서</h3>
+            <span class="badge badge-info num" id="badge-experiments">0건</span>
+          </div>
+          <ul class="list" id="experiments-list"></ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="exp-dialog" class="exp-dialog" aria-labelledby="exp-dialog-title">
+    <div class="dialog-head">
+      <h2 class="panel-title" id="exp-dialog-title">실험 보고서</h2>
+      <button type="button" class="btn" id="btn-close-dialog">닫기</button>
+    </div>
+    <div class="dialog-body">
+      <pre class="dialog-pre" id="exp-dialog-body"></pre>
+    </div>
+  </dialog>
+
+  <dialog id="calib-dialog" class="exp-dialog" aria-labelledby="calib-dialog-title">
+    <div class="dialog-head">
+      <h2 class="panel-title" id="calib-dialog-title">리본 카메라 보정 · 5cm 색종이 오버레이</h2>
+      <button type="button" class="btn" id="btn-close-calib">닫기</button>
+    </div>
+    <div class="dialog-body">
+      <p class="panel-meta num" id="calib-dialog-meta">보정 정보 불러오는 중</p>
+      <img id="calib-overlay-img" class="dialog-img" alt="리본 카메라 마커 재투영 및 5cm 색종이 오버레이" />
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/twin3d.js"></script>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
