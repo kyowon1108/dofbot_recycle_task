@@ -163,3 +163,22 @@ class TestAstraP0Fixes(unittest.TestCase):
             deadline_monotonic=time.monotonic() - 1.0,
         )
         self.assertEqual(res, {})
+
+    def test_parse_args_open_world_backend_and_vlm_prompt(self) -> None:
+        args_default = _RRR._parse_args(["--approved"])
+        self.assertEqual(args_default.proposal_backend, "yolo")
+        self.assertFalse(args_default.open_world_fast)
+
+        args_ow = _RRR._parse_args(
+            [
+                "--approved",
+                "--proposal-backend",
+                "open_world",
+                "--open-world-fast",
+                "--vlm-prompt",
+                "OPEN_WORLD_JSON_PROMPT",
+            ]
+        )
+        self.assertEqual(args_ow.proposal_backend, "open_world")
+        self.assertTrue(args_ow.open_world_fast)
+        self.assertEqual(args_ow.vlm_prompt, "OPEN_WORLD_JSON_PROMPT")

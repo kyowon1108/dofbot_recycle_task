@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import importlib
 import json
 import logging
 import math
@@ -379,6 +380,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--vlm-prompt", choices=("MATERIAL_PROMPT", "MATERIAL_LABEL_PROMPT", "OPEN_WORLD_JSON_PROMPT"), default=None,
         help="Qwen3-VL MLX 프롬프트 오버라이드 (미지정 시 configs/vision.json 설정 사용)",
     )
+    ap.add_argument(
+        "--proposal-backend", choices=("yolo", "open_world"), default="yolo",
+        help="물체 제안 백엔드 (yolo=기존 LiveRibbonDetector, open_world=YOLOE+MoGe2+SelfCalDINO+SAM2)",
+    )
+    ap.add_argument(
+        "--open-world-fast", action="store_true",
+        help="open_world 백엔드에서 MoGe-2/SAM2를 건너뛰고 fast_only 모드로 실행",
+    )
     return ap
 
 
@@ -435,6 +444,19 @@ def _orchestrator_settings(args: argparse.Namespace, st: OrchestratorSettings) -
     `--test2`(assist)는 설정을 바꾸지 않는다: YOLO other·저신뢰만 VLM에 묻는 선택 단계 기본 규칙 그대로다.
     """
     return replace(st, vlm_conf_threshold=TEST2_FORCE_VLM_THRESHOLD) if _test2_force(args) else st
+
+
+def _build_open_world_backend() -> Any:
+    """OpenWorld(YOLOE+MoGe-2+SelfCalDINO+SAM2) 제안 백엔드를 지연 로드한다."""
+    exp_dir = str(PACKAGE_ROOT / "experiments")
+    if exp_dir not in sys.path:
+        sys.path.insert(0, exp_dir)
+    mod = importlib.import_module("20261208_open_world_engine.open_world_engine")
+    return mod.OpenWorldTabletopBackend(
+        use_yoloe=True,
+        use_sam_refine=True,
+        use_self_cal_anomaly=True,
+    )
 
 
 def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBridge:
@@ -516,6 +538,21 @@ def main() -> int:
     latent_info["latent_connected"] = "latent_classifier" in latent_kwargs
     print(json.dumps(latent_info, ensure_ascii=False), flush=True)
     detector = LiveRibbonDetector(state_judge=_build_qwen_sheet_filter(), **latent_kwargs)
+    ow_backend = None
+    if args.proposal_backend == "open_world":
+        t_ow = time.perf_counter()
+        ow_backend = _build_open_world_backend()
+        print(
+            json.dumps(
+                {
+                    "proposal_backend": "open_world",
+                    "open_world_fast": bool(args.open_world_fast),
+                    "open_world_init_ms": round((time.perf_counter() - t_ow) * 1000, 1),
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
     latest_batch: Dict[str, Optional[DetectionBatch]] = {"batch": None}
     latest_depth: Dict[int, Dict[str, Any]] = {}
     depth_scene_cache: Dict[str, Any] = {"valid": False, "details": {}}
@@ -531,6 +568,26 @@ def main() -> int:
     # 연속 프레임을 본다(configs/sheets_5cm.json posture_history.decision_frames 근거 참고).
     decision_frames = max(1, int(detector.posture_history_cfg.get("decision_frames", 1)))
 
+    def _detect_once(
+        frame_bgr: Any,
+        *,
+        occupied_set: Optional[Set[str]] = None,
+        use_state_judge: bool = True,
+        fast_only_override: Optional[bool] = None,
+    ) -> DetectionBatch:
+        if ow_backend is not None:
+            fast_only = bool(args.open_world_fast) if fast_only_override is None else bool(fast_only_override)
+            return ow_backend.detect_batch(
+                frame_bgr,
+                latent_classifier=latent_clf,
+                fast_only=fast_only,
+            )
+        return detector.detect_frame(
+            frame_bgr,
+            occupied_sheets=occupied_set,
+            use_state_judge=use_state_judge,
+        )
+
     def _stable_detect(first_frame: Any) -> Tuple[Any, Any]:
         """자세 이력을 비우고 첫 프레임 + 새 프레임 (decision_frames-1)장을 연속 판정해 마지막 결과를 쓴다.
 
@@ -539,12 +596,13 @@ def main() -> int:
         """
         detector.reset_posture_history()
         frame_i = first_frame
-        batch_i = detector.detect_frame(frame_i, occupied_sheets=occupied_sheets)
-        for k in range(decision_frames - 1):
+        batch_i = _detect_once(frame_i, occupied_set=occupied_sheets)
+        n_frames = 1 if ow_backend is not None else decision_frames
+        for k in range(n_frames - 1):
             # 추가 프레임 획득·판정 실패(카메라 순간 타임아웃 등)는 판을 끝내지 않고 직전 결과를 쓴다.
             try:
                 next_frame = detector.grab_frame(args.cam_url)
-                next_batch = detector.detect_frame(next_frame, occupied_sheets=occupied_sheets)
+                next_batch = _detect_once(next_frame, occupied_set=occupied_sheets)
             except Exception as exc:
                 logging.getLogger("dofbot_hybrid.run_real_round").warning("결정용 추가 프레임 %d 실패, 직전 결과 사용: %s", k + 2, exc)
                 break
@@ -592,7 +650,7 @@ def main() -> int:
             )
         latest_depth.clear()
         objs_out = list(batch.objects)
-        if args.use_depth and objs_out:
+        if args.use_depth and objs_out and not (ow_backend is not None and not args.open_world_fast):
             def _d_spot(obj: DetectedObject) -> Tuple[str, int, int]:
                 return (str(obj.material), round(float(obj.x_cm) / 2.5), round(float(obj.y_cm) / 2.5))
 
@@ -741,7 +799,12 @@ def main() -> int:
         )
         return objs_out
 
-    live_vision.set_deadline = lambda d: vision_deadline.__setitem__("deadline", d)  # type: ignore[attr-defined]
+    def _set_vision_deadline(deadline: Optional[float]) -> None:
+        vision_deadline["deadline"] = deadline
+        if ow_backend is not None:
+            ow_backend.set_deadline(deadline)
+
+    live_vision.set_deadline = _set_vision_deadline  # type: ignore[attr-defined]
 
     def crop_fn(obj: DetectedObject):
         b = latest_batch["batch"]
@@ -782,7 +845,12 @@ def main() -> int:
         prior_same_xy = _prior_same_xy_for(latest_batch["batch"], plan.target)
         time.sleep(0.20)
         c_frame = detector.grab_frame(args.cam_url)
-        c_batch = detector.detect_frame(c_frame, occupied_sheets=occupied_sheets, use_state_judge=False)
+        c_batch = _detect_once(
+            c_frame,
+            occupied_set=occupied_sheets,
+            use_state_judge=False,
+            fast_only_override=True,
+        )
         same_mat = [o for o in c_batch.objects if o.material == plan.target.material]
         if any(math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_ORIGIN_STILL_RADIUS_CM for o in same_mat):
             return False, "empty_close"
@@ -810,10 +878,11 @@ def main() -> int:
             v_frame = detector.grab_frame(args.cam_url)
             # 방금 놓은 대상 색종이도 점유로 취급해 시안 WB로 색종이 비율이 높은 실제 종이공 오차단을 막고,
             # 저신뢰(<DROP_VERIFY_MIN_CONF) 빈 색종이 오검출은 걸러낸다.
-            v_batch = detector.detect_frame(
+            v_batch = _detect_once(
                 v_frame,
-                occupied_sheets=detect_occupied,
+                occupied_set=detect_occupied,
                 use_state_judge=False,
+                fast_only_override=True,
             )
             verified, reason = _evaluate_after_pick(v_batch, plan, latest_batch["batch"])
         except Exception as exc:
@@ -938,7 +1007,7 @@ def main() -> int:
     try:
         time.sleep(0.4)
         final_frame = detector.grab_frame(args.cam_url)
-        final_batch = detector.detect_frame(final_frame, occupied_sheets=occupied_sheets)
+        final_batch = _detect_once(final_frame, occupied_set=occupied_sheets)
         detector.save_debug_overlay(final_frame, final_batch, args.after_image)
     except Exception:
         pass
@@ -966,6 +1035,7 @@ def main() -> int:
         "grasp_center_shifts": grasp_center_shift_log,
         "latent_shadow_log": latent_shadow_log,
         "latent": latent_info,
+        "proposal_backend": args.proposal_backend,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
