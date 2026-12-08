@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional, Protocol, Set, Tuple
 
 import cv2
@@ -12,20 +12,37 @@ import numpy as np
 
 from dofbot_hybrid.depth_height import (
     correct_box_sidewall_geometry,
+    find_rim_point_from_height_map,
     fuse_cylinder_posture_log_odds,
     fuse_height_cm,
+    project_z0_xy_to_height_xy,
 )
 from dofbot_hybrid.grasp_strategy import analyze_cup_observation
 from dofbot_hybrid.live_detector import (
+    CUP_INVERTED_TOP_Z_CM,
+    CUP_LYING_DEMOTE_MIN_ASYM_CM,
+    CUP_MASK_CLEAN_DILATE_PX,
+    CUP_RED_INVERTED_MIN_RATIO,
+    CUP_RED_ON_PLASTIC_SHEET_INVERTED_MIN_RATIO,
+    CUP_SYMMETRIC_UPRIGHT_MAX_ASPECT,
+    CUP_SYMMETRIC_UPRIGHT_MAX_ASYM_CM,
     CUP_UPRIGHT_HEIGHT_CM,
     CUP_UPRIGHT_MIN_WIDTH_CM,
     CUP_UPRIGHT_PROJ_PLANE_RATIO,
+    MIN_WORKSPACE_Y_CM,
+    WORKSPACE_ARC_MARGIN_CM,
     YAKULT_MAX_WIDTH_CM,
     YAKULT_STANDING_HEIGHT_CM,
+    _SHEET_STRICT_HSV_RANGES,
     DetectionBatch,
     LiveRibbonDetector,
+    _analyze_footprint_taper,
     _choose_grasp_center,
+    _compute_footprint_overlaps,
+    _detect_red_bottom_marker,
+    _lying_plastic_height_cm,
     _rect_geometry,
+    _simplify_polygon_px,
     estimate_height_and_posture,
     mask_crop_with_polygon,
 )
@@ -195,6 +212,28 @@ class OpenWorldTabletopBackend:
         """판 전역 마감 시각(`time.monotonic()` 기준)을 설정한다."""
         self._deadline_monotonic = None if deadline_monotonic is None else float(deadline_monotonic)
 
+    def _get_sheet_helper(self) -> LiveRibbonDetector:
+        helper = getattr(self, "_sheet_helper", None)
+        if helper is None:
+            helper = LiveRibbonDetector(latent_mode="off")
+            self._sheet_helper = helper
+        return helper
+
+    def _in_workspace_xy(self, x_cm: float, y_cm: float) -> bool:
+        ax, ay = self.projector.arc_center
+        return (
+            float(y_cm) >= MIN_WORKSPACE_Y_CM
+            and math.hypot(float(x_cm) - float(ax), float(y_cm) - float(ay))
+            <= (float(self.projector.arc_radius_cm) + WORKSPACE_ARC_MARGIN_CM)
+        )
+
+    def _project_points_3d_to_fisheye(self, pts_xyz_cm: np.ndarray) -> np.ndarray:
+        pts3 = np.asarray(pts_xyz_cm, dtype=np.float64).reshape(-1, 1, 3)
+        proj, _ = cv2.fisheye.projectPoints(
+            pts3, self.projector.r_vec, self.projector.t_vec, self.projector.k_mat, self.projector.d_vec
+        )
+        return proj.reshape(-1, 2)
+
     def _mask_height_p90_p50(
         self, mask: np.ndarray, height_map: Optional[np.ndarray], k_erode: np.ndarray
     ) -> Tuple[Optional[float], Optional[float], bool]:
@@ -239,11 +278,18 @@ class OpenWorldTabletopBackend:
 
         work = self.projector.work_mask
         sheet_union = self.projector.sheet_union_mask
+        occ_set = set(occupied_sheets or ())
+        unocc_sheet_union = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+        for m_name, sm in self.projector.sheet_masks.items():
+            if m_name not in occ_set:
+                unocc_sheet_union |= sm
         k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
         # Cue A: YOLOE-26m Prompt-Free (조명·색온도 불변 전경 제안)
         raw_yoloe, yoloe_ms = (
-            self.yoloe.propose(nadir_bgr, work) if (self.use_yoloe and self.yoloe is not None) else ([], 0.0)
+            self.yoloe.propose(nadir_bgr, work, deadline_monotonic=self._deadline_monotonic)
+            if (self.use_yoloe and self.yoloe is not None)
+            else ([], 0.0)
         )
 
         # Cue B: MoGe-2 마스크프리 2-Pass RANSAC+IRLS 표면 높이 (fast_only=True면 생략)
@@ -255,7 +301,7 @@ class OpenWorldTabletopBackend:
         moge_ms = float(surf["latency_ms"]) if surf is not None else 0.0
         scene_depth_valid = (height_map is not None) and (mat_mae <= 0.65)
         m_geo = (work & (height_map >= self.min_geo_height_cm)) if scene_depth_valid else np.zeros((NADIR_H, NADIR_W), dtype=bool)
-        flat_sheet = (sheet_union & (height_map < 0.65)) if scene_depth_valid else np.zeros((NADIR_H, NADIR_W), dtype=bool)
+        flat_sheet = (unocc_sheet_union & (height_map < 0.65)) if scene_depth_valid else np.zeros((NADIR_H, NADIR_W), dtype=bool)
 
         # 1차 색종이 필터 통과 Cue A 추출 (고신뢰 >= 0.35 마스크를 자가보정 exclude 기준으로 사용)
         yoloe_stage1: List[Tuple[np.ndarray, float, Optional[float], bool]] = []
@@ -265,21 +311,18 @@ class OpenWorldTabletopBackend:
             area = int(m.sum())
             if area < self.min_area_nadir_px or area > 26000:
                 continue
-            sheet_ov = float((m & sheet_union).sum()) / float(max(1, area))
-            ind_iou = self._max_individual_sheet_iou(m)
+            unocc_ov = float((m & unocc_sheet_union).sum()) / float(max(1, area))
+            unocc_iou = self._max_unoccupied_sheet_iou(m, occupied_sheets)
             h90, _, h_valid = self._mask_height_p90_p50(m, height_map if scene_depth_valid else None, k_erode)
             if scene_depth_valid and h90 is not None:
                 if (
-                    (sheet_ov > 0.65 and h90 < 0.65)
-                    or (sheet_ov > 0.35 and h90 < 0.40 and area > 7500)
-                    or (float(ry.confidence) < 0.35 and sheet_ov >= 0.25 and h90 < 0.45)
+                    (unocc_ov > 0.65 and h90 < 0.65)
+                    or (unocc_ov > 0.35 and h90 < 0.40 and area > 7500)
+                    or (float(ry.confidence) < 0.35 and unocc_ov >= 0.25 and h90 < 0.45)
                 ):
                     continue
             else:
-                unocc_iou = self._max_unoccupied_sheet_iou(m, occupied_sheets)
-                if (float(ry.confidence) >= 0.35 and unocc_iou > 0.62) or (
-                    float(ry.confidence) < 0.35 and ind_iou > 0.62
-                ):
+                if unocc_iou > 0.62:
                     continue
             yoloe_stage1.append((m, float(ry.confidence), h90, h_valid))
             if float(ry.confidence) >= 0.35:
@@ -416,13 +459,13 @@ class OpenWorldTabletopBackend:
                         continue
                     if float(lab_l_map[part].mean()) < (mat_l_med - 4.0) and float(edge_r[part].mean()) < 10.0:
                         continue
-                    sheet_ov = float((part & sheet_union).sum()) / float(max(1, p_area))
-                    ind_iou = self._max_individual_sheet_iou(part)
+                    unocc_ov = float((part & unocc_sheet_union).sum()) / float(max(1, p_area))
+                    unocc_iou = self._max_unoccupied_sheet_iou(part, occupied_sheets)
                     h90, _, _ = self._mask_height_p90_p50(part, height_map if scene_depth_valid else None, k_erode)
                     if scene_depth_valid and h90 is not None:
-                        if sheet_ov > 0.55 and h90 < 0.65:
+                        if unocc_ov > 0.55 and h90 < 0.65:
                             continue
-                    elif ind_iou > 0.55 or sheet_ov > 0.65:
+                    elif unocc_iou > 0.55 or unocc_ov > 0.65:
                         continue
                     ov = float((part & accepted_union).sum()) / float(max(1, p_area))
                     if ov < 0.25:
@@ -459,14 +502,24 @@ class OpenWorldTabletopBackend:
         sam_ms = 0.0
         final_items: List[Tuple[np.ndarray, str, float]] = []
         for inst, src, raw_conf in cand_items:
+            sam_deadline_ok = (
+                self._deadline_monotonic is None or (float(self._deadline_monotonic) - time.monotonic()) > 1.2
+            )
             needs_sam = (
                 (not fast_only)
+                and sam_deadline_ok
                 and self.use_sam_refine
                 and (self.sam is not None)
                 and (src in ("moge_geo", "self_dino") or (src == "yoloe_pf" and raw_conf < 0.35))
             )
             if needs_sam and self.sam is not None:
-                refined, applied, s_dt = self.sam.refine_mask(nadir_bgr, inst, work, sheet_union)
+                refined, applied, s_dt = self.sam.refine_mask(
+                    nadir_bgr,
+                    inst,
+                    work,
+                    sheet_union,
+                    deadline_monotonic=self._deadline_monotonic,
+                )
                 sam_ms += s_dt
                 if applied:
                     # 정제 결과가 빈 색종이로 확장되거나 기존 다른 인스턴스와 IoU>0.50으로 겹치면 원본 유지
@@ -491,12 +544,14 @@ class OpenWorldTabletopBackend:
                         src = f"{src}+sam"
             final_items.append((inst, src, raw_conf))
 
-        # 5) 어안 역투영 및 Proposal 구성
+        # 5) 색종이 노출 경계 혼입 제거 + 어안 역투영 및 Proposal 구성
+        nadir_hsv = cv2.cvtColor(nadir_bgr, cv2.COLOR_BGR2HSV)
         proposals: List[Proposal] = []
         tid = 1
         h_img, w_img = frame_bgr.shape[:2]
         fg_total = np.zeros((NADIR_H, NADIR_W), dtype=bool)
         for inst, src, raw_conf in final_items:
+            inst = self._trim_exposed_sheet_border(inst, nadir_hsv, height_map, scene_depth_valid)
             area_px = int(inst.sum())
             if area_px < self.min_area_nadir_px:
                 continue
@@ -557,6 +612,73 @@ class OpenWorldTabletopBackend:
             },
         }
 
+    def _trim_exposed_sheet_border(
+        self,
+        mask: np.ndarray,
+        nadir_hsv: np.ndarray,
+        height_map: Optional[np.ndarray],
+        scene_depth_valid: bool,
+    ) -> np.ndarray:
+        """색종이 ROI 안에서 마스크 경계에 연결된 노출 색종이(바닥) 화소만 잘라내고 물체 핵심은 보존한다."""
+        if int((mask & self.projector.sheet_union_mask).sum()) < 25:
+            return mask
+
+        cur = mask.astype(bool)
+        erode_k = np.ones((5, 5), dtype=np.uint8)
+        dil_edge_k = np.ones((max(1, int(CUP_MASK_CLEAN_DILATE_PX)), max(1, int(CUP_MASK_CLEAN_DILATE_PX))), dtype=np.uint8)
+        open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        min_area = int(getattr(self, "min_area_nadir_px", 200))
+
+        for mat_name, sm in self.projector.sheet_masks.items():
+            if int((cur & sm).sum()) < 25:
+                continue
+            hsv_rng = _SHEET_STRICT_HSV_RANGES.get(mat_name)
+            if hsv_rng is None:
+                continue
+            lo, hi = hsv_rng
+            strict_color = (cv2.inRange(nadir_hsv, np.asarray(lo, dtype=np.uint8), np.asarray(hi, dtype=np.uint8)) > 0) & sm & cur
+            if scene_depth_valid and height_map is not None:
+                # 반투명 비닐 가장자리는 더 낮은 바닥 높이(<0.75cm)만 노출 색종이로 보고, 종이/컵은 1.2cm 이하를 자른다.
+                h_thr = 0.75 if mat_name == "vinyl" else 1.2
+                strict_color &= (height_map < h_thr) | (~np.isfinite(height_map))
+            if int(strict_color.sum()) < 15:
+                continue
+
+            cur_u8 = cur.astype(np.uint8)
+            border = cur & (cv2.erode(cur_u8, erode_k) == 0)
+            n_sc, sc_lbls = cv2.connectedComponents(strict_color.astype(np.uint8))
+            remove_mask = np.zeros_like(cur, dtype=bool)
+            for sc_id in range(1, n_sc):
+                comp = sc_lbls == sc_id
+                if bool((comp & border).any()):
+                    remove_mask |= comp
+            if not remove_mask.any():
+                continue
+
+            # 선형 보간으로 생긴 1px 색 번짐 경계까지 정리(ROI & 현재 마스크 내부 한정)
+            remove_mask = (cv2.dilate(remove_mask.astype(np.uint8), dil_edge_k) > 0) & sm & cur
+            rem = cur & (~remove_mask)
+            rem_open = cv2.morphologyEx(rem.astype(np.uint8), cv2.MORPH_OPEN, open_k)
+            n_r, r_lbls, r_stats, _ = cv2.connectedComponentsWithStats(rem_open)
+            if n_r <= 1:
+                continue
+            best_id = 1 + int(np.argmax(r_stats[1:, cv2.CC_STAT_AREA]))
+            cleaned = r_lbls == best_id
+            clean_area = int(cleaned.sum())
+            orig_area = int(cur.sum())
+            if clean_area < min_area or float(clean_area) / float(max(1, orig_area)) < 0.14:
+                continue
+            oy, ox = np.where(cur)
+            cy, cx = np.where(cleaned)
+            shift_px = math.hypot(float(cx.mean()) - float(ox.mean()), float(cy.mean()) - float(oy.mean()))
+            if shift_px > 45.0:
+                continue
+            rem_strict_ratio = float((cleaned & strict_color).sum()) / float(max(1, clean_area))
+            if rem_strict_ratio >= 0.30:
+                continue
+            cur = cleaned
+        return cur
+
     def _mask_to_fisheye_poly_and_box(
         self,
         inst: np.ndarray,
@@ -599,7 +721,7 @@ class OpenWorldTabletopBackend:
         if n <= 1:
             return classified
         h_img, w_img = int(frame_shape[0]), int(frame_shape[1])
-        dil_k = np.ones((9, 9), dtype=np.uint8)
+        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         is_vinyl = [
             (mat == "vinyl" and lat is not None and not bool(getattr(lat, "is_ood", False)))
             for _p, mat, _mc, lat in classified
@@ -636,7 +758,8 @@ class OpenWorldTabletopBackend:
             groups.setdefault(_find(idx), []).append(idx)
 
         merged_out: List[Tuple[Proposal, str, float, Any]] = []
-        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+        work_mask = getattr(self.projector, "work_mask", None)
         for _root, idxs in groups.items():
             if len(idxs) == 1:
                 merged_out.append(classified[idxs[0]])
@@ -646,6 +769,8 @@ class OpenWorldTabletopBackend:
             for p_k, _m, _mc, _l in items:
                 merged_nadir |= p_k.mask_nadir
             bridged = cv2.morphologyEx(merged_nadir.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
+            if work_mask is not None and work_mask.shape == bridged.shape:
+                bridged &= work_mask
             poly_box = self._mask_to_fisheye_poly_and_box(bridged, h_img, w_img)
             if poly_box is None:
                 poly_box = (items[0][0].box_xyxy, items[0][0].mask_px)
@@ -677,12 +802,26 @@ class OpenWorldTabletopBackend:
         frame_bgr: np.ndarray,
         *,
         latent_classifier: Optional[Any] = None,
+        latent_mode: str = "assist",
         fast_only: bool = False,
-        mask_latent_crop: bool = False,
+        mask_latent_crop: Optional[bool] = None,
         occupied_sheets: Optional[Set[str]] = None,
     ) -> Tuple[DetectionBatch, Dict[str, Any]]:
-        """전단 Proposal -> P0/P1 재질·OOD·맞닿은 비닐 병합·자세·시차 보정 -> 공통 DetectionBatch 생성."""
+        """전단 Proposal -> P0/P1 재질·OOD·색종이 필터·맞닿은 비닐 병합·컵 마커·자세·시차 보정 -> 공통 DetectionBatch 생성."""
         proposals, debug = self.propose(frame_bgr, fast_only=fast_only, occupied_sheets=occupied_sheets)
+        eff_latent_mode = str(latent_mode or "assist")
+        assist_latent = eff_latent_mode == "assist"
+        helper = self._get_sheet_helper()
+        hsv_full = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+        sheet_visible = helper.sheet_visible_ratios(hsv_full)
+        if mask_latent_crop is None:
+            prep_mode = str(getattr(latent_classifier, "preprocess_mode", "raw") or "raw")
+            use_masked_crop = prep_mode != "raw"
+        else:
+            use_masked_crop = bool(mask_latent_crop)
+
+        latent_notes: List[str] = []
+        sheet_filter_notes: List[str] = []
         classified: List[Tuple[Proposal, str, float, Any]] = []
         for p in proposals:
             x1, y1, x2, y2 = p.box_xyxy
@@ -694,18 +833,51 @@ class OpenWorldTabletopBackend:
             mat = p.raw_material
             mat_conf = round(min(0.35, float(p.confidence)), 4)
             lat_res = None
-            if latent_classifier is not None:
-                lcrop = mask_crop_with_polygon(crop_bgr, mask_in_crop, dilate_px=2, pad_val=114) if mask_latent_crop else crop_bgr
-                lat_res = latent_classifier.classify(lcrop)
-                p_targets = [float(lat_res.probs_mat.get(k, 0.0)) for k in ("paper", "vinyl", "plastic")]
-                max_target_prob = max(p_targets) if p_targets else 0.0
-                if not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
-                    mat = lat_res.material
-                    mat_conf = round(float(lat_res.probs_mat.get(mat, p.confidence)), 4)
-                else:
-                    # 존재 신뢰도 vs 재질 신뢰도 분리: OOD/other는 항상 낮은 재질 신뢰도로 내려 VLM 에스컬레이션 보장
-                    mat = "other"
-                    mat_conf = round(min(0.35, max_target_prob), 4)
+            if latent_classifier is not None and eff_latent_mode != "off":
+                lcrop = mask_crop_with_polygon(crop_bgr, mask_in_crop, dilate_px=2, pad_val=114) if use_masked_crop else crop_bgr
+                try:
+                    lat_res = latent_classifier.classify(lcrop)
+                except Exception as exc:
+                    latent_notes.append(f"latent 예외 #{p.track_id}: {exc}")
+                    lat_res = None
+                if lat_res is not None and assist_latent:
+                    if bool(getattr(lat_res, "is_bg_fp", False)):
+                        note = f"기각 #{p.track_id}: latent is_bg_fp=True"
+                        latent_notes.append(note)
+                        sheet_filter_notes.append(note)
+                        continue
+                    p_targets = [float(lat_res.probs_mat.get(k, 0.0)) for k in ("paper", "vinyl", "plastic")]
+                    max_target_prob = max(p_targets) if p_targets else 0.0
+                    if not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
+                        mat = lat_res.material
+                        mat_conf = round(float(lat_res.probs_mat.get(mat, p.confidence)), 4)
+                    else:
+                        # 존재 신뢰도 vs 재질 신뢰도 분리: OOD/other는 항상 낮은 재질 신뢰도로 내려 VLM 에스컬레이션 보장
+                        mat = "other"
+                        mat_conf = round(min(0.35, max_target_prob), 4)
+
+            # 색종이+테이프 광택 3단 필터 (실제 깊이>=1.0cm가 입증된 3D 실물은 R2 평면 오검출 규칙으로 지우지 않는다)
+            pts_z0_chk = self.projector.nadir_pts_to_robot_xy(self.projector.fisheye_pts_to_nadir(poly_arr), z_cm=0.0)
+            if len(pts_z0_chk) >= 3 and np.all(np.isfinite(pts_z0_chk)) and crop_bgr.size > 0:
+                hsv_crop = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+                fp_score = max(float(p.confidence), float(mat_conf))
+                verdict, v_reason = helper._sheet_fp_verdict(
+                    hsv_crop,
+                    pts_z0_chk,
+                    occupied_sheets,
+                    detected_mat=mat,
+                    score=fp_score,
+                    mask_in_crop=mask_in_crop,
+                    sheet_visible=sheet_visible,
+                )
+                depth_3d_real = bool(p.valid_depth and p.height_p90_cm is not None and float(p.height_p90_cm) >= 1.0)
+                if verdict == "drop" and (not depth_3d_real or v_reason.startswith("R1 ")):
+                    sheet_filter_notes.append(f"기각 #{p.track_id}({mat}): {v_reason}")
+                    continue
+                if verdict == "occluded" and assist_latent and lat_res is not None and bool(getattr(lat_res, "is_bg_fp", False)):
+                    sheet_filter_notes.append(f"기각 #{p.track_id}({mat}): {v_reason}+bg_fp")
+                    continue
+
             classified.append((p, mat, mat_conf, lat_res))
 
         classified = self._merge_touching_vinyl_proposals(classified, frame_bgr.shape[:2])
@@ -715,9 +887,14 @@ class OpenWorldTabletopBackend:
         crops_bgr: Dict[int, np.ndarray] = {}
         masks_px: Dict[int, List[List[float]]] = {}
         footprints_cm: Dict[int, List[List[float]]] = {}
+        grasp_axes_px: Dict[int, List[List[float]]] = {}
         cup_observations: Dict[int, Any] = {}
         grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
         latent_results: Dict[int, Any] = {}
+        sheet_overlap_cm2: Dict[int, float] = {}
+        rim_hints_cm: Dict[int, List[float]] = {}
+        height_map_cm = debug.get("height_map_cm")
+        assist_cfg = helper.latent_assist_cfg
 
         for p, mat, mat_conf, lat_res in classified:
             if lat_res is not None:
@@ -725,44 +902,144 @@ class OpenWorldTabletopBackend:
             x1, y1, x2, y2 = p.box_xyxy
             crop_bgr = frame_bgr[y1:y2, x1:x2].copy()
             poly_arr = np.asarray(p.mask_px, dtype=float)
+            nadir_poly_arr = self.projector.fisheye_pts_to_nadir(poly_arr)
+            pts_z0 = self.projector.nadir_pts_to_robot_xy(nadir_poly_arr, z_cm=0.0)
+            if len(pts_z0) < 3 or not np.all(np.isfinite(pts_z0)):
+                continue
 
             init_z = 2.0 if mat in ("paper", "other") else (1.2 if mat == "vinyl" else 2.25)
-            rob_init = self.projector.nadir_pts_to_robot_xy(
-                self.projector.fisheye_pts_to_nadir(poly_arr), z_cm=init_z
-            )
+            rob_init = self.projector.nadir_pts_to_robot_xy(nadir_poly_arr, z_cm=init_z)
+            if len(rob_init) < 3 or not np.all(np.isfinite(rob_init)):
+                continue
             cx0, cy0, w0, l0, u_maj0, _, _ = _rect_geometry(rob_init)
             posture, height_cm = estimate_height_and_posture(mat, cx0, cy0, w0, l0, u_maj0, self.projector.c_rob)
+            overlap_mat, overlap_cm2 = helper._sheet_overlap(pts_z0)
+            sheet_overlap_cm2[p.track_id] = overlap_cm2
+
+            # 플라스틱 바닥 빨간 원 마커·대칭 정립/사다리꼴 누움 보정 (`live_detector.py` 단일 규칙 공유)
+            red_ratio_val = 0.0
+            red_xy_cm: Optional[Tuple[float, float]] = None
+            local_poly = poly_arr - np.array([float(x1), float(y1)], dtype=float)
+            if mat == "plastic":
+                red_ratio_val, _, red_px_c = _detect_red_bottom_marker(crop_bgr, (x1, y1, x2, y2), local_poly)
+                aspect0 = l0 / max(w0, 0.1)
+                inv_red_thr = (
+                    CUP_RED_ON_PLASTIC_SHEET_INVERTED_MIN_RATIO
+                    if overlap_mat == "plastic"
+                    else CUP_RED_INVERTED_MIN_RATIO
+                )
+                if red_ratio_val >= inv_red_thr and aspect0 <= 1.32:
+                    posture, height_cm = "inverted", CUP_UPRIGHT_HEIGHT_CM
+                elif (
+                    posture == "lying"
+                    and red_ratio_val < inv_red_thr
+                    and red_px_c is None
+                    and w0 >= CUP_UPRIGHT_MIN_WIDTH_CM
+                    and aspect0 <= CUP_SYMMETRIC_UPRIGHT_MAX_ASPECT
+                ):
+                    taper0 = _analyze_footprint_taper(pts_z0)
+                    if taper0 is not None and taper0[4] < CUP_SYMMETRIC_UPRIGHT_MAX_ASYM_CM:
+                        posture, height_cm = "standing", CUP_UPRIGHT_HEIGHT_CM
+                elif (
+                    posture == "standing"
+                    and red_ratio_val < inv_red_thr
+                    and w0 >= CUP_UPRIGHT_MIN_WIDTH_CM
+                ):
+                    taper0 = _analyze_footprint_taper(pts_z0)
+                    if taper0 is not None and taper0[4] >= CUP_LYING_DEMOTE_MIN_ASYM_CM:
+                        posture, height_cm = "lying", _lying_plastic_height_cm(w0)
+                if red_px_c is not None:
+                    red_proj_z = CUP_INVERTED_TOP_Z_CM if posture == "inverted" else round(height_cm * 0.5, 2)
+                    rz = self.projector.nadir_pts_to_robot_xy(
+                        self.projector.fisheye_pts_to_nadir(np.array([red_px_c], dtype=float)), z_cm=red_proj_z
+                    )[0]
+                    if np.all(np.isfinite(rz)):
+                        red_xy_cm = (round(float(rz[0]), 2), round(float(rz[1]), 2))
+
+            # 잠재 자세 보정 (`assist`일 때만 적용 — `shadow` 모드 오염 금지)
+            latent_cup_lying = bool(
+                assist_latent
+                and lat_res is not None
+                and getattr(lat_res, "posture", None) == "cup_lying"
+                and float((getattr(lat_res, "probs_pos", {}) or {}).get("cup_lying", 0.0))
+                >= float(assist_cfg.get("cup_lying_min_prob", 0.70))
+            )
+            narrow_standing = posture == "standing" and float(w0) < CUP_UPRIGHT_MIN_WIDTH_CM
+            if latent_cup_lying and mat == "plastic" and posture != "inverted" and not narrow_standing:
+                posture, height_cm = "lying", _lying_plastic_height_cm(w0)
+                latent_notes.append(f"latent 자세 보정 #{p.track_id}: plastic→lying(cup_lying, h={height_cm}cm)")
 
             r0_cam = math.hypot(cx0 - float(self.projector.c_rob[0]), cy0 - float(self.projector.c_rob[1]))
-            if p.valid_depth and p.height_p90_cm is not None:
-                probs_pos = getattr(lat_res, "probs_pos", None) if lat_res is not None else None
-                if mat in ("plastic", "other"):
-                    _, fused_pos = fuse_cylinder_posture_log_odds(
-                        w0, r0_cam, l0 / max(w0, 0.1), depth_height_cm=p.height_p90_cm, depth_valid=True, probs_pos=probs_pos
-                    )
-                    if fused_pos in ("standing", "lying"):
-                        posture = fused_pos
-                if mat == "other":
-                    height_cm = round(min(16.0, max(0.8, float(p.height_p90_cm))), 2)
-                else:
-                    height_cm = fuse_height_cm(height_cm, p.height_p90_cm, material=mat, posture=posture, mask_area_px=p.nadir_area_px)
-            elif lat_res is not None and mat == "plastic" and posture == "standing":
-                near_guard = r0_cam < 11.0 and (l0 / max(w0, 0.1)) <= 1.25
-                if not near_guard and float(lat_res.probs_pos.get("lying_cyl", 0.0)) >= 0.70:
-                    posture, height_cm = "lying", round(min(6.6, max(3.2, w0 * 0.92)), 2)
+            near_upright_guard = r0_cam < float(assist_cfg.get("near_standing_guard_r_cm", 11.0)) and (
+                l0 / max(w0, 0.1)
+            ) <= float(assist_cfg.get("near_standing_guard_max_aspect", 1.25))
+            lying_cyl_prob = (
+                float((getattr(lat_res, "probs_pos", {}) or {}).get("lying_cyl", 0.0))
+                if lat_res is not None
+                else 0.0
+            )
+            if (
+                assist_latent
+                and lat_res is not None
+                and mat == "plastic"
+                and posture == "standing"
+                and not near_upright_guard
+                and lying_cyl_prob >= float(assist_cfg.get("lying_cyl_min_prob", 0.70))
+            ):
+                posture, height_cm = "lying", _lying_plastic_height_cm(w0)
+                latent_notes.append(f"latent 자세 보정 #{p.track_id}: plastic→lying(lying_cyl p={lying_cyl_prob:.2f}, h={height_cm}cm)")
 
-            is_up_cup = mat == "plastic" and posture == "standing" and w0 >= CUP_UPRIGHT_MIN_WIDTH_CM
-            plane_z = round(height_cm * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
-            rob_pts = self.projector.nadir_pts_to_robot_xy(self.projector.fisheye_pts_to_nadir(poly_arr), z_cm=plane_z)
+            if p.valid_depth and p.height_p90_cm is not None:
+                d_h = float(p.height_p90_cm)
+                if mat == "plastic" and posture != "inverted":
+                    probs_pos = getattr(lat_res, "probs_pos", None) if (assist_latent and lat_res is not None) else None
+                    _, fused_pos = fuse_cylinder_posture_log_odds(
+                        w0, r0_cam, l0 / max(w0, 0.1), depth_height_cm=d_h, depth_valid=True, probs_pos=probs_pos
+                    )
+                    if fused_pos == "lying" and posture == "standing" and not near_upright_guard:
+                        posture = "lying"
+                        height_cm = fuse_height_cm(
+                            _lying_plastic_height_cm(w0), d_h, material=mat, posture="lying", mask_area_px=p.nadir_area_px
+                        )
+                    elif fused_pos == "standing" and posture == "lying":
+                        posture = "standing"
+                        height_cm = YAKULT_STANDING_HEIGHT_CM if w0 <= YAKULT_MAX_WIDTH_CM else CUP_UPRIGHT_HEIGHT_CM
+                    else:
+                        height_cm = fuse_height_cm(
+                            height_cm, d_h, material=mat, posture=posture, mask_area_px=p.nadir_area_px
+                        )
+                elif mat == "paper":
+                    height_cm = round(min(16.0, max(d_h, 0.85 * float(height_cm), 0.8)), 2)
+                elif mat == "other":
+                    height_cm = round(min(16.0, max(0.8, d_h)), 2)
+                else:
+                    height_cm = fuse_height_cm(
+                        height_cm, d_h, material=mat, posture=posture, mask_area_px=p.nadir_area_px
+                    )
+
+            if mat == "plastic" and posture == "inverted":
+                plane_z = CUP_INVERTED_TOP_Z_CM
+            else:
+                is_up_cup = mat == "plastic" and posture in ("standing", "upright") and w0 >= CUP_UPRIGHT_MIN_WIDTH_CM
+                plane_z = round(height_cm * (CUP_UPRIGHT_PROJ_PLANE_RATIO if is_up_cup else 0.5), 2)
+            rob_pts = self.projector.nadir_pts_to_robot_xy(nadir_poly_arr, z_cm=plane_z)
+            if len(rob_pts) < 3 or not np.all(np.isfinite(rob_pts)):
+                continue
             cx, cy, width_cm, length_cm, u_maj, u_min, grasp_yaw = _rect_geometry(rob_pts)
             # 측벽 보정 먼저 -> 그 결과 위에서 내접원 파지 중심 보정(_choose_grasp_center)
-            if p.valid_depth and mat in ("paper", "other") and height_cm >= 3.5:
+            if p.valid_depth and (mat == "paper" or (mat == "other" and height_cm >= 3.5)):
                 cx, cy, width_cm, length_cm = correct_box_sidewall_geometry(
                     cx, cy, width_cm, length_cm, u_min, u_maj, height_cm, self.projector.c_rob
                 )
             (cx, cy), shift_info = _choose_grasp_center(mat, rob_pts, (cx, cy))
+            if not self._in_workspace_xy(cx, cy):
+                continue
             if shift_info is not None:
                 grasp_center_shifts[p.track_id] = shift_info
+
+            p_a = [cx - 0.5 * width_cm * u_min[0], cy - 0.5 * width_cm * u_min[1], plane_z]
+            p_b = [cx + 0.5 * width_cm * u_min[0], cy + 0.5 * width_cm * u_min[1], plane_z]
+            axis_px = self._project_points_3d_to_fisheye(np.array([p_a, p_b], dtype=float))
 
             obj = DetectedObject(
                 track_id=p.track_id,
@@ -783,19 +1060,115 @@ class OpenWorldTabletopBackend:
             masks_px[p.track_id] = p.mask_px
             fp_cm = [[round(float(rx), 2), round(float(ry), 2)] for rx, ry in rob_pts]
             footprints_cm[p.track_id] = fp_cm
-            cup_obs = analyze_cup_observation(obj, fp_cm, crop_bgr=crop_bgr)
+            grasp_axes_px[p.track_id] = [[round(float(ax), 1), round(float(ay), 1)] for ax, ay in axis_px]
+
+            cup_kwargs: Dict[str, Any] = dict(
+                crop_bgr=crop_bgr,
+                red_marker_xy_cm=red_xy_cm,
+                red_ratio=red_ratio_val,
+                latent_posture="cup_lying" if latent_cup_lying else None,
+            )
+            cup_obs = analyze_cup_observation(obj, fp_cm, **cup_kwargs)
+            raw_cup_posture = cup_obs.posture if cup_obs is not None else posture
+            # 색종이에 걸친 컵 정제 + 형상 신뢰 검증 (`cup_mask_trust`)
+            if (
+                cup_obs is not None
+                and mat == "plastic"
+                and overlap_mat is not None
+                and overlap_cm2 >= float(helper.cup_mask_trust["sheet_overlap_min_cm2"])
+                and cup_obs.is_cup_like
+            ):
+                mask_in_crop_u8 = np.zeros(crop_bgr.shape[:2], dtype=np.uint8)
+                cv2.fillPoly(mask_in_crop_u8, [local_poly.astype(np.int32).reshape(-1, 1, 2)], 1)
+                hsv_crop_cup = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2HSV)
+                clean_px = helper._clean_cup_mask_px(hsv_crop_cup, mask_in_crop_u8, overlap_mat, (x1, y1))
+                clean_note = "정리 실패(원래 마스크 사용)"
+                obj_clean = None
+                fp_clean = None
+                axis_px_clean = None
+                simp_clean_px = None
+                shift_clean = None
+                if clean_px is not None:
+                    simp_clean_px = _simplify_polygon_px(clean_px)
+                    clean_rob = self.projector.nadir_pts_to_robot_xy(
+                        self.projector.fisheye_pts_to_nadir(np.asarray(simp_clean_px, dtype=float)), z_cm=plane_z
+                    )
+                    if len(clean_rob) >= 3 and np.all(np.isfinite(clean_rob)):
+                        fp_clean = [[round(float(rx), 2), round(float(ry), 2)] for rx, ry in clean_rob]
+                        cx_c, cy_c, w_c, l_c, _, u_min_c, yaw_c = _rect_geometry(clean_rob)
+                        (cx_c, cy_c), shift_clean = _choose_grasp_center(mat, clean_rob, (cx_c, cy_c))
+                        p_a_c = [cx_c - 0.5 * w_c * u_min_c[0], cy_c - 0.5 * w_c * u_min_c[1], plane_z]
+                        p_b_c = [cx_c + 0.5 * w_c * u_min_c[0], cy_c + 0.5 * w_c * u_min_c[1], plane_z]
+                        axis_px_clean = self._project_points_3d_to_fisheye(np.array([p_a_c, p_b_c], dtype=float))
+                        obj_clean = replace(
+                            obj,
+                            x_cm=round(cx_c, 2),
+                            y_cm=round(cy_c, 2),
+                            width_cm=round(w_c, 2),
+                            length_cm=round(l_c, 2),
+                            grasp_yaw_deg=yaw_c,
+                        )
+                        cup_obs = analyze_cup_observation(obj_clean, fp_clean, **cup_kwargs)
+                        clean_note = f"엄격 색 제거 마스크 {len(fp_clean)}점"
+                bad_shape = (cup_obs.posture != raw_cup_posture) or (
+                    cup_obs.posture == "lying"
+                    and (
+                        float(cup_obs.bottom_width_cm) < float(helper.cup_mask_trust["min_bottom_width_cm"])
+                        or float(cup_obs.taper_asym_cm) > float(helper.cup_mask_trust["max_taper_asym_cm"])
+                    )
+                )
+                if bad_shape:
+                    cup_obs = replace(
+                        cup_obs,
+                        shape_untrusted=True,
+                        reason=(
+                            f"{cup_obs.reason} | 형상 불신: {overlap_mat} 색종이 겹침 {overlap_cm2:.1f}cm², {clean_note}, "
+                            f"바닥 폭 {cup_obs.bottom_width_cm:.2f}cm 비대칭 {cup_obs.taper_asym_cm:.2f}cm"
+                        ),
+                    )
+                elif obj_clean is not None and fp_clean is not None and simp_clean_px is not None:
+                    objects[-1] = obj_clean
+                    footprints_cm[p.track_id] = fp_clean
+                    masks_px[p.track_id] = simp_clean_px
+                    if axis_px_clean is not None:
+                        grasp_axes_px[p.track_id] = [[round(float(ax), 1), round(float(ay), 1)] for ax, ay in axis_px_clean]
+                    if shift_clean is not None:
+                        grasp_center_shifts[p.track_id] = shift_clean
+                latent_notes.append(
+                    f"#{p.track_id} 색종이 겹침 컵 {overlap_mat} {overlap_cm2:.1f}cm²: {clean_note} → {cup_obs.posture} "
+                    f"바닥 {cup_obs.bottom_xy_cm} 입구 {cup_obs.mouth_xy_cm} 불신={cup_obs.shape_untrusted}"
+                )
             if cup_obs is not None:
                 cup_observations[p.track_id] = cup_obs
 
+            if p.valid_depth and mat == "plastic" and height_map_cm is not None and p.mask_nadir.size > 0:
+                rim_info = find_rim_point_from_height_map(
+                    height_map_cm,
+                    p.mask_nadir,
+                    world_xy_grid=(self.projector.x_z0_cm, self.projector.y_z0_cm),
+                )
+                if rim_info is not None and "world_xy_cm" in rim_info:
+                    rx0, ry0 = rim_info["world_xy_cm"]
+                    rh = float(rim_info.get("rim_height_cm", height_cm))
+                    rx_corr, ry_corr = project_z0_xy_to_height_xy(rx0, ry0, rh, self.projector.c_rob)
+                    rim_hints_cm[p.track_id] = [rx_corr, ry_corr]
+
+        overlaps = _compute_footprint_overlaps(footprints_cm)
         batch = DetectionBatch(
             objects=objects,
             boxes_px=boxes_px,
             crops_bgr=crops_bgr,
             masks_px=masks_px,
             footprints_cm=footprints_cm,
+            grasp_axes_px=grasp_axes_px,
+            overlaps=overlaps,
             cup_observations=cup_observations,
             grasp_center_shifts=grasp_center_shifts,
             latent_results=latent_results,
+            latent_notes=latent_notes,
+            sheet_overlap_cm2=sheet_overlap_cm2,
+            sheet_filter_notes=sheet_filter_notes,
+            rim_hints_cm=rim_hints_cm,
         )
         debug["latent_results"] = latent_results
         return batch, debug
@@ -805,14 +1178,16 @@ class OpenWorldTabletopBackend:
         frame_bgr: np.ndarray,
         *,
         latent_classifier: Optional[Any] = None,
+        latent_mode: str = "assist",
         fast_only: bool = False,
-        mask_latent_crop: bool = False,
+        mask_latent_crop: Optional[bool] = None,
         occupied_sheets: Optional[Set[str]] = None,
     ) -> DetectionBatch:
         """기존 LiveRibbonDetector.detect_frame()과 동일한 DetectionBatch 계약으로 검출 결과를 반환한다."""
         batch, _ = self._evaluate_scene(
             frame_bgr,
             latent_classifier=latent_classifier,
+            latent_mode=latent_mode,
             fast_only=fast_only,
             mask_latent_crop=mask_latent_crop,
             occupied_sheets=occupied_sheets,
@@ -824,13 +1199,15 @@ class OpenWorldTabletopBackend:
         frame_bgr: np.ndarray,
         *,
         latent_classifier: Optional[Any] = None,
+        latent_mode: str = "assist",
         fast_only: bool = False,
-        mask_latent_crop: bool = False,
+        mask_latent_crop: Optional[bool] = None,
     ) -> Tuple[List[DetectedObject], Dict[str, Any]]:
         """전단 Proposal -> P0/P1 재질·OOD·자세·시차 보정 -> DetectedObject 리스트 생성."""
         batch, debug = self._evaluate_scene(
             frame_bgr,
             latent_classifier=latent_classifier,
+            latent_mode=latent_mode,
             fast_only=fast_only,
             mask_latent_crop=mask_latent_crop,
         )

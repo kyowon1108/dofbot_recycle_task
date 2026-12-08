@@ -148,8 +148,13 @@ def fuse_cylinder_posture_log_odds(
 
     score = 0.0
     if has_depth:
-        ratio_term = (float(depth_height_cm) - 1.25 * max(0.5, float(w0_cm))) / 1.5
-        score += float(alpha_d) * max(-2.0, min(2.0, ratio_term))
+        assert depth_height_cm is not None
+        # 정립 요플레 컵(넓은 플랜지 w0>=5.7cm, 등방 aspect<=1.25, h>=5.2cm)은 야쿠르트용 1.25*w0 비율식에
+        # 넣으면 h/w≈0.91<1.25로 음수가 되어 lying으로 오판하므로 깊이 항을 중립(0.0)으로 둔다.
+        is_wide_upright_cup = float(w0_cm) >= 5.7 and float(aspect0) <= 1.25 and float(depth_height_cm) >= 5.2
+        if not is_wide_upright_cup:
+            ratio_term = (float(depth_height_cm) - 1.25 * max(0.5, float(w0_cm))) / 1.5
+            score += float(alpha_d) * max(-2.0, min(2.0, ratio_term))
     if has_visual and probs_pos is not None:
         p_stand = float(probs_pos.get("standing_cyl", 0.0)) + float(probs_pos.get("cup_upright_inv", 0.0)) + float(eps)
         p_lying = float(probs_pos.get("lying_cyl", 0.0)) + float(probs_pos.get("cup_lying", 0.0)) + float(eps)
@@ -414,6 +419,7 @@ class _MoGePersistentWorker:
     """MoGe-2 상주 stdin/stdout JSON 워커 (모델 콜드 로드 제거)."""
 
     def __init__(self, python_bin: Path, moge_repo: Path, load_timeout_s: float = 45.0) -> None:
+        import collections
         import os
 
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONUNBUFFERED": "1"}
@@ -429,9 +435,11 @@ class _MoGePersistentWorker:
         )
         self._finalizer = weakref.finalize(self, _stop_moge_proc, self.proc)
         self._lines: queue.Queue[Optional[str]] = queue.Queue()
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
         self._lock = threading.Lock()
         self._next_id = 0
         threading.Thread(target=self._pump, daemon=True).start()
+        threading.Thread(target=self._pump_stderr, daemon=True).start()
         ready = self._read_reply(load_timeout_s)
         if ready.get("event") != "ready":
             self.close()
@@ -442,6 +450,17 @@ class _MoGePersistentWorker:
         for line in self.proc.stdout:
             self._lines.put(line)
         self._lines.put(None)
+
+    def _pump_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            for line in self.proc.stderr:
+                s = line.rstrip()
+                if s:
+                    self._stderr_tail.append(s)
+        except (OSError, ValueError):
+            pass
 
     def _read_reply(self, timeout_s: float) -> Dict[str, Any]:
         import time

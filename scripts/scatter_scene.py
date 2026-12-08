@@ -15,12 +15,13 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
 import time
 import urllib.request
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.request import ProxyHandler, build_opener
 
 for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
@@ -36,7 +37,9 @@ from dofbot_hybrid.orchestrator import (  # noqa: E402
     OrchestratorSettings,
     PickPlan,
     build_hardware_orchestrator,
+    finger_gap_cm,
     load_orchestrator_settings,
+    object_obstacle,
 )
 from dofbot_hybrid.perception import DetectorFactory, PROPOSAL_BACKENDS, SceneDetector  # noqa: E402
 from dofbot_hybrid.vision_bridge import DetectedObject  # noqa: E402
@@ -60,6 +63,7 @@ class SceneScatterer:
         cam_url: str,
         robot_url: str,
         only_material: Optional[str] = None,
+        allow_reposition: bool = False,
         vinyl_xy: Optional[Tuple[float, float]] = None,
         plastic_xy: Optional[Tuple[float, float]] = None,
         paper_xy: Optional[Tuple[float, float]] = None,
@@ -74,6 +78,7 @@ class SceneScatterer:
         if paper_xy is not None:
             targets["paper"] = (float(paper_xy[0]), float(paper_xy[1]))
         self.only_material = only_material
+        self.allow_reposition = bool(allow_reposition)
         self.cam_url = cam_url
         self.robot_url = robot_url
         self.base_settings = settings
@@ -84,6 +89,9 @@ class SceneScatterer:
             on_sheet_exit_margin_cm=2.5,
         )
         self.latest_batch: Optional[DetectionBatch] = None
+        self.pre_pick_objects: List[DetectedObject] = []
+        self.collateral_loss: Optional[Dict[str, Any]] = None
+        self.last_park_status: Dict[str, Any] = {}
 
     @staticmethod
     def relabel_sheet_others(
@@ -123,18 +131,11 @@ class SceneScatterer:
         )
         return self.relabel_sheet_others(batch, self.orig_sheet_centers) if relabel else batch
 
-    def prepare_only_targets(self) -> None:
-        """`--only` 지정 시 나머지 재질 목표 좌표를 현 위치로 고정해 장애물 정보만 유지한다."""
-        if self.only_material is None:
-            return
-        targets = dict(self.scatter_settings.sheet_centers_cm)
-        probe_frame = self.detector.grab_frame(self.cam_url)
-        self.detector.reset_history()
-        probe_batch = self._detect(probe_frame, occupied_set=ALL_SHEETS_OCCUPIED, fast_only=False, relabel=True)
-        for po in probe_batch.objects:
-            if po.material != self.only_material and po.material in targets:
-                targets[po.material] = (float(po.x_cm), float(po.y_cm))
-        self.scatter_settings = replace(self.scatter_settings, sheet_centers_cm=targets)
+    def set_deadline(self, deadline_monotonic: Optional[float]) -> None:
+        self.detector.set_deadline(deadline_monotonic)
+
+    def __call__(self) -> List[DetectedObject]:
+        return self.vision()
 
     def vision(self) -> List[DetectedObject]:
         time.sleep(0.35)
@@ -145,30 +146,83 @@ class SceneScatterer:
             batch = self._detect(frame, occupied_set=ALL_SHEETS_OCCUPIED, fast_only=False, relabel=True)
         assert batch is not None
         self.latest_batch = batch
+        self.pre_pick_objects = list(batch.objects)
         return list(batch.objects)
 
     def after_scatter_check(self, plan: PickPlan) -> bool:
+        self.collateral_loss = None
         time.sleep(float(self.base_settings.settle_s))
-        self.detector.reset_history()
-        frame = self.detector.grab_frame(self.cam_url)
-        v_batch = self._detect(frame, occupied_set=ALL_SHEETS_OCCUPIED, fast_only=True, relabel=False)
         tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
         gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
-        at_target = any(
-            (o.material == plan.target.material or o.material == "other") and math.hypot(o.x_cm - tx, o.y_cm - ty) <= 6.5
-            for o in v_batch.objects
-        )
-        left_origin = not any(
-            math.hypot(o.x_cm - gx, o.y_cm - gy) <= 2.5
-            for o in v_batch.objects
-        )
-        return at_target or left_origin
+        same_place = math.hypot(tx - gx, ty - gy) <= 4.5
+        pre_objs = list(self.pre_pick_objects)
+        preexisting_at_drop = [
+            (float(o.x_cm), float(o.y_cm))
+            for o in pre_objs
+            if o.track_id != plan.target.track_id and math.hypot(o.x_cm - tx, o.y_cm - ty) <= 6.5
+        ]
+        neighbors = [
+            o
+            for o in pre_objs
+            if o.track_id != plan.target.track_id
+            and math.hypot(o.x_cm - gx, o.y_cm - gy) > 3.0
+            and (o.material in ("paper", "vinyl", "plastic") or float(o.confidence) >= 0.35)
+        ]
+
+        last_loss: Optional[Dict[str, Any]] = None
+        for attempt in range(2):
+            if attempt > 0:
+                time.sleep(0.35)
+            self.detector.reset_history()
+            frame = self.detector.grab_frame(self.cam_url)
+            # 1차는 fast_only=True로 빠르게 검사하고, 이웃 누락이 의심되면 2차에서 풀 깊이(MoGe-2)로 재확인해 허위 유실 방지
+            v_batch = self._detect(
+                frame,
+                occupied_set=ALL_SHEETS_OCCUPIED,
+                fast_only=(attempt == 0),
+                relabel=False,
+            )
+
+            at_target = any(
+                (o.material == plan.target.material or o.material == "other")
+                and math.hypot(o.x_cm - tx, o.y_cm - ty) <= 6.5
+                and (
+                    same_place
+                    or not any(math.hypot(o.x_cm - px, o.y_cm - py) <= 2.2 for px, py in preexisting_at_drop)
+                )
+                for o in v_batch.objects
+            )
+            left_origin = same_place or (
+                not any(math.hypot(o.x_cm - gx, o.y_cm - gy) <= 2.5 for o in v_batch.objects)
+            )
+            moved_ok = bool(at_target and left_origin)
+
+            missing_nb: Optional[Dict[str, Any]] = None
+            for nb in neighbors:
+                present = any(
+                    math.hypot(float(v.x_cm) - float(nb.x_cm), float(v.y_cm) - float(nb.y_cm)) <= 4.8
+                    for v in v_batch.objects
+                )
+                if not present:
+                    missing_nb = {
+                        "material": nb.material,
+                        "expected_xy": [round(float(nb.x_cm), 2), round(float(nb.y_cm), 2)],
+                        "remaining_count": len(v_batch.objects),
+                    }
+                    break
+
+            if moved_ok and missing_nb is None:
+                return True
+            last_loss = missing_nb
+
+        if last_loss is not None:
+            self.collateral_loss = last_loss
+        return False
 
     def run(self, *, snapshot_out: Path) -> Dict[str, Any]:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from run_real_round import _safe_return_to_park  # noqa: E402
 
-        self.prepare_only_targets()
         speed_cli = HardwareClient(robot_base_url=self.robot_url, dry_run=False, timeout_s=5.0)
         prev_pol = "risk"
         try:
@@ -178,35 +232,107 @@ class SceneScatterer:
             pass
 
         res = None
+        pre_park_res: Dict[str, Any] = {"ok": False, "status": "park_failed", "reason": "not_checked"}
+        post_park_res: Dict[str, Any] = {"ok": True, "status": "skipped"}
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
         try:
-            _safe_return_to_park(self.robot_url, self.base_settings)
-            orch: OracleOrchestrator = build_hardware_orchestrator(
-                Path("/dev/null"),
-                approved=True,
-                robot_base_url=self.robot_url,
-                cam_base_url=self.cam_url,
-                recorder=None,
-                settings=self.scatter_settings,
-            )
-            orch.vision = self.vision
-            orch.footprint_fn = lambda o: (self.latest_batch.footprints_cm.get(o.track_id) if self.latest_batch else None)
-            orch.cup_obs_fn = lambda o: (self.latest_batch.cup_observations.get(o.track_id) if self.latest_batch else None)
-            orch.allow_rim_pinch = True
-            orch.allow_reposition = False
-            orch.success_fn = self.after_scatter_check
-            res = orch.run_round(max_picks=1 if self.only_material is not None else 3)
+            try:
+                pre_park_res = _safe_return_to_park(self.robot_url, self.base_settings)
+                self.last_park_status = pre_park_res
+                if not pre_park_res.get("ok"):
+                    return {
+                        "stop_reason": "park_failed",
+                        "elapsed_s": 0.0,
+                        "n_success": 0,
+                        "picks": [],
+                        "collateral_loss": None,
+                        "park_status": pre_park_res,
+                        "post_scatter_objects": [],
+                        "snapshot": str(snapshot_out),
+                    }
+                orch: OracleOrchestrator = build_hardware_orchestrator(
+                    Path("/dev/null"),
+                    approved=True,
+                    robot_base_url=self.robot_url,
+                    cam_base_url=self.cam_url,
+                    recorder=None,
+                    settings=self.scatter_settings,
+                )
+
+                def _on_stop_sig(_signum: int, _frame: Any) -> None:
+                    orch.stop_event.set()
+
+                signal.signal(signal.SIGINT, _on_stop_sig)
+                signal.signal(signal.SIGTERM, _on_stop_sig)
+
+                orch.vision = self
+                orch.footprint_fn = lambda o: (self.latest_batch.footprints_cm.get(o.track_id) if self.latest_batch else None)
+                orch.rim_hint_fn = lambda o: (
+                    (getattr(self.latest_batch, "rim_hints_cm", {}) or {}).get(o.track_id)
+                    if self.latest_batch
+                    else None
+                )
+                orch.cup_obs_fn = lambda o: (self.latest_batch.cup_observations.get(o.track_id) if self.latest_batch else None)
+                orch.allow_rim_pinch = True
+                orch.allow_reposition = self.allow_reposition
+                orch.success_fn = self.after_scatter_check
+                if self.only_material is not None:
+                    orig_rc = orch._round_candidates
+
+                    def _only_rc(scene_seq: Sequence[DetectedObject], mem_obj: Any) -> Tuple[List[DetectedObject], List[DetectedObject]]:
+                        all_c, cur_c = orig_rc(scene_seq, mem_obj)
+                        f_all = [c for c in all_c if c.material == self.only_material]
+                        f_cur = [c for c in cur_c if c.material == self.only_material] or f_all
+                        return f_all, f_cur
+
+                    orch._round_candidates = _only_rc  # type: ignore[method-assign]
+                res = orch.run_round(max_picks=1 if self.only_material is not None else 3)
+            finally:
+                signal.signal(signal.SIGINT, prev_sigint)
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                try:
+                    speed_cli.set_speed_config(stage_policy=prev_pol, note="restore_after_scatter")
+                except Exception:
+                    pass
+                if pre_park_res.get("ok"):
+                    cur_obs = (
+                        tuple(object_obstacle(o, self.base_settings) for o in self.latest_batch.objects)
+                        if self.latest_batch is not None
+                        else ()
+                    )
+                    post_park_res = _safe_return_to_park(self.robot_url, self.base_settings, obstacles=cur_obs)
+                    self.last_park_status = post_park_res
+
+            time.sleep(0.4)
+            snap_frame = self.detector.grab_frame(self.cam_url)
+            self.detector.reset_history()
+            snap_batch = self._detect(snap_frame, occupied_set=set(), fast_only=False, relabel=False)
+            self.detector.save_debug_overlay(snap_frame, snap_batch, snapshot_out)
         finally:
             try:
-                speed_cli.set_speed_config(stage_policy=prev_pol, note="restore_after_scatter")
+                self.detector.close()
             except Exception:
                 pass
-            _safe_return_to_park(self.robot_url, self.base_settings)
 
-        time.sleep(0.4)
-        snap_frame = self.detector.grab_frame(self.cam_url)
-        self.detector.reset_history()
-        snap_batch = self._detect(snap_frame, occupied_set=set(), fast_only=False, relabel=False)
-        self.detector.save_debug_overlay(snap_frame, snap_batch, snapshot_out)
+        open_gap_cm = round(float(finger_gap_cm(40.0)), 2)
+        diagnostics: Optional[Dict[str, Any]] = None
+        if res is None or res.n_success == 0:
+            diagnostics = {
+                "open_gap_cm": open_gap_cm,
+                "latest_objects": [
+                    {
+                        "id": o.track_id,
+                        "material": o.material,
+                        "width_cm": o.width_cm,
+                        "length_cm": o.length_cm,
+                        "height_cm": o.height_cm,
+                        "xy": [o.x_cm, o.y_cm],
+                        "exceeds_open_gap": float(min(o.width_cm, o.length_cm)) > open_gap_cm,
+                    }
+                    for o in (self.latest_batch.objects if self.latest_batch else [])
+                ],
+            }
 
         return {
             "stop_reason": res.stop_reason if res else "aborted",
@@ -223,6 +349,9 @@ class SceneScatterer:
                 }
                 for p in (res.picks if res else [])
             ],
+            "collateral_loss": self.collateral_loss,
+            "park_status": self.last_park_status,
+            "diagnostics": diagnostics,
             "post_scatter_objects": [
                 {"id": o.track_id, "material": o.material, "posture": o.posture, "xy": [o.x_cm, o.y_cm], "h": o.height_cm}
                 for o in snap_batch.objects
@@ -238,6 +367,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cam-url", default="http://169.254.10.10:5558")
     ap.add_argument("--robot-url", default="http://127.0.0.1:5560")
     ap.add_argument("--only", choices=("paper", "vinyl", "plastic"), default=None, help="특정 재질 1개만 분산 이동")
+    ap.add_argument("--allow-reposition", action="store_true", help="지정 대상 직접 파지 불가 시 1회 사전 재배치 허용(기본 끔)")
     ap.add_argument("--vinyl-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="비닐 목표 분산 좌표(cm)")
     ap.add_argument("--plastic-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="플라스틱 목표 분산 좌표(cm)")
     ap.add_argument("--paper-xy", type=float, nargs=2, default=None, metavar=("X", "Y"), help="종이 목표 분산 좌표(cm)")
@@ -284,13 +414,15 @@ def main() -> int:
         cam_url=args.cam_url,
         robot_url=args.robot_url,
         only_material=args.only,
+        allow_reposition=bool(args.allow_reposition),
         vinyl_xy=tuple(args.vinyl_xy) if args.vinyl_xy is not None else None,
         plastic_xy=tuple(args.plastic_xy) if args.plastic_xy is not None else None,
         paper_xy=tuple(args.paper_xy) if args.paper_xy is not None else None,
     )
     summary = scatterer.run(snapshot_out=args.snapshot_out)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    park_ok = bool((summary.get("park_status") or {}).get("ok", True))
+    return 2 if (summary.get("stop_reason") == "park_failed" or not park_ok) else 0
 
 
 if __name__ == "__main__":

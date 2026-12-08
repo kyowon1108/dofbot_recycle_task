@@ -70,7 +70,7 @@ class _FakeRawYolo:
 class _FakeOpenWorldBackend:
     def __init__(self) -> None:
         self.deadline: Optional[float] = None
-        self.calls: list[tuple[Any, Any, bool, Any]] = []
+        self.calls: list[tuple[Any, Any, Any, bool, Any]] = []
 
     def set_deadline(self, deadline: Optional[float]) -> None:
         self.deadline = deadline
@@ -80,10 +80,11 @@ class _FakeOpenWorldBackend:
         frame_bgr,
         *,
         latent_classifier=None,
+        latent_mode: str = "assist",
         fast_only: bool = False,
         occupied_sheets=None,
     ) -> DetectionBatch:
-        self.calls.append((frame_bgr.shape, latent_classifier, fast_only, occupied_sheets))
+        self.calls.append((frame_bgr.shape, latent_classifier, latent_mode, fast_only, occupied_sheets))
         return DetectionBatch(objects=[], boxes_px={}, crops_bgr={})
 
 
@@ -176,7 +177,7 @@ def test_scene_detector_adapters_contract() -> None:
     ow_det.set_deadline(123.4)
     assert ow_raw.deadline == 123.4
     ow_det.detect(frame, occupied_sheets={"vinyl"}, fast_only=True)
-    assert ow_raw.calls == [((8, 8, 3), marker_clf, True, {"vinyl"})]
+    assert ow_raw.calls == [((8, 8, 3), marker_clf, "assist", True, {"vinyl"})]
 
 
 def test_live_vision_session_oop_delegation(monkeypatch) -> None:
@@ -301,11 +302,13 @@ def test_continuous_loop_presets_and_safety_policy(tmp_path, monkeypatch) -> Non
     assert args.cooldown_s == 8.0
     assert args.max_consecutive_failures == 2
 
-    # 모든 프리셋은 마지막 단계만 중앙(|x|<=2.0, y<=15.5)에 두고 세 물체 간 >= 7.0cm 간격을 확보해야 한다.
+    # 모든 프리셋: plastic 마지막, 중앙 자오선(|x|<=2.0, y<=15.5) 마지막 전용, 작업원호 <=17.0cm, 쌍별 간격 >=8.0cm
     for preset in rcl.SCATTER_PRESETS:
         assert len(preset.steps) == 3
+        assert preset.steps[-1].material == "plastic"
         for idx, step in enumerate(preset.steps):
             x, y = step.target_xy
+            assert math.hypot(x, y - 4.8) <= 17.0, f"{preset.name} step {idx} near arc boundary"
             is_center = abs(x) <= 2.0 and y <= 15.5
             if idx < 2:
                 assert not is_center, f"{preset.name} step {idx} blocks center meridian"
@@ -317,15 +320,20 @@ def test_continuous_loop_presets_and_safety_policy(tmp_path, monkeypatch) -> Non
                     preset.steps[i].target_xy[0] - preset.steps[j].target_xy[0],
                     preset.steps[i].target_xy[1] - preset.steps[j].target_xy[1],
                 )
-                assert d >= 7.0, f"{preset.name} pair ({i},{j}) too close: {d:.2f}cm"
+                assert d >= 8.0, f"{preset.name} pair ({i},{j}) too close: {d:.2f}cm"
 
     stop_file = tmp_path / "STOP_LOOP"
     policy = rcl.LoopSafetyPolicy(cooldown_s=0.1, max_consecutive_failures=2, min_free_gb=0.01, stop_file=stop_file)
     runner = rcl.ContinuousLoopRunner(policy=policy, log_jsonl=tmp_path / "log.jsonl", status_json=tmp_path / "st.json")
-    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": []})
+    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": [], "busy": False})
     ok, reason = runner.check_safety()
     assert ok and reason == "ok"
 
+    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": [], "busy": True})
+    ok_busy, reason_busy = runner.check_safety()
+    assert not ok_busy and reason_busy == "robot_busy"
+
+    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": []})
     stop_file.write_text("stop", encoding="utf-8")
     ok_stop, reason_stop = runner.check_safety()
     assert not ok_stop and "stop_file_present" in reason_stop
@@ -338,5 +346,381 @@ def test_continuous_loop_presets_and_safety_policy(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": [2]})
     ok_st, reason_st = runner.check_safety()
     assert not ok_st and "robot_stalled_axes" in reason_st
+
+
+def test_safe_return_to_park_blocks_unsafe_segments_zero_moves(monkeypatch) -> None:
+    from dofbot_hybrid.orchestrator import load_orchestrator_settings
+
+    rrr = _load_script_module("scripts/run_real_round.py", "rrr_park_test")
+    st = load_orchestrator_settings("conservative")
+
+    class _CountingClient:
+        def __init__(self, state_dict: dict[str, Any]) -> None:
+            self._state = state_dict
+            self.moves: list[tuple[str, Any]] = []
+
+        def get_robot_state(self) -> dict[str, Any]:
+            return dict(self._state)
+
+        def move_joints(self, goal, ms):
+            self.moves.append(("joints", list(goal)))
+            return {"ok": True}
+
+        def move_gripper(self, deg, ms):
+            self.moves.append(("gripper", deg))
+            return {"ok": True}
+
+    # 1) read_only / stalled_axes -> 이동 0건 + park_failed
+    for bad_state in (
+        {"actual_deg": [90.0, 90.0, 45.0, 45.0, 90.0, 120.0], "read_only": True},
+        {"actual_deg": [90.0, 90.0, 45.0, 45.0, 90.0, 120.0], "stalled_axes": [2]},
+        {"actual_deg": [90.0, 90.0, 45.0, 45.0, 90.0, 120.0], "stop_reason": "estop"},
+    ):
+        cli = _CountingClient(bad_state)
+        res = rrr._safe_return_to_park("http://127.0.0.1:1", st, client=cli)
+        assert not res["ok"] and res["status"] == "park_failed"
+        assert cli.moves == []
+
+    # 2) check_segment 불합격 시 폴백 이동 없이 0건 + park_failed
+    cli_unsafe = _CountingClient({"actual_deg": [90.0, 75.0, 45.0, 45.0, 90.0, 130.0]})
+    monkeypatch.setattr(rrr, "check_segment", lambda *_a, **_k: SimpleNamespace(ok=False, reason="floor_hit"))
+    res_unsafe = rrr._safe_return_to_park("http://127.0.0.1:1", st, client=cli_unsafe)
+    assert not res_unsafe["ok"] and res_unsafe["status"] == "park_failed"
+    assert cli_unsafe.moves == []
+
+
+def test_trim_exposed_sheet_border_removes_blue_border_preserves_white_and_interior() -> None:
+    import cv2
+    from dofbot_hybrid.perception import NADIR_H, NADIR_W, OpenWorldTabletopBackend, VirtualNadirProjector
+
+    backend = OpenWorldTabletopBackend.__new__(OpenWorldTabletopBackend)
+    backend.projector = VirtualNadirProjector()
+    backend.min_area_nadir_px = 200
+
+    sm_blue = backend.projector.sheet_masks["paper"]
+    ys, xs = np.where(sm_blue)
+    cy, cx = int(round(float(ys.mean()))), int(round(float(xs.mean())))
+
+    nadir_bgr = np.full((NADIR_H, NADIR_W, 3), 40, dtype=np.uint8)
+    nadir_bgr[sm_blue] = (210, 80, 20)  # 강한 파랑 색종이(BGR)
+    white_core = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    cv2.circle(white_core.view(np.uint8), (cx, cy), 19, 1, -1)
+    nadir_bgr[white_core] = (235, 235, 235)
+    # 물체 내부(경계와 분리된 작은 파란 무늬)는 경계 비연결이라 유지돼야 함
+    interior_dot = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    cv2.circle(interior_dot.view(np.uint8), (cx, cy), 4, 1, -1)
+    nadir_bgr[interior_dot] = (210, 80, 20)
+
+    nadir_hsv = cv2.cvtColor(nadir_bgr, cv2.COLOR_BGR2HSV)
+    # 흰 종이 + 노출된 파랑 색종이 경계가 통째로 잡힌 오염 마스크
+    dirty_mask = white_core | sm_blue
+    cleaned = backend._trim_exposed_sheet_border(dirty_mask, nadir_hsv, None, False)
+
+    assert int((cleaned & white_core).sum()) >= int(white_core.sum()) * 0.85
+    assert int((cleaned & interior_dot).sum()) == int(interior_dot.sum())
+    assert int((cleaned & sm_blue & (~white_core)).sum()) <= 30
+
+    # 순수 빈 파랑 시트 전체 마스크는 비율 가드로 무분별 파괴하지 않고 보존 또는 0 아님
+    only_blue = sm_blue.copy()
+    guarded = backend._trim_exposed_sheet_border(only_blue, nadir_hsv, None, False)
+    assert int(guarded.sum()) >= 200
+
+
+def test_open_world_latent_mode_off_shadow_assist_and_bg_fp(monkeypatch) -> None:
+    import cv2
+    from dofbot_hybrid.perception import NADIR_H, NADIR_W, OpenWorldTabletopBackend, Proposal, VirtualNadirProjector
+
+    proj = VirtualNadirProjector()
+    base_nadir = np.full((NADIR_H, NADIR_W, 3), 40, dtype=np.uint8)
+    cv2.circle(base_nadir, (250, 175), 30, (220, 220, 220), -1)
+
+    m = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    cv2.circle(m.view(np.uint8), (250, 175), 30, 1, -1)
+    fish_poly = proj.nadir_poly_to_fisheye_px(np.array([[220, 145], [280, 145], [280, 205], [220, 205]], dtype=float))
+    x1, y1 = int(fish_poly[:, 0].min()), int(fish_poly[:, 1].min())
+    x2, y2 = int(fish_poly[:, 0].max()), int(fish_poly[:, 1].max())
+    prop = Proposal(
+        1,
+        (x1, y1, x2, y2),
+        fish_poly.tolist(),
+        m,
+        "yoloe_pf",
+        0.85,
+        "other",
+        height_p90_cm=3.2,
+        height_p50_cm=2.2,
+        mat_mae_cm=0.1,
+        valid_depth=True,
+        dino_peak=0.35,
+        nadir_area_px=int(m.sum()),
+    )
+
+    class _StubLatent:
+        preprocess_mode = "raw"
+
+        def __init__(self, is_bg_fp: bool = False) -> None:
+            self.calls = 0
+            self.is_bg_fp = is_bg_fp
+
+        def classify(self, _crop):
+            self.calls += 1
+            return SimpleNamespace(
+                material="paper",
+                posture="mound_flat",
+                probs_mat={"paper": 0.92, "vinyl": 0.03, "plastic": 0.03, "other": 0.02},
+                probs_pos={"mound_flat": 0.95},
+                is_ood=False,
+                is_bg_fp=self.is_bg_fp,
+            )
+
+    backend = OpenWorldTabletopBackend.__new__(OpenWorldTabletopBackend)
+    backend.projector = proj
+    backend.min_area_nadir_px = 200
+    monkeypatch.setattr(backend, "propose", lambda *_a, **_k: ([prop], {"height_map_cm": None}))
+    frame = np.full((972, 1296, 3), 40, dtype=np.uint8)
+
+    c_off = _StubLatent()
+    b_off = backend.detect_batch(frame, latent_classifier=c_off, latent_mode="off", fast_only=True)
+    assert c_off.calls == 0 and b_off.objects[0].material == "other"
+
+    c_sh = _StubLatent()
+    b_sh = backend.detect_batch(frame, latent_classifier=c_sh, latent_mode="shadow", fast_only=True)
+    assert c_sh.calls == 1 and b_sh.objects[0].material == "other" and 1 in b_sh.latent_results
+
+    c_as = _StubLatent()
+    b_as = backend.detect_batch(frame, latent_classifier=c_as, latent_mode="assist", fast_only=True)
+    assert c_as.calls == 1 and b_as.objects[0].material == "paper"
+
+    c_bg = _StubLatent(is_bg_fp=True)
+    b_bg = backend.detect_batch(frame, latent_classifier=c_bg, latent_mode="assist", fast_only=True)
+    assert len(b_bg.objects) == 0
+
+
+def test_grasp_coverage_paper_compression_cup_rim_v2_and_tip_band() -> None:
+    from dofbot_hybrid.depth_height import fuse_cylinder_posture_log_odds
+    from dofbot_hybrid.grasp_strategy import select_grasp_strategy
+    from dofbot_hybrid.orch_settings import load_orchestrator_settings
+    from dofbot_hybrid.stage_plan import plan_pick_with_fallback
+
+    settings = load_orchestrator_settings("conservative")
+    # 1) 정립 넓은 컵: fuse_cylinder_posture_log_odds가 standing/중립을 해치지 않는지
+    _sc, pos_cup = fuse_cylinder_posture_log_odds(
+        6.8,
+        16.0,
+        1.04,
+        depth_height_cm=6.2,
+        depth_valid=True,
+        probs_pos={"cup_upright_inv": 0.72, "cup_lying": 0.20, "standing_cyl": 0.05, "lying_cyl": 0.03},
+    )
+    assert pos_cup == "standing"
+
+    # 2) 구긴 종이 폭 6.1cm (사각형 살짝 초과, 몸통 현 <=6.47): 연질 종이 통과 vs 상자(h>=5.5) 거부
+    soft_paper = DetectedObject(1, "paper", 0.90, 0.0, 17.0, 6.1, 6.4, 2.8, "open_world", "mound", 0.0)
+    fp_paper = [[-3.1, 13.8], [3.0, 13.8], [3.0, 20.2], [-3.1, 20.2]]
+    spec_soft = select_grasp_strategy(
+        soft_paper,
+        open_gap_cm=5.82,
+        material_cfg=settings.materials["paper"],
+        footprint_cm=fp_paper,
+        allow_reposition=False,
+    )
+    assert spec_soft is not None and spec_soft.grasp_primitive == "center_enclose"
+
+    rigid_box = DetectedObject(2, "paper", 0.90, 0.0, 17.0, 6.1, 6.4, 5.8, "open_world", "standing", 0.0)
+    spec_box = select_grasp_strategy(
+        rigid_box,
+        open_gap_cm=5.82,
+        material_cfg=settings.materials["paper"],
+        footprint_cm=fp_paper,
+        allow_reposition=False,
+    )
+    assert spec_box is None
+
+    # 3) 누운 컵 r=15cm 입구 정면: cup_ends_cm V2로 rim_pinch 통과 확인
+    lying_cup = DetectedObject(3, "plastic", 0.92, 0.0, 16.5, 6.2, 7.4, 5.6, "open_world", "lying", 90.0)
+    from dofbot_hybrid.live_detector import CupObservation
+
+    obs = CupObservation(
+        is_cup_like=True,
+        posture="lying",
+        mouth_facing_approach=True,
+        mouth_confidence=0.95,
+        mouth_xy_cm=(0.0, 14.3),
+        bottom_xy_cm=(0.0, 18.7),
+        axis_xy=(0.0, -1.0),
+        approach_delta_deg=0.0,
+        mouth_width_cm=6.5,
+        bottom_width_cm=5.5,
+        taper_asym_cm=1.0,
+        mouth_end_xy_cm=(0.0, 12.8),
+        bottom_end_xy_cm=(0.0, 20.2),
+        reason="front_mouth_cup",
+    )
+    plan_cup = plan_pick_with_fallback(
+        lying_cup,
+        [lying_cup],
+        settings.park_pose_deg,
+        settings,
+        allow_rim_pinch=True,
+        allow_reposition=False,
+        cup_obs=obs,
+    )
+    assert plan_cup.strategy_primitive == "rim_pinch"
+
+    # 4) 원거리 비닐 r=24.5cm: tip_z > 2.2cm 허공으로 뜨지 않는지
+    far_vinyl = DetectedObject(4, "vinyl", 0.88, 0.0, 24.5, 7.5, 11.7, 2.2, "open_world", "flat", 90.0)
+    plan_v = plan_pick_with_fallback(far_vinyl, [far_vinyl], settings.park_pose_deg, settings, allow_rim_pinch=True)
+    assert float(plan_v.grasp.tip_cm[2]) <= 2.15
+
+
+def test_scatter_after_check_requires_both_and_detects_collateral_loss(monkeypatch) -> None:
+    from dofbot_hybrid.orchestrator import load_orchestrator_settings
+
+    ss = _load_script_module("scripts/scatter_scene.py", "scatter_col_test")
+    st = load_orchestrator_settings("conservative")
+    st = st.__class__(**{**st.__dict__, "settle_s": 0.0})
+
+    vinyl = DetectedObject(1, "vinyl", 0.90, 11.3, 10.9, 5.0, 7.0, 2.0, "open_world", "flat", 0.0)
+    plastic = DetectedObject(2, "plastic", 0.92, 7.8, 17.6, 5.4, 7.2, 5.2, "open_world", "lying", 0.0)
+    fake_det = _FakeSceneDetector(DetectionBatch(objects=[vinyl, plastic], boxes_px={}, crops_bgr={}))
+    scatterer = ss.SceneScatterer(fake_det, st, cam_url="http://127.0.0.1:1", robot_url="http://127.0.0.1:1")
+    monkeypatch.setattr(ss.time, "sleep", lambda *_a: None)
+
+    scatterer.vision()
+    plan = SimpleNamespace(
+        target=vinyl,
+        drop=SimpleNamespace(target_xy_cm=(-9.5, 17.5)),
+    )
+
+    # 1) 원래 자리만 비고 목적지에 미도착 -> False
+    fake_det._batch = DetectionBatch(objects=[plastic], boxes_px={}, crops_bgr={})
+    assert not scatterer.after_scatter_check(plan)
+
+    # 2) 대상은 도착·이탈했지만 비대상 plastic(7.8, 17.6) 소실 -> collateral_loss + False
+    moved_vinyl = DetectedObject(10, "vinyl", 0.90, -9.5, 17.5, 5.0, 7.0, 2.0, "open_world", "flat", 0.0)
+    fake_det._batch = DetectionBatch(objects=[moved_vinyl], boxes_px={}, crops_bgr={})
+    assert not scatterer.after_scatter_check(plan)
+    assert scatterer.collateral_loss is not None and scatterer.collateral_loss["material"] == "plastic"
+
+    # 3) 대상 도착+이탈 AND 비대상 보존 -> True
+    fake_det._batch = DetectionBatch(objects=[moved_vinyl, plastic], boxes_px={}, crops_bgr={})
+    assert scatterer.after_scatter_check(plan)
+    assert scatterer.collateral_loss is None
+
+
+def test_continuous_loop_materials_stop_pipe_timeout_and_moge_cleanup(tmp_path, monkeypatch) -> None:
+    import json
+    import sys
+    from dofbot_hybrid.perception import moge_surface
+
+    rcl = _load_script_module("scripts/run_continuous_loop.py", "rcl_ext_test")
+
+    # 1) --materials 2물체 모드 vs 3물체 1유실 구분
+    policy = rcl.LoopSafetyPolicy(
+        cooldown_s=0.0,
+        max_consecutive_failures=2,
+        min_free_gb=0.01,
+        stop_file=tmp_path / "STOP_LOOP",
+        lock_file=tmp_path / "robot.lock",
+    )
+    runner_2 = rcl.ContinuousLoopRunner(
+        policy=policy,
+        materials=("vinyl", "paper"),
+        log_jsonl=tmp_path / "log2.jsonl",
+        status_json=tmp_path / "st2.json",
+    )
+    monkeypatch.setattr(runner_2, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": [], "busy": False})
+
+    def _fake_sub_2(cmd, timeout_s):
+        if "scatter_scene.py" in cmd[1]:
+            return 0, {"n_success": 1, "stop_reason": "ok", "park_status": {"ok": True}}, "", None
+        return 0, {
+            "n_success": 2,
+            "stop_reason": "목표 2개 성공 완료",
+            "post_park_status": {"ok": True},
+            "picks": [{"material": "vinyl", "success": True}, {"material": "paper", "success": True}],
+        }, "", None
+
+    monkeypatch.setattr(runner_2, "_run_subprocess", _fake_sub_2)
+    assert runner_2.run(max_cycles=1) == 0
+
+    # 3물체 모드에서 2개만 성공 -> cycle_ok=False & exit 1
+    runner_3 = rcl.ContinuousLoopRunner(
+        policy=policy,
+        materials=("paper", "vinyl", "plastic"),
+        log_jsonl=tmp_path / "log3.jsonl",
+        status_json=tmp_path / "st3.json",
+    )
+    monkeypatch.setattr(runner_3, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": [], "busy": False})
+    monkeypatch.setattr(runner_3, "_run_subprocess", _fake_sub_2)
+    assert runner_3.run(max_cycles=1) == 1
+
+    # 2) 대용량 stdout(128KB) 무데드락 + 실행 중 STOP_LOOP 감지 즉시 중단 및 status 기록
+    runner_pipe = rcl.ContinuousLoopRunner(policy=policy, status_json=tmp_path / "st_pipe.json")
+    out_code = (
+        "import sys, time, json; "
+        "sys.stdout.write(('X' * 1024 + '\\n') * 128); sys.stdout.flush(); "
+        "print(json.dumps({'ok': True})); sys.stdout.flush()"
+    )
+    rc_pipe, summ_pipe, _, intr_pipe = runner_pipe._run_subprocess([sys.executable, "-c", out_code], timeout_s=10.0)
+    assert rc_pipe == 0 and summ_pipe == {"ok": True} and intr_pipe is None
+
+    stop_file = tmp_path / "STOP_LOOP2"
+    policy_intr = rcl.LoopSafetyPolicy(
+        cooldown_s=0.0,
+        max_consecutive_failures=2,
+        min_free_gb=0.01,
+        terminate_grace_s=2.0,
+        stop_file=stop_file,
+        lock_file=tmp_path / "robot2.lock",
+    )
+    runner_intr = rcl.ContinuousLoopRunner(policy=policy_intr, status_json=tmp_path / "st_intr.json")
+    import threading
+    threading.Timer(0.25, lambda: stop_file.write_text("1", encoding="utf-8")).start()
+    _, _, _, intr_seen = runner_intr._run_subprocess(
+        [sys.executable, "-c", "import time; time.sleep(15)"],
+        timeout_s=10.0,
+    )
+    assert intr_seen is not None and "stop_file_present" in intr_seen
+
+    # 3) moge_surface 워커 예외 시 동일 인스턴스일 때만 pop (교체된 새 워커는 보존)
+    closed_ids: list[str] = []
+
+    class _FakeWk:
+        def __init__(self, wid: str, fail: bool) -> None:
+            self.wid = wid
+            self.fail = fail
+            self.alive = True
+
+        def infer(self, *_a, **_k):
+            if self.fail:
+                # 다른 스레드가 이미 같은 키에 새 워커를 등록한 경쟁 상태 모사
+                moge_surface._WORKERS[next(iter(moge_surface._WORKERS))] = _FakeWk("new_wk", False)
+                raise RuntimeError("boom")
+            return {"height_map_cm": np.zeros((2, 2)), "mat_mae_cm": 0.1, "latency_ms": 1.0}
+
+        def close(self) -> None:
+            closed_ids.append(self.wid)
+
+    saved_workers = dict(moge_surface._WORKERS)
+    try:
+        moge_surface._WORKERS.clear()
+        fake_p = tmp_path / "python"
+        fake_p.write_text("", encoding="utf-8")
+        key = f"{fake_p}|{tmp_path}"
+        w_old = _FakeWk("old_wk", True)
+        moge_surface._WORKERS[key] = w_old
+        res_m = moge_surface.infer_nadir_surface(
+            np.zeros((10, 10, 3), dtype=np.uint8),
+            {},
+            python_bin=fake_p,
+            moge_repo=tmp_path,
+        )
+        assert res_m is not None
+        assert closed_ids == ["old_wk"]
+        assert moge_surface._WORKERS[key].wid == "new_wk"
+    finally:
+        moge_surface._WORKERS.clear()
+        moge_surface._WORKERS.update(saved_workers)
 
 

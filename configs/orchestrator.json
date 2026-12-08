@@ -117,17 +117,17 @@
     },
     "vinyl": {
       "pad_z": ["abs", 1.50],
-      "close_width_cm": 2.0,
-      "basis": "원거리·근거리 모두 비닐 바닥에 얕게 튀지 않도록 pad_z=1.50cm(풀패드 파지)로 내리고 닫기 폭 2.0cm로 눌러 쥐기"
+      "close_width_cm": 1.4,
+      "basis": "원거리·근거리 모두 비닐 바닥에 얕게 튀지 않도록 pad_z=1.50cm(풀패드 파지)로 내리고 닫기 폭 1.4cm(패드 간격 1.05cm)로 눌러 쥐기"
     },
     "plastic": {
       "pad_z": ["frac", 0.42],
       "close_width_cm": null,
       "basis": "원본 LKW_grasp_spec.py yakult|경사면 밀림 방지를 위해 더 깊게 파지(패드 = 키×0.42, 야쿠르트 등 연속-피치 IK)",
       "standing_top_clear": {
-        "height_margin_cm": 0.3,
-        "palm_clear_cm": 0.6,
-        "basis": "2026-12-08 16:46 실기(datasets/real_raw/20261208_164626_plastic) 사실: 세운 야쿠르트(추정 높이 8.4cm)를 패드 3.53cm(키×0.42)로 계획했는데, 열린 집게 손바닥은 손끝 위 3.22cm(gripper_geom.npz body 점, J6=40도)라 손바닥이 병 윗면보다 약 3cm 아래로 내려가야 하는 계획이었다. 실제로 하강이 목표보다 1.2~1.7cm 위에서 '관절 무반응'으로 멈췄고 병이 쓰러졌다. height_margin_cm: 사용자 보고('야쿠르트병을 너무 낮게 판정')에 따른 높이 여유. 원본 LKW_grasp_spec.py HEIGHTS의 사용자 자 실측 8.3cm(2026-11-23)보다 0.4cm 높은 8.7cm를 윗면으로 본다. palm_clear_cm: 기존 palm_clear 0.15cm + 하강 처짐(experiments/20261207_hw_calib/README.md §4, 최대 Δz -0.81~-0.95cm)의 약 절반. 손가락 길이(손끝→손바닥 3.22cm)가 고정이라 여유를 키울수록 병을 잡는 깊이가 줄어 빈손 위험이 커지는 맞교환이다(여유 1.5cm일 때 잡는 깊이 0.8cm, 오프라인 계산). 계획기는 실제 IK 자세(열림·닫힘)의 몸체 점이 윗면+여유(9.3cm) 아래로 내려가면 그 후보를 버리고 패드를 올린다(stage_plan._top_clear_violation). 실기 미검증."
+        "height_margin_cm": 0.1,
+        "palm_clear_cm": 0.45,
+        "basis": "2026-12-08 실기 및 2026-12-09 보완: 실측 8.3cm 야쿠르트 기준 윗면 8.5cm+0.45cm=8.95cm 여유(+0.65cm)로 손바닥 윗면 충돌을 방지하면서도 상단 파지 깊이(+0.35cm)를 확보해 empty_close를 줄인다."
       },
       "lying_bottom_enclose": {
         "_source": "2026-12-08 grasp_strategy.lying_bottom_enclose: 누운 테이퍼 컵의 좁은 바닥 끝 단면을 컵 축에 수직으로 감싸 쥐는 전략. 기본 전략이 아니라 림 파지 다음의 좁은 조건 후보다. 전부 실기 미검증(추정) 값이다. 자문 원문: experiments/20261208_lying_cup/astra_advice.md",

@@ -87,8 +87,16 @@ class YoloePromptFreeProposer:
         self.max_box_h = int(max_box_h)
         self.model = YOLOE(str(wpath))
 
-    def propose(self, nadir_bgr: np.ndarray, work_mask: np.ndarray) -> Tuple[List[RawYoloeMask], float]:
+    def propose(
+        self,
+        nadir_bgr: np.ndarray,
+        work_mask: np.ndarray,
+        *,
+        deadline_monotonic: Optional[float] = None,
+    ) -> Tuple[List[RawYoloeMask], float]:
         t0 = time.perf_counter()
+        if deadline_monotonic is not None and (float(deadline_monotonic) - time.monotonic()) <= 0.8:
+            raise TimeoutError("YOLOE 마감 초과")
         try:
             results = self.model.predict(
                 nadir_bgr,
@@ -101,6 +109,8 @@ class YoloePromptFreeProposer:
             if self.device == "mps":
                 torch.mps.synchronize()
         except Exception:
+            if deadline_monotonic is not None and (float(deadline_monotonic) - time.monotonic()) <= 1.0:
+                raise TimeoutError("YOLOE CPU 폴백 전 마감 초과")
             self.device = "cpu"
             results = self.model.predict(
                 nadir_bgr,
@@ -245,9 +255,13 @@ class Sam2Refiner:
         init_mask: np.ndarray,
         work_mask: np.ndarray,
         sheet_union_mask: Optional[np.ndarray] = None,
+        *,
+        deadline_monotonic: Optional[float] = None,
     ) -> Tuple[np.ndarray, bool, float]:
         t0 = time.perf_counter()
         if int(init_mask.sum()) < 80:
+            return init_mask, False, 0.0
+        if deadline_monotonic is not None and (float(deadline_monotonic) - time.monotonic()) <= 1.0:
             return init_mask, False, 0.0
         box, pts, lbls = self._build_prompts(init_mask, work_mask)
         try:
@@ -262,6 +276,8 @@ class Sam2Refiner:
             if self.device == "mps":
                 torch.mps.synchronize()
         except Exception:
+            if deadline_monotonic is not None and (float(deadline_monotonic) - time.monotonic()) <= 1.0:
+                return init_mask, False, round((time.perf_counter() - t0) * 1000.0, 2)
             self.device = "cpu"
             res = self.model.predict(
                 nadir_bgr,

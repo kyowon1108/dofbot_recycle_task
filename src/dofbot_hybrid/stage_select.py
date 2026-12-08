@@ -22,10 +22,12 @@ import cv2
 import numpy as np
 
 from .config import load_json_config
+from .depth_height import fuse_height_cm
 from .live_detector import (
     CUP_UPRIGHT_MIN_WIDTH_CM,
     CUP_UPRIGHT_STANDING_MAX_ASYM_CM,
     _analyze_footprint_taper,
+    _choose_grasp_center,
     _lying_plastic_height_cm,
     estimate_height_and_posture,
 )
@@ -164,9 +166,12 @@ def _relabeled(
     posture, height_cm = estimate_height_and_posture(
         label, obj.x_cm, obj.y_cm, obj.width_cm, obj.length_cm, (math.cos(yaw_rad), math.sin(yaw_rad)),
     )
-    # MoGe-2 등 깊이로 측정된 높은 미학습 상자(other -> paper)는 종이공 규칙 높이(2.4~4.8cm)로 덮어쓰지 않는다.
-    if label == "paper" and obj.material == "other" and float(obj.height_cm) > float(height_cm):
-        height_cm = round(min(14.0, float(obj.height_cm)), 2)
+    # OpenWorld/MoGe-2로 측정된 유효 높이가 있는 OOD 물체(other -> paper/vinyl/plastic)는 고정 규칙값으로 덮어쓰지 않고 보수 융합한다.
+    if obj.material == "other" and 0.8 <= float(obj.height_cm) <= 16.0:
+        if label == "paper" and float(obj.height_cm) > float(height_cm):
+            height_cm = round(min(14.0, float(obj.height_cm)), 2)
+        elif getattr(obj, "source", "") == "open_world":
+            height_cm = fuse_height_cm(height_cm, float(obj.height_cm), material=label, posture=posture)
     if (
         label == "plastic"
         and posture == "standing"
@@ -180,7 +185,21 @@ def _relabeled(
                 f"자세 보정: {label}#{obj.track_id} standing→lying(테이퍼 비대칭 {taper[4]:.2f}cm ≥ "
                 f"{CUP_UPRIGHT_STANDING_MAX_ASYM_CM}cm, 높이 {height_cm}cm)"
             )
-    return replace(obj, material=label, confidence=confidence, source=source, posture=posture, height_cm=height_cm)
+    new_x, new_y = float(obj.x_cm), float(obj.y_cm)
+    if label in ("paper", "vinyl") and footprint_fn is not None:
+        fp = footprint_fn(obj)
+        if fp is not None and len(fp) >= 3:
+            (new_x, new_y), _ = _choose_grasp_center(label, np.asarray(fp, dtype=float), (new_x, new_y))
+    return replace(
+        obj,
+        material=label,
+        confidence=confidence,
+        source=source,
+        posture=posture,
+        height_cm=height_cm,
+        x_cm=round(new_x, 2),
+        y_cm=round(new_y, 2),
+    )
 
 
 def _resolve_materials(
@@ -212,6 +231,9 @@ def _resolve_materials(
         yolo_known = obj.material in sheets
         if not yolo_known and vlm_other_policy == "skip":
             notes.append(f"제외: {tag} 안전 OOD 정책(vlm_other_policy=skip, VLM 미상정)")
+            continue
+        if not yolo_known and max(float(obj.width_cm), float(obj.length_cm)) < 3.0 and float(obj.height_cm) < 2.6:
+            notes.append(f"제외: {tag} 소형 잡음({obj.width_cm:.1f}x{obj.length_cm:.1f}cm, h={obj.height_cm:.1f}cm)")
             continue
         low_conf = obj.confidence < settings.vlm_conf_threshold
         if yolo_known and not low_conf:

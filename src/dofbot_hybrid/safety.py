@@ -495,6 +495,7 @@ def check_rim_insertion_path(
     cup_height_cm: float,
     profile: str = "conservative",
     neighbors: Sequence[Obstacle] = (),
+    cup_ends_cm: Optional[Tuple[Tuple[float, float], Tuple[float, float], float, float]] = None,
 ) -> SafetyReport:
     """개구부 림 삽입 경로(pre_insert → open → closed)를 컵의 막힌 바닥 금지 영역과 함께 검증한다."""
     ax_x = float(mouth_xy_cm[0]) - float(bottom_xy_cm[0])
@@ -507,10 +508,19 @@ def check_rim_insertion_path(
         vx, vy = float(p1[0] - p0[0]) * 100.0, float(p1[1] - p0[1]) * 100.0
         if vx * ux + vy * uy > 0.15:
             return SafetyReport(False, "림 삽입 방향이 개구부 안쪽(-axis)과 반대임", 1, 0.0, 0.0, 0.0, 0.0, 0.0, profile)
+        if cup_ends_cm is not None:
+            bot_end, _mouth_end, bot_r, _mouth_r = cup_ends_cm
+            shell_x = float(bot_end[0]) + 0.8 * ux
+            shell_y = float(bot_end[1]) + 0.8 * uy
+            shell_r = round(min(1.8, max(1.0, float(bot_r) * 0.72)), 2)
+        else:
+            shell_x = float(bottom_xy_cm[0]) - 0.8 * ux
+            shell_y = float(bottom_xy_cm[1]) - 0.8 * uy
+            shell_r = 1.6
         bottom_shell = Obstacle(
-            x_cm=float(bottom_xy_cm[0]) - 0.8 * ux,
-            y_cm=float(bottom_xy_cm[1]) - 0.8 * uy,
-            radius_cm=1.6,
+            x_cm=shell_x,
+            y_cm=shell_y,
+            radius_cm=shell_r,
             height_cm=float(cup_height_cm),
             name="cup_closed_bottom",
         )

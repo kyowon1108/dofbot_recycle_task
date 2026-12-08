@@ -11,6 +11,7 @@ from ..config import load_json_config
 from ..latent_classifier import latent_detector_kwargs
 from ..live_detector import DetectionBatch, LiveRibbonDetector
 from .base import PROPOSAL_BACKENDS, ProposalBackendType, SceneDetector
+from .moge_surface import close_surface_worker
 from .open_world_engine import OpenWorldTabletopBackend
 
 
@@ -75,6 +76,11 @@ class YoloSceneDetector(SceneDetector):
     def reset_history(self) -> None:
         self.detector.reset_posture_history()
 
+    def close(self) -> None:
+        from ..depth_height import close_moge2_worker
+
+        close_moge2_worker()
+
     def save_debug_overlay(
         self,
         frame_bgr: np.ndarray,
@@ -92,6 +98,7 @@ class OpenWorldSceneDetector(SceneDetector):
         backend: Optional[OpenWorldTabletopBackend] = None,
         *,
         latent_classifier: Optional[Any] = None,
+        latent_mode: str = "assist",
         fast_only: bool = False,
         helper_detector: Optional[LiveRibbonDetector] = None,
     ) -> None:
@@ -101,6 +108,7 @@ class OpenWorldSceneDetector(SceneDetector):
             use_self_cal_anomaly=True,
         )
         self.latent_classifier = latent_classifier
+        self.latent_mode = str(latent_mode or "assist")
         self.default_fast_only = bool(fast_only)
         # 보정 파라미터·디버그 오버레이만 재사용한다(YOLO 가중치는 지연 로드라 적재하지 않음).
         self.helper_detector = helper_detector or LiveRibbonDetector(latent_mode="off")
@@ -142,14 +150,18 @@ class OpenWorldSceneDetector(SceneDetector):
         use_state_judge: bool = True,
         fast_only: Optional[bool] = None,
     ) -> DetectionBatch:
-        del use_state_judge
+        del use_state_judge  # OpenWorld 경로에서는 YOLOE+MoGe+SelfCalDINO로 대체되며 state_judge는 미사용.
         effective_fast = self.default_fast_only if fast_only is None else bool(fast_only)
         return self.backend.detect_batch(
             frame_bgr,
             latent_classifier=self.latent_classifier,
+            latent_mode=self.latent_mode,
             fast_only=effective_fast,
             occupied_sheets=occupied_sheets,
         )
+
+    def close(self) -> None:
+        close_surface_worker()
 
     def save_debug_overlay(
         self,
@@ -199,6 +211,7 @@ class DetectorFactory:
         return OpenWorldSceneDetector(
             ow_backend,
             latent_classifier=latent_classifier,
+            latent_mode=latent_mode,
             fast_only=fast_only,
             helper_detector=helper_det,
         )

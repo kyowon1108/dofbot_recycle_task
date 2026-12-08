@@ -40,8 +40,10 @@ ISOTROPIC_GAP_MARGIN_CM: float = 0.20  # 등방성 물체의 최대 치수가 �
 STRICT_J5_FINE_OFFSETS_DEG: Tuple[float, ...] = (-8.0, 8.0, -15.0, 15.0)  # 정렬된 J5 기준 +- 허용 미세 편차(deg, 90° 오정렬 폴백 금지)
 CENTER_RIM_MARGIN_CM: float = 0.35  # allow_rim_pinch 활성 시 컵형 중앙 파지를 제한할 열림 폭 여유(cm)
 RADIUS_MIN_CM: float = 10.0  # 로봇팔 파지 작업 최소 반경(cm)
-RADIUS_MAX_CM: float = 24.5  # 누운/서 있는 컵 파지 허용 최대 반경(cm)
-RIM_RADIUS_MAX_CM: float = 23.0  # 림 삽입/핀치 권장 최대 반경(cm)
+RADIUS_MAX_CM: float = 25.5  # 직접 파지 작업 최대 반경(cm, pull_into_workspace direct_max_radius_cm 일치)
+RIM_RADIUS_MAX_CM: float = 24.8  # 림 삽입/핀치 권장 최대 반경(cm, 파랑 색종이 23.4cm 포함)
+PAPER_COMPRESS_MARGIN_CM: float = 0.65  # 연질 구긴 종이(비상자) 열린 패드 압축 허용 여유(cm, 최대 ~6.47cm)
+SOFT_PAPER_MAX_HEIGHT_CM: float = 5.0  # 강체 상자와 구별할 구긴 종이 높이 상한(cm)
 INVERTED_MAX_FLANGE_WIDTH_CM: float = 7.0  # 뒤집힌 컵의 바닥(z=0) 플랜지 최대 허용 폭(cm)
 INVERTED_UPPER_BODY_RATIO: float = 0.79  # 뒤집힌 컵 바닥 플랜지 대비 상단 원통(z≈3.8cm) 실효 지름 비율
 INVERTED_UPPER_BODY_MAX_CM: float = 5.15  # 뒤집힌 컵 상단 원통 파지 가능 최대 지름(cm)
@@ -364,24 +366,97 @@ def _pick_verified_lying_rim_target(
 ) -> Optional[Tuple[Tuple[float, float], float, float, Tuple[float, float]]]:
     """개구부가 접근 방향을 향하는 누운 컵의 상부 림 안팎 파지 좌표를 계산한다.
 
-    기준점은 80% 단면 중심(`mouth_xy_cm`)이다. 실제 입구 끝(`mouth_end_xy_cm`) 기준 전환(V2)은
-    safety.check_rim_insertion_path의 실제 컵 형상 검사가 들어간 뒤에만 켠다(2026-12-08 미완, 형상 검사 없이 켜면 덜 보수적).
+    실제 입구 끝(`mouth_end_xy_cm`)이 관측되면 입술 끝에서 안쪽 0.70cm를 노리고(V2, 바닥과 거리 확보),
+    없으면 기존 80% 단면(`mouth_xy_cm + 0.45*in`)으로 폴백한다.
     """
-    if cup_obs.posture != "lying" or not cup_obs.mouth_facing_approach or cup_obs.mouth_xy_cm is None:
+    if cup_obs.posture != "lying" or not cup_obs.mouth_facing_approach:
         return None
-    mx, my = float(cup_obs.mouth_xy_cm[0]), float(cup_obs.mouth_xy_cm[1])
     ax_x, ax_y = float(cup_obs.axis_xy[0]), float(cup_obs.axis_xy[1])
     norm = math.hypot(ax_x, ax_y)
     if norm < 1e-6:
         return None
     ax_x, ax_y = ax_x / norm, ax_y / norm
     in_x, in_y = -ax_x, -ax_y
-    rx, ry = mx + 0.45 * in_x, my + 0.45 * in_y
-    if not (10.0 <= math.hypot(rx, ry) <= 23.0):
+    if cup_obs.mouth_end_xy_cm is not None:
+        mx, my = float(cup_obs.mouth_end_xy_cm[0]), float(cup_obs.mouth_end_xy_cm[1])
+        rx, ry = mx + 0.70 * in_x, my + 0.70 * in_y
+    elif cup_obs.mouth_xy_cm is not None:
+        mx, my = float(cup_obs.mouth_xy_cm[0]), float(cup_obs.mouth_xy_cm[1])
+        rx, ry = mx + 0.45 * in_x, my + 0.45 * in_y
+    else:
+        return None
+    if not (RADIUS_MIN_CM <= math.hypot(rx, ry) <= RIM_RADIUS_MAX_CM):
         return None
     pad_z = round(max(2.6, min(float(obj.height_cm) * 0.60, 4.0)), 2)
     yaw_deg = round(math.degrees(math.atan2(ax_y, ax_x)) % 180.0, 1)
     return (round(rx, 2), round(ry, 2)), yaw_deg, pad_z, (round(in_x, 4), round(in_y, 4))
+
+
+def _pick_compressible_paper_grasp(
+    obj: DetectedObject,
+    footprint_cm: Optional[Sequence[Sequence[float]]],
+    open_gap_cm: float,
+    *,
+    compress_margin_cm: float = PAPER_COMPRESS_MARGIN_CM,
+) -> Optional[Tuple[Tuple[float, float], float, float]]:
+    """구긴 종이의 돌출 꼬리로 전역 폭이 부푼 경우 다각형 몸통 단면에서 최소 파지 현을 찾는다."""
+    if footprint_cm is None or len(footprint_cm) < 3:
+        return None
+    fp = np.asarray(footprint_cm, dtype=np.float32)
+    if fp.ndim != 2 or fp.shape[1] < 2:
+        return None
+    fp = fp[:, :2]
+    if not np.all(np.isfinite(fp)):
+        return None
+    pts = np.asarray(
+        [
+            fp[i] * (1.0 - t) + fp[(i + 1) % len(fp)] * t
+            for i in range(len(fp))
+            for t in np.linspace(0.0, 1.0, 24, endpoint=False)
+        ],
+        dtype=np.float32,
+    )
+    if len(pts) < 12:
+        return None
+    mean = pts.mean(axis=0)
+    cx_o, cy_o = float(obj.x_cm), float(obj.y_cm)
+    major = max(float(obj.width_cm), float(obj.length_cm))
+    max_w_allowed = float(open_gap_cm) + float(compress_margin_cm)
+
+    best_score: Optional[Tuple[int, float, float]] = None
+    best_res: Optional[Tuple[Tuple[float, float], float, float]] = None
+    for deg in range(0, 180, 15):
+        rad = math.radians(float(deg))
+        nrm = np.array([math.cos(rad), math.sin(rad)], dtype=np.float32)
+        ax = np.array([-nrm[1], nrm[0]], dtype=np.float32)
+        u = (pts - mean) @ ax
+        v = (pts - mean) @ nrm
+        span_u = float(u.max() - u.min())
+        if span_u < 1.5:
+            continue
+        u_lo = float(u.min())
+        for frac in (0.25, 0.375, 0.50, 0.625, 0.75):
+            uc = u_lo + frac * span_u
+            band = np.abs(u - uc) <= 0.85
+            if int(band.sum()) < 4:
+                continue
+            w_loc = float(v[band].max() - v[band].min())
+            if w_loc < 1.2 or w_loc > max_w_allowed:
+                continue
+            vc = 0.5 * float(v[band].min() + v[band].max())
+            xy = mean + uc * ax + vc * nrm
+            tx, ty = float(xy[0]), float(xy[1])
+            d_obj = math.hypot(tx - cx_o, ty - cy_o)
+            if d_obj > max(1.8, 0.42 * major):
+                continue
+            if not (RADIUS_MIN_CM <= math.hypot(tx, ty) <= RADIUS_MAX_CM):
+                continue
+            needs_comp = 0 if w_loc <= float(open_gap_cm) - 0.15 else 1
+            score = (needs_comp, round(w_loc, 3), round(d_obj, 3))
+            if best_score is None or score < best_score:
+                best_score = score
+                best_res = ((round(tx, 2), round(ty, 2)), round(float(deg % 180), 1), round(w_loc, 2))
+    return best_res
 
 
 def _pick_rim_pinch_target(
@@ -952,17 +1027,28 @@ def select_grasp_strategy(
         # 5) unknown 자세: 맹목적 림 폴백 금지
         return _reposition_spec(f"컵 자세 불명({cup_obs.reason}) → 재배치 필요")
 
-    # 일반 물체(야쿠르트·종이·비닐 등): 짧은 변이 열린 집게 간격 안이면 중앙 파지.
-    # 단, 길쭉한 물체(major > open_gap - margin)는 90° 오정렬 J5 폴백을 엄격히 금지(strict_j5=True)한다.
+    # 일반 물체(야쿠르트·종이·비닐 등): 짧은 변이 열린 집게 간격 안(또는 연질 구긴 종이 다각형 로컬 현<=6.47cm)이면 중앙 파지.
+    # 단, 강체 길쭉한 물체는 90° 오정렬 J5 폴백을 엄격히 금지(strict_j5=True)한다.
     mat_l = str(obj.material).lower().strip()
+    is_soft_paper = mat_l == "paper" and float(obj.height_cm) < 4.0 and narrow < 7.0
+    paper_local_pick: Optional[Tuple[Tuple[float, float], float, float]] = None
+    if is_soft_paper and narrow > float(open_gap_cm) and footprint_cm is not None:
+        paper_local_pick = _pick_compressible_paper_grasp(obj, footprint_cm, open_gap_cm)
     center_gap_limit = float(open_gap_cm) - (CENTER_RIM_MARGIN_CM if (allow_rim_pinch and mat_l == "plastic") else 0.0)
-    if cfg_close_w is not None or narrow <= center_gap_limit:
-        close_w = float(cfg_close_w) if cfg_close_w is not None else narrow
+    if cfg_close_w is not None or narrow <= center_gap_limit or paper_local_pick is not None:
+        eff_narrow = paper_local_pick[2] if paper_local_pick is not None else narrow
+        close_w = float(cfg_close_w) if cfg_close_w is not None else eff_narrow
         cap_w = material_cfg.get("close_width_cap_cm") if material_cfg else None
         if cap_w is not None:
             close_w = min(close_w, float(cap_w))
-        yaw_deg = float(getattr(obj, "grasp_yaw_deg", 0.0))
-        tx, ty = float(obj.x_cm), float(obj.y_cm)
+        if mat_l == "paper" and float(obj.height_cm) <= 2.4:
+            close_w = min(close_w, 2.4)
+        yaw_deg = float(paper_local_pick[1]) if paper_local_pick is not None else float(getattr(obj, "grasp_yaw_deg", 0.0))
+        tx, ty = (
+            (float(paper_local_pick[0][0]), float(paper_local_pick[0][1]))
+            if paper_local_pick is not None
+            else (float(obj.x_cm), float(obj.y_cm))
+        )
         orch_cfg = load_json_config("orchestrator.json")
         fixed_cyl_j5 = float(orch_cfg.get("standing_cylinder_fixed_j5_deg", default_j5_deg))
         is_standing_cyl = (
@@ -971,8 +1057,8 @@ def select_grasp_strategy(
             and (cup_obs is None or not cup_obs.is_cup_like)
         )
         is_elongated = (major > float(open_gap_cm) - ELONGATED_STRICT_J5_MARGIN_CM) and (aspect >= ISOTROPIC_ASPECT_MAX)
-        # 비닐 봉지처럼 부드럽게 변형되는 물체는 정렬 J5 우선 후 한계 시 중립 J5(90°) 폴백을 허용해 깊은 바닥 파지를 유지한다.
-        use_strict_j5 = is_elongated and (mat_l != "vinyl")
+        # 비닐·연질 구긴 종이처럼 변형되는 물체는 정렬 J5 우선 후 한계 시 중립 J5(90°) 폴백을 허용해 깊은 바닥 파지를 유지한다.
+        use_strict_j5 = is_elongated and (mat_l != "vinyl") and (not (is_soft_paper and major <= 7.0))
         if is_standing_cyl:
             j5_lo, j5_hi = _j5_limits(profile)
             fixed_servo = fixed_cyl_j5 - float(OFFSETS_DEG[4])
@@ -1010,6 +1096,9 @@ def select_grasp_strategy(
             if min_pad > pad_z:
                 top_note = f", 윗면 {top_eff:.1f}cm 손바닥 여유로 패드 {pad_z:.2f}→{min_pad:.2f}cm"
                 pad_z = min_pad
+            # 상단 목 구간까지 패드가 올라간 세운 원통(야쿠르트 등)은 좁은 뚜껑/목에 맞춰 닫기 폭을 조여 empty_close 방지
+            if is_standing_cyl and pad_z >= float(obj.height_cm) - 1.5:
+                close_w = min(close_w, 3.0)
             # 기울어진 접근은 손바닥이 더 낮아지므로 계획기가 실제 IK 자세의 몸체 점으로 다시 검사한다.
             top_kw = dict(
                 top_clear_xy_cm=(round(tx, 2), round(ty, 2)),

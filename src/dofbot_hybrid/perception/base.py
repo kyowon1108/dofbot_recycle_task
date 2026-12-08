@@ -74,6 +74,9 @@ class SceneDetector(ABC):
     def set_deadline(self, deadline_monotonic: Optional[float]) -> None:
         """판 전역 마감 시각(`time.monotonic()`)을 설정한다(미지원 백엔드는 무시)."""
 
+    def close(self) -> None:
+        """검출기가 보유한 상주 워커·리소스를 명시적으로 정리한다."""
+
     def reset_history(self) -> None:
         """다중 프레임 자세 이력을 초기화한다."""
 

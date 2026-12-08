@@ -297,12 +297,24 @@ def plan_pick_with_fallback(
     settings: OrchestratorSettings,
     **kwargs: Any,
 ) -> PickPlan:
-    """1판 진행이 부르는 계획 함수: 기본 프로필 `plan_pick`이 IK 해 없음 계열로 실패하면 폴백 프로필로 다시 계획한다."""
+    """1판 진행이 부르는 계획 함수: 기본 프로필 `plan_pick`이 IK 해 없음 계열로 실패하거나 납작 연질 물체가 허공(>height)으로 뜨면 폴백 프로필로 다시 계획한다."""
+    primary_plan: Optional[PickPlan] = None
+    first: Optional[PlanError] = None
     try:
-        return plan_pick(target, scene, start_servo, settings, **kwargs)
+        primary_plan = plan_pick(target, scene, start_servo, settings, **kwargs)
     except PlanError as exc:
         first = exc
-    if not settings.profile_fallbacks or not _fallback_allowed(first, settings):
+
+    soft_floating = bool(
+        primary_plan is not None
+        and target.material in ("vinyl", "paper")
+        and float(target.height_cm) <= 2.6
+        and float(primary_plan.grasp.tip_cm[2]) > max(2.15, float(target.height_cm) + 0.15)
+    )
+    if primary_plan is not None and (not soft_floating or not settings.profile_fallbacks):
+        return primary_plan
+
+    if first is not None and (not settings.profile_fallbacks or not _fallback_allowed(first, settings)):
         raise first
     notes: List[str] = []
     for fb_profile in settings.profile_fallbacks:
@@ -315,8 +327,16 @@ def plan_pick_with_fallback(
         except PlanError as fb_exc:
             notes.append(f"{fb_profile}: {fb_exc}")
             continue
+        if primary_plan is not None:
+            if float(plan.grasp.tip_cm[2]) < float(primary_plan.grasp.tip_cm[2]) - 0.3:
+                why = f"허공 파지 회피 폴백 {settings.profile}({primary_plan.grasp.tip_cm[2]:.2f}cm)→{fb_profile}({plan.grasp.tip_cm[2]:.2f}cm)"
+                return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
+            return primary_plan
         why = f"프로필 폴백 {settings.profile}→{fb_profile} (기본 실패: {first})"
         return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
+    if primary_plan is not None:
+        return primary_plan
+    assert first is not None
     if isinstance(first, RepositionRequired) or not notes:
         raise first
     raise PlanError(f"{first} | 프로필 폴백 실패 — " + " / ".join(notes)) from first

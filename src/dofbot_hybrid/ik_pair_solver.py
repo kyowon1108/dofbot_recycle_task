@@ -524,7 +524,19 @@ def _general_cost_key(
             float(closed_cand.shoulder_load),
         )
     if s.is_soft:
-        tip_band = 0 if float(closed_cand.tip_cm[2]) <= 1.55 else 1
+        z_tip = float(closed_cand.tip_cm[2])
+        # 3단계 tip_band: <=1.55 바닥 밀착, <=2.15 비닐/종이 몸통 높이, >2.15 허공 위험(정렬보다 낮은 손끝 우선)
+        tip_band = 0 if z_tip <= 1.55 else (1 if z_tip <= 2.15 else 2)
+        if tip_band >= 2:
+            return (
+                tip_band,
+                round(z_tip, 3),
+                tier_idx,
+                0 if is_aligned else 1,
+                float(dz),
+                round(tip_excess, 3),
+                float(closed_cand.shoulder_load),
+            )
         if s.is_elongated_vinyl:
             return (
                 tip_band,
@@ -903,7 +915,7 @@ def _plan_rim_insert(
         return None
     in_x, in_y = float(spec.insertion_dir_xy[0]), float(spec.insertion_dir_xy[1])
     pi_x, pi_y = s.tx - MIN_RELOCATE_SHIFT_CM * in_x, s.ty - MIN_RELOCATE_SHIFT_CM * in_y
-    if not (9.5 <= math.hypot(pi_x, pi_y) <= 23.0):
+    if not (9.5 <= math.hypot(pi_x, pi_y) <= 24.8):
         return None
     pi_cand = solve_continuous_pitch(
         pi_x,
@@ -929,6 +941,7 @@ def _plan_rim_insert(
         cup_height_cm=float(s.target.height_cm),
         profile=s.profile,
         neighbors=s.others,
+        cup_ends_cm=spec.cup_ends_cm,
     )
     if not rep_ins.ok:
         raise PlanError(f"림 삽입 검사 실패: {rep_ins.reason}")

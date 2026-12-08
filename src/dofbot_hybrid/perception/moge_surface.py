@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import collections
 import json
 import os
 import queue
@@ -206,9 +207,11 @@ class _SurfaceWorker:
         )
         self._fin = weakref.finalize(self, _stop_proc, self.proc)
         self._lines: queue.Queue[Optional[str]] = queue.Queue()
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
         self._lock = threading.Lock()
         self._next_id = 0
         threading.Thread(target=self._pump, daemon=True).start()
+        threading.Thread(target=self._pump_stderr, daemon=True).start()
         ready = self._read(timeout_s)
         if ready.get("event") != "ready":
             self.close()
@@ -219,6 +222,17 @@ class _SurfaceWorker:
         for line in self.proc.stdout:
             self._lines.put(line)
         self._lines.put(None)
+
+    def _pump_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            for line in self.proc.stderr:
+                s = line.rstrip()
+                if s:
+                    self._stderr_tail.append(s)
+        except (OSError, ValueError):
+            pass
 
     def _read(self, timeout_s: float) -> Dict[str, Any]:
         deadline = time.perf_counter() + timeout_s
@@ -233,7 +247,8 @@ class _SurfaceWorker:
             except queue.Empty:
                 continue
             if line is None:
-                raise RuntimeError(f"Surface MoGe-2 종료됨(code={self.proc.poll()})")
+                tail = " | ".join(list(self._stderr_tail)[-5:])
+                raise RuntimeError(f"Surface MoGe-2 종료됨(code={self.proc.poll()}, stderr={tail})")
             try:
                 msg = json.loads(line)
                 if isinstance(msg, dict):
@@ -324,6 +339,7 @@ def infer_nadir_surface(
         if deadline_monotonic is not None and rem <= (1.5 if attempt == 0 else 2.5):
             return None
         eff_timeout = min(float(timeout_s), max(0.5, rem)) if deadline_monotonic is not None else float(timeout_s)
+        wk: Optional[_SurfaceWorker] = None
         try:
             with _LOCK:
                 wk = _WORKERS.get(key)
@@ -336,10 +352,11 @@ def infer_nadir_surface(
             eff_infer_timeout = min(float(timeout_s), max(0.5, rem_infer)) if deadline_monotonic is not None else float(timeout_s)
             return wk.infer(nadir_bgr, calib, resolution_level=resolution_level, timeout_s=eff_infer_timeout)
         except Exception:
-            with _LOCK:
-                dead = _WORKERS.pop(key, None)
-            if dead is not None:
-                dead.close()
+            if wk is not None:
+                with _LOCK:
+                    if _WORKERS.get(key) is wk:
+                        _WORKERS.pop(key, None)
+                wk.close()
             if attempt == 1:
                 return None
     return None

@@ -74,7 +74,7 @@ class VirtualNadirProjector:
             (self.map1 >= 1.0) & (self.map1 <= self.img_w - 2.0) & (self.map2 >= 1.0) & (self.map2 <= self.img_h - 2.0)
         )
         in_arc = (
-            (np.hypot(self.x_z0_cm - self.arc_center[0], self.y_z0_cm - self.arc_center[1]) <= self.arc_radius_cm)
+            (np.hypot(self.x_z0_cm - self.arc_center[0], self.y_z0_cm - self.arc_center[1]) <= (self.arc_radius_cm + 5.0))
             & (self.y_z0_cm >= 4.5)
         )
         # 실물 로봇 베이스 실제 점유 반경만 제외 (r <= 7.2cm 또는 중앙 받침 |x|<=5.5, y<=7.8)

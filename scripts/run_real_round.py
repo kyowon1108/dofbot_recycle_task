@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -68,9 +69,10 @@ from dofbot_hybrid.orchestrator import (
     build_hardware_orchestrator,
     load_orchestrator_settings,
     move_ms,
+    object_obstacle,
 )
 from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier
-from dofbot_hybrid.safety import check_pose, check_segment, is_spot_visible
+from dofbot_hybrid.safety import check_segment, is_spot_visible
 from dofbot_hybrid.stage_select import VLM_OTHER_POLICIES
 from dofbot_hybrid.vision_bridge import DetectedObject, VisionBridge
 
@@ -130,24 +132,42 @@ def _evaluate_after_pick(
     plan: PickPlan,
     prev_batch: Optional[DetectionBatch],
 ) -> Tuple[bool, str]:
-    """놓기 후 목표 색종이 위 안착 및 원래 자리 이탈 여부를 판정한다(인접 동종 이웃 제외)."""
+    """놓기 후 목표 색종이 위 안착 및 원래 자리 이탈 여부를 판정한다(인접 동종 이웃·기존 도착점 물체 제외)."""
     drop_objs = [o for o in v_batch.objects if float(o.confidence) >= DROP_VERIFY_MIN_CONF or o.source == "open_world"]
     tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
     gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
+    same_place_drop = math.hypot(tx - gx, ty - gy) <= 4.5
     prior_same_xy = _prior_same_xy_for(prev_batch, plan.target)
+    prior_drop_xy = [
+        (float(o.x_cm), float(o.y_cm))
+        for o in (prev_batch.objects if prev_batch is not None else ())
+        if o.track_id != plan.target.track_id
+        and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_SAME_MAT_RADIUS_CM
+    ]
+
+    def _is_preexisting_at_drop(obj: DetectedObject) -> bool:
+        if same_place_drop or not prior_drop_xy:
+            return False
+        return any(math.hypot(float(obj.x_cm) - px, float(obj.y_cm) - py) <= 2.2 for px, py in prior_drop_xy)
+
     at_drop_same = any(
-        o.material == plan.target.material and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_SAME_MAT_RADIUS_CM
+        o.material == plan.target.material
+        and not _is_preexisting_at_drop(o)
+        and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_SAME_MAT_RADIUS_CM
         for o in drop_objs
     )
-    at_drop_any = any(math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_ANY_MAT_RADIUS_CM for o in drop_objs)
+    at_drop_any = any(
+        not _is_preexisting_at_drop(o)
+        and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_ANY_MAT_RADIUS_CM
+        for o in drop_objs
+    )
     at_drop = bool(at_drop_same or at_drop_any)
     still_at_origin = any(
-        o.material == plan.target.material
+        (o.material == plan.target.material or o.material == "other")
         and not _is_prior_same_neighbor(o, (gx, gy), prior_same_xy)
         and math.hypot(o.x_cm - gx, o.y_cm - gy) <= 3.5
         for o in v_batch.objects
     )
-    same_place_drop = math.hypot(tx - gx, ty - gy) <= 4.5
     verified = bool(at_drop and (not still_at_origin or same_place_drop))
     reason = f"at_drop={at_drop}(same={at_drop_same}),moved_away={not still_at_origin}"
     return verified, reason
@@ -229,21 +249,48 @@ def _read_actual(cli: HardwareClient) -> Optional[List[float]]:
     return [float(v) for v in actual[:6]]
 
 
-def _safe_return_to_park(robot_url: str, settings) -> None:
-    """바닥 근처 정지 시 반드시 J2를 먼저 들어 올린 뒤 집게를 열고 대기 자세로 안전 복귀한다."""
-    cli = HardwareClient(robot_base_url=robot_url, dry_run=False, timeout_s=5.0)
+def _safe_return_to_park(
+    robot_url: str,
+    settings,
+    *,
+    obstacles: Sequence[Any] = (),
+    client: Optional[HardwareClient] = None,
+) -> Dict[str, Any]:
+    """바닥 근처 정지 시 반드시 J2 선상승 → 집게 열기 → 대기 자세 순으로 모든 구간 검사 통과 시에만 이동한다."""
+    cli = client if client is not None else HardwareClient(robot_base_url=robot_url, dry_run=False, timeout_s=5.0)
     try:
-        q = _read_actual(cli)
-    except Exception:
-        return
-    if q is None:
-        return
-    park = list(settings.park_pose_deg)
-    if max(abs(a - b) for a, b in zip(q, park)) <= 5.0:
-        return
+        st = cli.get_robot_state()
+    except Exception as exc:
+        res = {"ok": False, "status": "park_failed", "reason": f"robot_state_unreachable:{exc}"}
+        print(json.dumps({"safe_park_warning": res["reason"], "status": "park_failed"}, ensure_ascii=False), flush=True)
+        return res
 
-    def _step(goal: List[float]) -> bool:
-        """속도 규칙에 맞는 시간으로 6축 관절을 이동하고 최신 실측 자세를 갱신한다."""
+    if st.get("read_only"):
+        res = {"ok": False, "status": "park_failed", "reason": "robot_read_only"}
+        print(json.dumps({"safe_park_warning": res["reason"], "status": "park_failed"}, ensure_ascii=False), flush=True)
+        return res
+    if st.get("stop_reason"):
+        res = {"ok": False, "status": "park_failed", "reason": f"robot_stop_reason:{st.get('stop_reason')}"}
+        print(json.dumps({"safe_park_warning": res["reason"], "status": "park_failed"}, ensure_ascii=False), flush=True)
+        return res
+    if st.get("stalled_axes"):
+        res = {"ok": False, "status": "park_failed", "reason": f"robot_stalled_axes:{st.get('stalled_axes')}"}
+        print(json.dumps({"safe_park_warning": res["reason"], "status": "park_failed"}, ensure_ascii=False), flush=True)
+        return res
+
+    actual = st.get("actual_deg")
+    if not isinstance(actual, list) or len(actual) < 6 or any(v is None for v in actual[:6]):
+        res = {"ok": False, "status": "park_failed", "reason": "missing_actual_deg"}
+        print(json.dumps({"safe_park_warning": res["reason"], "status": "park_failed"}, ensure_ascii=False), flush=True)
+        return res
+    q: Optional[List[float]] = [float(v) for v in actual[:6]]
+    park = [float(v) for v in settings.park_pose_deg]
+    if max(abs(a - b) for a, b in zip(q, park)) <= 5.0:
+        return {"ok": True, "status": "already_parked"}
+
+    obs_tuple = tuple(obstacles)
+
+    def _step(goal: List[float]) -> None:
         nonlocal q
         assert q is not None
         ms = move_ms(q, goal, settings) + 600
@@ -253,10 +300,9 @@ def _safe_return_to_park(robot_url: str, settings) -> None:
         fresh = _read_actual(cli)
         if fresh is not None:
             q = fresh
-        return True
 
     try:
-        # 1) 바닥 근처(J2<120°)에서 집게를 먼저 열면 손끝이 바닥 금지선(0.2cm)을 침범하므로 반드시 J2를 먼저 든다.
+        # 1) 바닥 근처(J2<120°)에서 집게를 먼저 열면 손끝이 바닥 금지선을 침범하므로 검사 통과 선상승만 수행한다.
         if q[1] < SAFE_PARK_LOW_J2_DEG:
             lift_cands = [
                 [q[0], min(145.0, q[1] + SAFE_PARK_LIFT_J2_DELTA_DEG), max(10.0, q[2] + 5.0), max(10.0, q[3] - 15.0), q[4], q[5]],
@@ -264,14 +310,23 @@ def _safe_return_to_park(robot_url: str, settings) -> None:
                 [q[0], min(145.0, q[1] + 8.0), q[2], q[3], q[4], q[5]],
             ]
             chosen_lift = next(
-                (c for c in lift_cands if check_segment(q, c, (), profile=settings.profile).ok),
-                next((c for c in reversed(lift_cands) if check_pose(c, profile=settings.profile).ok), lift_cands[0]),
+                (c for c in lift_cands if check_segment(q, c, obs_tuple, profile=settings.profile).ok),
+                None,
             )
-            if not check_segment(q, chosen_lift, (), profile=settings.profile).ok:
-                print(json.dumps({"safe_park_warning": "선상승 구간 검사 불통 → 끝점 안전 자세 폴백 사용"}, ensure_ascii=False), flush=True)
+            if chosen_lift is None:
+                res = {"ok": False, "status": "park_failed", "reason": "lift_segment_unsafe"}
+                print(json.dumps({"safe_park_warning": "선상승 구간 검사 불통 → 이동 차단(park_failed)", **res}, ensure_ascii=False), flush=True)
+                return res
             _step(chosen_lift)
-        # 2) 높이가 확보된 상태에서 열림 각까지 집게를 연다.
+
+        # 2) 높이가 확보된 상태에서 열림 각까지 집게를 연다(세그먼트 검사 통과 필수).
         if q[5] > float(park[5]) + 5.0:
+            open_goal = list(q[:5]) + [float(park[5])]
+            rep_open = check_segment(q, open_goal, obs_tuple, profile=settings.profile)
+            if not rep_open.ok:
+                res = {"ok": False, "status": "park_failed", "reason": f"open_segment_unsafe:{rep_open.reason}"}
+                print(json.dumps({"safe_park_warning": res["reason"], "status": "park_failed"}, ensure_ascii=False), flush=True)
+                return res
             open_ms = max(1000, int(abs(q[5] - float(park[5])) * 40.0) + 400)
             g_resp = cli.move_gripper(float(park[5]), open_ms)
             if g_resp.get("ok") is not True:
@@ -279,16 +334,28 @@ def _safe_return_to_park(robot_url: str, settings) -> None:
             fresh = _read_actual(cli)
             if fresh is not None:
                 q = fresh
+
         park_hold = list(park[:5]) + [q[5]]
         if max(abs(a - b) for a, b in zip(q, park_hold)) > 2.0:
-            rep_park = check_segment(q, park_hold, (), profile=settings.profile)
+            rep_park = check_segment(q, park_hold, obs_tuple, profile=settings.profile)
             if not rep_park.ok:
-                print(json.dumps({"safe_park_warning": f"대기 복귀 구간 검사 경고: {rep_park.reason}"}, ensure_ascii=False), flush=True)
+                res = {"ok": False, "status": "park_failed", "reason": f"park_segment_unsafe:{rep_park.reason}"}
+                print(json.dumps({"safe_park_warning": f"대기 복귀 구간 검사 불통 → 이동 차단: {rep_park.reason}", **res}, ensure_ascii=False), flush=True)
+                return res
             _step(park_hold)
+
         if abs(q[5] - float(park[5])) > 3.0:
+            rep_final = check_segment(q, park, obs_tuple, profile=settings.profile)
+            if not rep_final.ok:
+                res = {"ok": False, "status": "park_failed", "reason": f"final_gripper_segment_unsafe:{rep_final.reason}"}
+                print(json.dumps({"safe_park_warning": res["reason"], "status": "park_failed"}, ensure_ascii=False), flush=True)
+                return res
             _step(park)
+        return {"ok": True, "status": "parked"}
     except Exception as exc:
-        print(json.dumps({"safe_park_warning": str(exc)}, ensure_ascii=False), flush=True)
+        res = {"ok": False, "status": "park_failed", "reason": str(exc)}
+        print(json.dumps({"safe_park_warning": str(exc), "status": "park_failed"}, ensure_ascii=False), flush=True)
+        return res
 
 
 def _write_run_state(payload: Dict[str, Any]) -> None:
@@ -341,6 +408,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--approved", action="store_true", help="사용자 실기 실행 승인 확인 플래그")
     ap.add_argument("--profile", default="conservative", choices=("conservative", "extended_verified"))
     ap.add_argument("--max-picks", type=int, default=3)
+    ap.add_argument("--materials", default=None, help="집기 대상 재질 목록 쉼표 구분(미지정 시 paper,vinyl,plastic 전체)")
     ap.add_argument("--test2", action="store_true",
                     help="Test 2 모드: YOLO other·저신뢰(vision.json vlm_yolo_conf_threshold 미만) 물체는 반드시 로컬 VLM"
                          "(Qwen2.5-VL-3B)에 묻고 YOLO 고신뢰 라벨은 유지한다. VLM은 팔을 움직이기 전에 미리 적재한다")
@@ -674,7 +742,8 @@ class LiveVisionSession:
                     batch.cup_observations[o.track_id] = cup_new
                 else:
                     batch.cup_observations.pop(o.track_id, None)
-        batch.objects = list(fused_objs)
+        if self.latest_batch is batch:
+            self.latest_batch = replace(batch, objects=list(fused_objs))
         return fused_objs
 
     def __call__(self) -> List[DetectedObject]:
@@ -724,6 +793,10 @@ class LiveVisionSession:
         return self.latest_batch.footprints_cm.get(obj.track_id) if self.latest_batch is not None else None
 
     def rim_hint_for(self, obj: DetectedObject):
+        if self.latest_batch is not None:
+            hints = getattr(self.latest_batch, "rim_hints_cm", None) or {}
+            if obj.track_id in hints:
+                return hints[obj.track_id]
         ddet = self.latest_depth.get(obj.track_id)
         return ddet.get("rim_world_xy_cm") if ddet else None
 
@@ -752,11 +825,11 @@ class LiveVisionSession:
             use_state_judge=False,
             fast_only_override=True,
         )
-        same_mat = [o for o in c_batch.objects if o.material == plan.target.material]
+        same_mat = [o for o in c_batch.objects if o.material in (plan.target.material, "other")]
         if any(math.hypot(o.x_cm - gx, o.y_cm - gy) <= CARRY_ORIGIN_STILL_RADIUS_CM for o in same_mat):
             return False, "empty_close"
         tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
-        for o in same_mat:
+        for o in [ob for ob in c_batch.objects if ob.material == plan.target.material]:
             if any(math.hypot(o.x_cm - px, o.y_cm - py) <= 2.2 for px, py in prior_same_xy):
                 continue
             if (
@@ -890,14 +963,18 @@ def main() -> int:
         return _judge_cb
 
     # 잠재 분류기 및 장면 검출기: 팔을 움직이기 전에 로드·예열한다.
-    latent_clf, latent_info = _build_latent(args.latent)
-    latent_info["latent_connected"] = latent_clf is not None and args.latent != "off"
+    latent_explicit = any(arg == "--latent" or arg.startswith("--latent=") for arg in sys.argv[1:])
+    effective_latent_mode = "assist" if (args.proposal_backend == "open_world" and args.latent == "shadow" and not latent_explicit) else args.latent
+    latent_clf, latent_info = _build_latent(effective_latent_mode)
+    latent_info["configured_latent_mode"] = args.latent
+    latent_info["effective_latent_mode"] = effective_latent_mode
+    latent_info["latent_connected"] = latent_clf is not None and effective_latent_mode != "off"
     print(json.dumps(latent_info, ensure_ascii=False), flush=True)
     t_det = time.perf_counter()
     detector = DetectorFactory.create(
         args.proposal_backend,
         latent_classifier=latent_clf,
-        latent_mode=args.latent,
+        latent_mode=effective_latent_mode,
         state_judge=_build_qwen_sheet_filter(),
         fast_only=bool(args.open_world_fast),
     )
@@ -940,79 +1017,120 @@ def main() -> int:
         except Exception as exc:
             print(json.dumps({"speed_config_warning": str(exc)}, ensure_ascii=False), flush=True)
 
+    pre_park_ok = False
+    post_park_res: Dict[str, Any] = {"ok": True, "status": "skipped"}
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
     try:
-        _safe_return_to_park(args.robot_url, st)
-        strategy_overrides = load_external_strategies(args.strategy_json)
-        _write_run_state(
-            {
-                "phase": "starting",
-                "profile": args.profile,
-                "max_picks": args.max_picks,
-                "stage_policy": args.stage_policy,
-                "allow_rim_pinch": bool(args.allow_rim_pinch),
-                "latent_mode": args.latent,
-                "latent_connected": latent_info["latent_connected"],
-                "occupied_sheets": [],
-            }
-        )
+        try:
+            pre_park_res = _safe_return_to_park(args.robot_url, st)
+            if not pre_park_res.get("ok"):
+                print(json.dumps({"stop_reason": "park_failed", "park_status": pre_park_res}, ensure_ascii=False), flush=True)
+                return 2
+            pre_park_ok = True
+            strategy_overrides = load_external_strategies(args.strategy_json)
+            _write_run_state(
+                {
+                    "phase": "starting",
+                    "profile": args.profile,
+                    "max_picks": args.max_picks,
+                    "stage_policy": args.stage_policy,
+                    "allow_rim_pinch": bool(args.allow_rim_pinch),
+                    "latent_mode": effective_latent_mode,
+                    "latent_connected": latent_info["latent_connected"],
+                    "occupied_sheets": [],
+                }
+            )
 
-        recorder = EpisodeRecorder(out_dir=args.out, fps=st.record_fps)
+            recorder = EpisodeRecorder(out_dir=args.out, fps=st.record_fps)
 
-        orch: OracleOrchestrator = build_hardware_orchestrator(
-            Path("/dev/null"),
-            approved=True,
-            robot_base_url=args.robot_url,
-            cam_base_url=args.cam_url,
-            recorder=recorder,
-            settings=_orchestrator_settings(args, st),
-        )
-        _attach_arm_move_invalidation(orch.arm, vision_session.invalidate_caches)
-        orch.vision = vision_session
-        orch.bridge = bridge if uses_vlm else None
-        orch.crop_fn = vision_session.crop_for
-        orch.footprint_fn = vision_session.footprint_for
-        orch.rim_hint_fn = vision_session.rim_hint_for
-        orch.cup_obs_fn = vision_session.cup_obs_for
-        orch.pre_insert_check_fn = vision_session.pre_insert_check
-        orch.test_lift_check_fn = None
-        orch.carry_check_fn = vision_session.carry_check
-        orch.allow_rim_pinch = bool(args.allow_rim_pinch)
-        orch.allow_reposition = bool(args.allow_reposition)
-        orch.vlm_other_policy = str(args.vlm_other_policy)
-        orch.strategy_overrides = strategy_overrides
-        orch.success_fn = vision_session.after_pick_check
-        # 이 판 동안 VLM 답을 (YOLO 재질, 격자 위치) 키로 기억한다(`stage_select.select_candidates`의 `vlm_cache`).
-        vlm_cache: Dict[Any, Any] = {}
-        orch.vlm_cache = vlm_cache  # type: ignore[attr-defined]
+            orch: OracleOrchestrator = build_hardware_orchestrator(
+                Path("/dev/null"),
+                approved=True,
+                robot_base_url=args.robot_url,
+                cam_base_url=args.cam_url,
+                recorder=recorder,
+                settings=_orchestrator_settings(args, st),
+            )
 
-        result = orch.run_round(max_picks=args.max_picks)
+            def _on_stop_sig(_signum: int, _frame: Any) -> None:
+                orch.stop_event.set()
+
+            signal.signal(signal.SIGINT, _on_stop_sig)
+            signal.signal(signal.SIGTERM, _on_stop_sig)
+            _attach_arm_move_invalidation(orch.arm, vision_session.invalidate_caches)
+            orch.vision = vision_session
+            orch.bridge = bridge if uses_vlm else None
+            orch.crop_fn = vision_session.crop_for
+            orch.footprint_fn = vision_session.footprint_for
+            orch.rim_hint_fn = vision_session.rim_hint_for
+            orch.cup_obs_fn = vision_session.cup_obs_for
+            orch.pre_insert_check_fn = vision_session.pre_insert_check
+            orch.test_lift_check_fn = None
+            orch.carry_check_fn = vision_session.carry_check
+            orch.allow_rim_pinch = bool(args.allow_rim_pinch)
+            orch.allow_reposition = bool(args.allow_reposition)
+            orch.vlm_other_policy = str(args.vlm_other_policy)
+            orch.strategy_overrides = strategy_overrides
+            orch.success_fn = vision_session.after_pick_check
+            # 이 판 동안 VLM 답을 (YOLO 재질, 격자 위치) 키로 기억한다(`stage_select.select_candidates`의 `vlm_cache`).
+            vlm_cache: Dict[Any, Any] = {}
+            orch.vlm_cache = vlm_cache  # type: ignore[attr-defined]
+            raw_mats = getattr(args, "materials", None)
+            if raw_mats:
+                allowed_mats = {m.strip().lower() for m in str(raw_mats).split(",") if m.strip()}
+                orig_rc = orch._round_candidates
+
+                def _mat_rc(scene_seq: Sequence[DetectedObject], mem_obj: Any) -> Tuple[List[DetectedObject], List[DetectedObject]]:
+                    all_c, cur_c = orig_rc(scene_seq, mem_obj)
+                    f_all = [c for c in all_c if c.material in allowed_mats]
+                    f_cur = [c for c in cur_c if c.material in allowed_mats] or f_all
+                    return f_all, f_cur
+
+                orch._round_candidates = _mat_rc  # type: ignore[method-assign]
+
+            result = orch.run_round(max_picks=args.max_picks)
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if speed_changed and args.stage_policy != prev_stage_policy:
+                try:
+                    speed_cli.set_speed_config(stage_policy=prev_stage_policy, note="restore_after_round")
+                except Exception:
+                    pass
+            if pre_park_ok:
+                cur_obs = (
+                    tuple(object_obstacle(o, st) for o in vision_session.latest_batch.objects)
+                    if vision_session.latest_batch is not None
+                    else ()
+                )
+                post_park_res = _safe_return_to_park(args.robot_url, st, obstacles=cur_obs)
+            # MLX 작업자(8B)처럼 별도 프로세스를 띄운 판정기는 여기서 정리한다(close가 없는 3B는 해당 없음).
+            _close_vlm = getattr(bridge.vlm_classifier, "close", None)
+            if callable(_close_vlm):
+                try:
+                    _close_vlm()
+                except Exception:
+                    pass
+            _write_run_state(
+                {
+                    "phase": "done" if result is not None else "aborted",
+                    "profile": args.profile,
+                    "stop_reason": result.stop_reason if result is not None else "aborted",
+                    "elapsed_s": result.elapsed_s if result is not None else 0.0,
+                    "n_success": result.n_success if result is not None else 0,
+                    "occupied_sheets": sorted(vision_session.occupied_sheets),
+                    "post_park_status": post_park_res,
+                }
+            )
+
+        # 종료 후 최종 리본 카메라 스냅샷 저장 (상주 워커 close 전에 실행해 콜드 재기동 방지)
+        vision_session.save_final_overlay(args.after_image)
     finally:
-        if speed_changed and args.stage_policy != prev_stage_policy:
-            try:
-                speed_cli.set_speed_config(stage_policy=prev_stage_policy, note="restore_after_round")
-            except Exception:
-                pass
-        _safe_return_to_park(args.robot_url, st)
-        # MLX 작업자(8B)처럼 별도 프로세스를 띄운 판정기는 여기서 정리한다(close가 없는 3B는 해당 없음).
-        _close_vlm = getattr(bridge.vlm_classifier, "close", None)
-        if callable(_close_vlm):
-            try:
-                _close_vlm()
-            except Exception:
-                pass
-        _write_run_state(
-            {
-                "phase": "done" if result is not None else "aborted",
-                "profile": args.profile,
-                "stop_reason": result.stop_reason if result is not None else "aborted",
-                "elapsed_s": result.elapsed_s if result is not None else 0.0,
-                "n_success": result.n_success if result is not None else 0,
-                "occupied_sheets": sorted(vision_session.occupied_sheets),
-            }
-        )
-
-    # 종료 후 최종 리본 카메라 스냅샷 저장
-    vision_session.save_final_overlay(args.after_image)
+        try:
+            detector.close()
+        except Exception:
+            pass
 
     summary = {
         "stop_reason": result.stop_reason,
@@ -1038,9 +1156,10 @@ def main() -> int:
         "latent_shadow_log": vision_session.latent_shadow_log,
         "latent": latent_info,
         "proposal_backend": args.proposal_backend,
+        "post_park_status": post_park_res,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    return 2 if not post_park_res.get("ok") else 0
 
 
 if __name__ == "__main__":

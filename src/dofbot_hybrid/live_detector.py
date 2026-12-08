@@ -756,6 +756,8 @@ class DetectionBatch:
     sheet_overlap_cm2: Dict[int, float] = field(default_factory=dict)
     # 빈 색종이 필터(R0/R1/R2)가 버린 원시 검출과 그 근거(실기 기록 확인용).
     sheet_filter_notes: List[str] = field(default_factory=list)
+    # 깊이 기반 컵 림 최상위 피크 힌트 좌표(cm, open_world/MoGe-2 공용).
+    rim_hints_cm: Dict[int, List[float]] = field(default_factory=dict)
 
 
 def _poly_area_in_rect_cm2(
