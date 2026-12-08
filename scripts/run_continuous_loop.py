@@ -325,13 +325,21 @@ class ContinuousLoopRunner:
             col_loss = summary.get("collateral_loss") if summary else None
             stop_reason_s = summary.get("stop_reason") if summary else None
             park_ok_s = ((summary or {}).get("park_status") or {}).get("ok", True)
-            step_ok = (rc == 0) and (intr is None) and (col_loss is None) and bool(park_ok_s) and bool(summary and int(summary.get("n_success", 0)) >= 1)
+            already_ok = bool(summary and summary.get("already_at_target"))
+            step_ok = (
+                (rc == 0)
+                and (intr is None)
+                and (col_loss is None)
+                and bool(park_ok_s)
+                and bool(summary and (int(summary.get("n_success", 0)) >= 1 or already_ok))
+            )
             scatter_results.append(
                 {
                     "material": step.material,
                     "target_xy": list(step.target_xy),
                     "rc": rc,
                     "n_success": summary.get("n_success") if summary else None,
+                    "already_at_target": already_ok,
                     "stop_reason": stop_reason_s,
                     "collateral_loss": col_loss,
                     "interrupt_reason": intr,

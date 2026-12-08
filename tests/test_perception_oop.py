@@ -752,4 +752,40 @@ def test_open_world_ood_gate_and_id_confidence_calibration() -> None:
     assert c_ambig < 0.55
 
 
+def test_continuous_loop_accepts_scatter_already_at_target(tmp_path, monkeypatch) -> None:
+    rcl = _load_script_module("scripts/run_continuous_loop.py", "continuous_loop_already_test")
+    policy = rcl.LoopSafetyPolicy(
+        cooldown_s=0.0,
+        max_consecutive_failures=2,
+        min_free_gb=0.01,
+        stop_file=tmp_path / "STOP_LOOP",
+        lock_file=tmp_path / "robot.lock",
+    )
+    runner = rcl.ContinuousLoopRunner(
+        policy=policy,
+        materials=("vinyl", "paper"),
+        log_jsonl=tmp_path / "log.jsonl",
+        status_json=tmp_path / "status.json",
+    )
+    monkeypatch.setattr(runner, "_fetch_robot_state", lambda: {"read_only": False, "stop_reason": None, "stalled_axes": [], "busy": False})
+    monkeypatch.setattr(rcl.shutil, "disk_usage", lambda _p: SimpleNamespace(total=100 * 1024**3, used=10 * 1024**3, free=90 * 1024**3))
+
+    cmds_seen: list[list[str]] = []
+
+    def fake_run(cmd: list[str], *, timeout_s: float = 120.0):
+        cmds_seen.append(cmd)
+        if any("scatter_scene.py" in arg for arg in cmd):
+            if "vinyl" in cmd:
+                return 0, {"n_success": 1, "already_at_target": False, "stop_reason": "목표 1개 성공 완료", "park_status": {"ok": True}}, "", None
+            return 0, {"n_success": 0, "already_at_target": True, "stop_reason": "이미 분산 목표 구역에 있음", "park_status": {"ok": True}}, "", None
+        return 0, {"n_success": 2, "stop_reason": "목표 2개 성공 완료", "elapsed_s": 40.0, "post_park_status": {"ok": True}, "picks": [{"material": "vinyl", "success": True}, {"material": "paper", "success": True}]}, "", None
+
+    monkeypatch.setattr(runner, "_run_subprocess", fake_run)
+    ok, rec = runner.run_cycle(1)
+    assert ok and rec.get("cycle_ok"), rec
+    assert rec["scatter"][1]["already_at_target"] is True
+    assert any("run_real_round.py" in arg for c in cmds_seen for arg in c)
+
+
+
 

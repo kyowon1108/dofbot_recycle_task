@@ -42,6 +42,7 @@ from dofbot_hybrid.orchestrator import (  # noqa: E402
     object_obstacle,
 )
 from dofbot_hybrid.perception import DetectorFactory, PROPOSAL_BACKENDS, SceneDetector  # noqa: E402
+from dofbot_hybrid.stage_select import on_sheet  # noqa: E402
 from dofbot_hybrid.vision_bridge import DetectedObject  # noqa: E402
 
 SCATTER_TARGETS_CM: Dict[str, Tuple[float, float]] = {
@@ -316,8 +317,21 @@ class SceneScatterer:
                 pass
 
         open_gap_cm = round(float(finger_gap_cm(40.0)), 2)
+        already_at_target = False
+        if self.only_material is not None and res is not None and res.n_success == 0 and res.stop_reason == "남은 대상 없음":
+            chk_objs = list(snap_batch.objects) or (list(self.latest_batch.objects) if self.latest_batch else [])
+            for o in chk_objs:
+                if (
+                    o.material == self.only_material
+                    and on_sheet(o, self.scatter_settings) == self.only_material
+                    and on_sheet(o, self.base_settings) != self.only_material
+                ):
+                    already_at_target = True
+                    break
+
+        stop_reason_out = "이미 분산 목표 구역에 있음" if already_at_target else (res.stop_reason if res else "aborted")
         diagnostics: Optional[Dict[str, Any]] = None
-        if res is None or res.n_success == 0:
+        if (res is None or res.n_success == 0) and not already_at_target:
             diagnostics = {
                 "open_gap_cm": open_gap_cm,
                 "latest_objects": [
@@ -335,7 +349,8 @@ class SceneScatterer:
             }
 
         return {
-            "stop_reason": res.stop_reason if res else "aborted",
+            "stop_reason": stop_reason_out,
+            "already_at_target": already_at_target,
             "elapsed_s": res.elapsed_s if res else 0.0,
             "n_success": res.n_success if res else 0,
             "picks": [
