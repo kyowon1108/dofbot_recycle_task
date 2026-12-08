@@ -13,7 +13,33 @@
     "max_new_tokens": 12,
     "load_timeout_s": 180,
     "request_timeout_s": 20,
-    "_basis": "2026-12-08 M4 Pro 48GB 실측(experiments/20261208_vlm_real_crops/results_qwen3_mlx_8b.json, results_qwen3_shape_check.json). prompt=MATERIAL_PROMPT: 실기 33에서 32/33, MATERIAL_LABEL_PROMPT는 29/33(plastic 3개를 film으로). verify_film=false: 비닐 형태 재확인은 33·9·외부물체 11에서 정답 변화 0, 평균 +156~182ms(최대 1.77s)만 늘어 끔. 크롭당 지연 평균 0.78~0.85s, 최대 1.13s → request_timeout_s 20은 최대치의 약 17배. 작업자 로드 2.7~5.2s(디스크 캐시가 데워진 상태) → load_timeout_s 180은 외장 exFAT 9.2GB 콜드 읽기 여유(콜드 로드 시간 미확인). 작업자 최대 RSS 10.25GB. max_new_tokens 12는 가장 긴 라벨 'thin plastic film'(3단어)보다 넉넉한 값(최적화 미확인)."
+    "logit_ood": {
+    "_basis": "선택형 open_world_logit. 기본 정책은 legacy 유지. 임계값은 실험용 고정 설정이고 위치 사전은 별도 리뷰 2크롭×14회 순열에서 산출했다. 독립 현장 보정 미확인.",
+    "calibrator": {
+      "tau_reject": -0.75,
+      "tau_accept": 0.75,
+      "yn_accept": 0.5,
+      "prior_bias": {
+        "A": 0.12628855717561516,
+        "B": 0.041561292107437975,
+        "C": 0.011200881211353764,
+        "D": 0.0048483791276803245,
+        "E": 0.003540160455232755,
+        "F": 0.0062361964549539906,
+        "G": 0.004675562728702065,
+        "H": -0.010395134633524261,
+        "I": 0.012959681837096504,
+        "J": 0.01764159602883808,
+        "K": -0.10584128091428502,
+        "L": -0.27638064584087685,
+        "M": 0.06226313716383247,
+        "N": 0.10140161709794482
+      }
+    },
+    "maha_hard_ood": -20.0,
+    "override_margin": 3.0
+  },
+  "_basis": "2026-12-08 M4 Pro 48GB 실측(experiments/20261208_vlm_real_crops/results_qwen3_mlx_8b.json, results_qwen3_shape_check.json). prompt=MATERIAL_PROMPT: 실기 33에서 32/33, MATERIAL_LABEL_PROMPT는 29/33(plastic 3개를 film으로). verify_film=false: 비닐 형태 재확인은 33·9·외부물체 11에서 정답 변화 0, 평균 +156~182ms(최대 1.77s)만 늘어 끔. 크롭당 지연 평균 0.78~0.85s, 최대 1.13s → request_timeout_s 20은 최대치의 약 17배. 작업자 로드 2.7~5.2s(디스크 캐시가 데워진 상태) → load_timeout_s 180은 외장 exFAT 9.2GB 콜드 읽기 여유(콜드 로드 시간 미확인). 작업자 최대 RSS 10.25GB. max_new_tokens 12는 가장 긴 라벨 'thin plastic film'(3단어)보다 넉넉한 값(최적화 미확인)."
   },
   "_basis": "기존 YOLO 임계값 0.55 유지. Test 2(run_real_round.py --test2)는 기본 assist=YOLO other·이 임계값 미만 물체만 로컬 VLM에 묻고 고신뢰 YOLO 라벨은 유지, --test2 --test2-policy force만 모든 물체를 VLM에 다시 묻는다. 임계값 최적화 미확인.",
   "_vlm_policy_basis": "2026-12-08 물체 카드 추가. legacy=기존 QwenMaterialClassifier(재질 질문+비닐 형태 재확인)만, card=물체 이름 객관식→configs/object_card.json 표 매핑, consensus=둘 다 묻고 불일치면 other 보류. 기본 legacy는 기존 동작 유지용. run_real_round.py --object-card가 이 값을 덮어쓴다. 평가: experiments/20261208_object_card/README.md",

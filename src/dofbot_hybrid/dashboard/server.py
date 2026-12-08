@@ -25,6 +25,7 @@ import mimetypes
 import re
 import threading
 import time
+from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -33,7 +34,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from ..config import PACKAGE_ROOT, load_arm_limits, load_sheets_5cm
+from ..config import PACKAGE_ROOT, load_arm_limits, load_json_config, load_sheets_5cm
 from ..grasp_strategy import select_grasp_strategy
 from ..kinematics import base_angle as _base_angle, servo_to_real, tip_state
 from ..latent_classifier import build_latent_classifier, resolve_latent_mode
@@ -47,6 +48,7 @@ from ..orchestrator import (
     select_candidates as _select_candidates,
 )
 from ..perception import DetectorFactory, SceneDetector
+from ..perception.camera_checkpoint import DetectorDriftSession
 from ..perception.ghost_filter import RunStateTrustPolicy
 from ..perception.tuning import dataclass_from_mapping, section as _tuning_section
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
@@ -98,6 +100,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._vision_cache: Optional[Dict[str, Any]] = None
         self._vision_ts: float = 0.0
         self._detector: Optional[SceneDetector] = None
+        self._camera_drift: Optional[DetectorDriftSession] = None
         self.vision_ttl_s: float = DASHBOARD_VISION_TTL_S
         super().__init__(server_address, DashboardHandler)
 
@@ -298,11 +301,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             fast_only=fast_only_flag,
                         )
                     arm_state = self._arm_state_for_vision(srv)
-                    frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
                     # 원인 A 차단: 활성 단계 + 신선한 실행 상태에서만 occupied_sheets를 신뢰한다(끝난 판·산포 중·오래된 상태 무시).
                     policy = self._run_state_policy(srv)
                     occ_trusted, occ_reason = policy.trust_reason(run_state)
                     occ_sheets = policy.occupied_sheets(run_state) if occ_trusted else None
+                    drift_status = None
+                    drift = getattr(srv, "_camera_drift", None)
+                    if (drift is None and callable(getattr(srv._detector, "drift_projector", None))
+                            and load_json_config("camera_drift.json")["mode"] != "off"):
+                        # HTTP 요청은 팔 소유권이 없으므로 검증 후보만 계산하고 파일은 라운드 소유자만 교체한다.
+                        drift = srv._camera_drift = DetectorDriftSession(srv._detector, srv.cam_base_url, mode="shadow")
+                    if drift is not None:
+                        def _read_drift_arm():
+                            state = self._arm_state_for_vision(srv)
+                            return state["arm_joints_deg"], state["arm_busy"] or not state["online"]
+
+                        drift_status = asdict(drift.run(_read_drift_arm, observe=(
+                            not occ_trusted and arm_state["online"] and not arm_state["arm_busy"]
+                        )))
+                    frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
                     if isinstance(srv._detector, SceneDetector):
                         det_kwargs: Dict[str, Any] = dict(occupied_sheets=occ_sheets, fast_only=fast_only_flag)
                         if getattr(srv._detector, "supports_arm_mask", False):
@@ -601,6 +618,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "decision": decision,
                         "run_state": run_state,
                         "arm_busy": bool(arm_state["arm_busy"]),
+                        "camera_drift": drift_status,
                         "arm_mask_mode": (
                             ("fk+visual" if arm_state["arm_joints_deg"] is not None else "visual")
                             if getattr(srv._detector, "supports_arm_mask", False)

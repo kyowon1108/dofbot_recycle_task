@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 import urllib.request
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 from urllib.request import ProxyHandler, build_opener
@@ -42,6 +42,7 @@ from dofbot_hybrid.depth_height import (
 from dofbot_hybrid.grasp_strategy import load_external_strategies
 from dofbot_hybrid.hw_client import HardwareClient
 from dofbot_hybrid.perception import DetectorFactory, PROPOSAL_BACKENDS, SceneDetector
+from dofbot_hybrid.perception.camera_checkpoint import DetectorDriftSession, ReadArm
 from dofbot_hybrid.latent_classifier import (
     LATENT_MODES,
     build_latent_classifier,
@@ -75,6 +76,7 @@ from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier
 from dofbot_hybrid.safety import check_segment, is_spot_visible
 from dofbot_hybrid.stage_select import VLM_OTHER_POLICIES
 from dofbot_hybrid.vision_bridge import DetectedObject, VisionBridge
+from dofbot_hybrid.vlm_ood_router import CascadeInputs, VisualInputs
 
 LIVE_RUN_STATE_PATH = PACKAGE_ROOT / "experiments" / "live_run_state.json"
 
@@ -446,6 +448,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--vlm-other-policy", choices=VLM_OTHER_POLICIES, default="allow",
         help="YOLO other 물체 VLM 상정 정책: allow=VLM에 물어 분류 시 포함, skip=VLM에 묻지 않고 안전 제외",
     )
+    ap.add_argument("--camera-drift", choices=("off", "shadow", "auto"), default=None,
+                    help="Park ArUco 감시/재보정 모드(기본 configs/camera_drift.json)")
     ap.add_argument(
         "--vlm-prompt", choices=("MATERIAL_PROMPT", "MATERIAL_LABEL_PROMPT", "OPEN_WORLD_JSON_PROMPT"), default=None,
         help="Qwen3-VL MLX 프롬프트 오버라이드 (미지정 시 configs/vision.json 설정 사용)",
@@ -541,6 +545,10 @@ class LiveVisionSession:
         self.use_depth = bool(use_depth)
         self._write_state = write_state_fn
         self.latest_batch: Optional[DetectionBatch] = None
+        self.latest_frame: Optional[np.ndarray] = None
+        self.camera_drift_log: list[dict] = []
+        self.camera_drift: DetectorDriftSession | None = None
+        self.read_drift_arm: ReadArm | None = None
         self.latest_depth: Dict[int, Dict[str, Any]] = {}
         self.depth_scene_cache: Dict[str, Any] = {"valid": False, "details": {}}
         self.occupied_sheets: Set[str] = set()
@@ -557,6 +565,20 @@ class LiveVisionSession:
     def set_deadline(self, deadline: Optional[float]) -> None:
         self._deadline = deadline
         self.detector.set_deadline(deadline)
+
+    def check_park_camera(self) -> str | None:
+        if self.camera_drift is None or self.read_drift_arm is None:
+            return None
+        result = self.camera_drift.run(self.read_drift_arm, deadline=self._deadline)
+        self.camera_drift_log.append(asdict(result))
+        if result.reloaded:
+            self.invalidate_caches()
+        if self.camera_drift.checkpoint.mode == "auto":
+            if result.action == "pose_busy" or result.action.startswith("check_error:") or (result.health is not None and
+                    (result.health.trigger_reason != "none" or not result.health.ok) and
+                    result.action not in ("committed", "deadband")):
+                return f"camera_drift:{result.action}"
+        return None
 
     def _detect_once(
         self,
@@ -757,6 +779,7 @@ class LiveVisionSession:
             time.sleep(0.35)
             frame, batch = self._stable_detect(self.detector.grab_frame(self.cam_url))
         self.latest_batch = batch
+        self.latest_frame = frame
         self.vision_calls += 1
         shifts = _grasp_center_shift_records(batch)
         if shifts:
@@ -788,6 +811,21 @@ class LiveVisionSession:
 
     def crop_for(self, obj: DetectedObject):
         return self.latest_batch.crops_bgr.get(obj.track_id) if self.latest_batch is not None else None
+
+    def vlm_context_for(self, obj: DetectedObject) -> CascadeInputs | None:
+        batch = self.latest_batch
+        if batch is None or (crop := self.crop_for(obj)) is None:
+            return None
+        box = batch.boxes_px.get(obj.track_id)
+        polygon = batch.masks_px.get(obj.track_id)
+        mask = None
+        if box is not None and polygon is not None and len(polygon) >= 3:
+            mask = np.zeros(crop.shape[:2], np.uint8)
+            poly = np.rint(np.asarray(polygon) - np.asarray(box[:2])).astype(np.int32)
+            cv2.fillPoly(mask, [poly], 1)
+        raw_material, raw_conf = batch.raw_material_evidence.get(obj.track_id, (obj.material, obj.confidence))
+        visual = VisualInputs(crop, self.latest_frame, box, mask, (obj.width_cm, obj.length_cm, obj.height_cm))
+        return CascadeInputs(visual, raw_material, raw_conf, batch.latent_results.get(obj.track_id))
 
     def footprint_for(self, obj: DetectedObject):
         return self.latest_batch.footprints_cm.get(obj.track_id) if self.latest_batch is not None else None
@@ -997,6 +1035,18 @@ def main() -> int:
         max_picks=args.max_picks,
         use_depth=bool(args.use_depth),
     )
+    drift_mode = args.camera_drift or load_json_config("camera_drift.json")["mode"]
+    if drift_mode != "off":
+        vision_session.camera_drift = DetectorDriftSession(detector, args.cam_url, mode=drift_mode)
+        drift_state_client = HardwareClient(robot_base_url=args.robot_url, dry_run=False, timeout_s=0.8)
+
+        def _read_drift_arm() -> tuple[Sequence[float | None] | None, bool]:
+            state = drift_state_client.get_robot_state()
+            actual = state.get("actual_deg")
+            unavailable = any(state.get(key) for key in ("busy", "dry_run", "stop_reason", "active_attempt", "stalled_axes"))
+            return (actual[:6] if isinstance(actual, list) else None), unavailable
+
+        vision_session.read_drift_arm = _read_drift_arm
 
     speed_cli = HardwareClient(robot_base_url=args.robot_url, dry_run=False, timeout_s=5.0)
     prev_stage_policy = "risk"
@@ -1028,6 +1078,11 @@ def main() -> int:
                 print(json.dumps({"stop_reason": "park_failed", "park_status": pre_park_res}, ensure_ascii=False), flush=True)
                 return 2
             pre_park_ok = True
+            drift_error = vision_session.check_park_camera()
+            if drift_error:
+                print(json.dumps({"stop_reason": drift_error, "camera_drift": vision_session.camera_drift_log},
+                                 ensure_ascii=False), flush=True)
+                return 2
             strategy_overrides = load_external_strategies(args.strategy_json)
             _write_run_state(
                 {
@@ -1105,6 +1160,8 @@ def main() -> int:
                     else ()
                 )
                 post_park_res = _safe_return_to_park(args.robot_url, st, obstacles=cur_obs)
+                if post_park_res.get("status") == "parked":
+                    vision_session.check_park_camera()
             # MLX 작업자(8B)처럼 별도 프로세스를 띄운 판정기는 여기서 정리한다(close가 없는 3B는 해당 없음).
             _close_vlm = getattr(bridge.vlm_classifier, "close", None)
             if callable(_close_vlm):
@@ -1155,11 +1212,12 @@ def main() -> int:
         "grasp_center_shifts": vision_session.grasp_center_shift_log,
         "latent_shadow_log": vision_session.latent_shadow_log,
         "latent": latent_info,
+        "camera_drift": vision_session.camera_drift_log,
         "proposal_backend": args.proposal_backend,
         "post_park_status": post_park_res,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 2 if not post_park_res.get("ok") else 0
+    return 2 if not post_park_res.get("ok") or result.stop_reason.startswith("camera_drift:") else 0
 
 
 if __name__ == "__main__":

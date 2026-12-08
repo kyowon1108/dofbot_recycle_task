@@ -10,6 +10,7 @@ import numpy as np
 from ..config import load_json_config
 from ..latent_classifier import latent_detector_kwargs
 from ..live_detector import DetectionBatch, LiveRibbonDetector
+from .nadir_geometry import VirtualNadirProjector
 from .base import PROPOSAL_BACKENDS, ProposalBackendType, SceneDetector
 from .moge_surface import close_surface_worker
 from .open_world_engine import OpenWorldTabletopBackend
@@ -31,6 +32,13 @@ class YoloSceneDetector(SceneDetector):
 
     def __init__(self, detector: Optional[LiveRibbonDetector] = None) -> None:
         self.detector = detector or LiveRibbonDetector()
+
+    def drift_projector(self) -> VirtualNadirProjector:
+        return VirtualNadirProjector()
+
+    def refresh_pose_dependents(self, payload: Dict[str, Any]) -> None:
+        self.detector.reload_pose(payload)
+        self.reset_history()
 
     @property
     def name(self) -> str:
@@ -117,6 +125,13 @@ class OpenWorldSceneDetector(SceneDetector):
         self.default_fast_only = bool(fast_only)
         # 보정 파라미터·디버그 오버레이만 재사용한다(YOLO 가중치는 지연 로드라 적재하지 않음).
         self.helper_detector = helper_detector or LiveRibbonDetector(latent_mode="off")
+
+    def drift_projector(self) -> VirtualNadirProjector:
+        return self.backend.projector
+
+    def refresh_pose_dependents(self, payload: Dict[str, Any]) -> None:
+        self.helper_detector.reload_pose(payload)
+        self.backend.refresh_pose_dependents(payload)
 
     @property
     def name(self) -> str:

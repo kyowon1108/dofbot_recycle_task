@@ -758,6 +758,7 @@ class DetectionBatch:
     sheet_filter_notes: List[str] = field(default_factory=list)
     # 깊이 기반 컵 림 최상위 피크 힌트 좌표(cm, open_world/MoGe-2 공용).
     rim_hints_cm: Dict[int, List[float]] = field(default_factory=dict)
+    raw_material_evidence: Dict[int, Tuple[str, float]] = field(default_factory=dict)
 
 
 def _poly_area_in_rect_cm2(
@@ -822,12 +823,7 @@ class LiveRibbonDetector:
         self.k_mat = np.array(intr["K"], dtype=float)
         self.d_vec = np.array(intr["dist"], dtype=float).reshape(-1, 1)
 
-        pose = load_ribbon_pose()
-        rob = pose["robot"]
-        self.r_mat = np.array(rob["R_robot_to_cam"], dtype=float)
-        self.r_vec = np.array(rob["rvec"], dtype=float).reshape(3, 1)
-        self.t_vec = np.array(rob["tvec_cm"], dtype=float).reshape(3, 1)
-        self.c_rob = (-self.r_mat.T @ self.t_vec).ravel()
+        self.reload_pose(load_ribbon_pose())
 
         spec = load_task_spec()
         self.arc_center = (
@@ -889,6 +885,15 @@ class LiveRibbonDetector:
             p = self.c_rob + s * d_rob
             out.append([float(p[0]), float(p[1])])
         return np.array(out, dtype=float)
+
+    def reload_pose(self, payload: Dict[str, Any]) -> None:
+        """유휴 경계에서 원본 어안 기하 캐시를 갱신한다."""
+        rob = payload["robot"]
+        self.r_mat = np.array(rob["R_robot_to_cam"], dtype=float)
+        self.r_vec = np.array(rob["rvec"], dtype=float).reshape(3, 1)
+        self.t_vec = np.array(rob["tvec_cm"], dtype=float).reshape(3, 1)
+        self.c_rob = (-self.r_mat.T @ self.t_vec).ravel()
+
 
     def robot_to_pixel_3d(self, pts_3d_cm: np.ndarray) -> np.ndarray:
         proj, _ = cv2.fisheye.projectPoints(
@@ -1295,6 +1300,7 @@ class LiveRibbonDetector:
         cup_observations: Dict[int, CupObservation] = {}
         grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
         latent_results: Dict[int, Any] = {}
+        raw_material_evidence: Dict[int, Tuple[str, float]] = {}
         latent_notes: List[str] = []
         sheet_overlap_cm2: Dict[int, float] = {}
         sheet_filter_notes: List[str] = []
@@ -1672,6 +1678,7 @@ class LiveRibbonDetector:
             if center_shift is not None:
                 grasp_center_shifts[tid] = center_shift
                 LOG.info("파지 중심 최대 내접원 보정 #%d %s: %s", tid, mat, center_shift)
+            raw_material_evidence[tid] = (raw_cls, score)
             if latent_res is not None:
                 latent_results[tid] = latent_res
             tid += 1
@@ -1688,6 +1695,7 @@ class LiveRibbonDetector:
             cup_observations,
             grasp_center_shifts=grasp_center_shifts,
             latent_results=latent_results,
+            raw_material_evidence=raw_material_evidence,
             latent_notes=latent_notes,
             sheet_overlap_cm2=sheet_overlap_cm2,
             sheet_filter_notes=sheet_filter_notes,

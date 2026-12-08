@@ -164,7 +164,8 @@ class VisionBridge:
 
         YOLO 경로 지연 0은 새 추론이 없음을 뜻한다. VLM 장애는 숨기지 않는다.
         """
-        if not test2 and yolo_label != "other" and self.vlm_conf_threshold <= yolo_confidence <= 1:
+        if (self.vlm_policy != "open_world_logit" and not test2 and yolo_label != "other"
+                and self.vlm_conf_threshold <= yolo_confidence <= 1):
             return VLMResult(yolo_label, None, yolo_confidence, 0.0, "yolo_v10")
         return self.ensure_vlm_classifier().classify_crop(image_bgr, hint)
 

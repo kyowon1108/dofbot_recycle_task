@@ -201,6 +201,11 @@ class OracleOrchestrator(PickExecutor):
                 stop_reason = self._record_outcome(plan, res, mem)
                 if stop_reason:
                     break
+                park_check = getattr(self.vision, "check_park_camera", None)
+                if callable(park_check) and not self.stop_event.is_set():
+                    stop_reason = park_check() or ""
+                    if stop_reason:
+                        break
         finally:
             for target_hook in (self.vision, self.bridge, vlm_clf):
                 setter = getattr(target_hook, "set_deadline", None)
@@ -243,6 +248,7 @@ class OracleOrchestrator(PickExecutor):
                 vlm_cache=getattr(self, "vlm_cache", None),
                 vlm_other_policy=getattr(self, "vlm_other_policy", "allow"),
                 placed_materials=mem.placed_materials,
+                vlm_context_fn=getattr(self.vision, "vlm_context_for", None),
             )
             if _spot_key(c) not in mem.unplannable
             and _spot_key(c) not in mem.missed_spots

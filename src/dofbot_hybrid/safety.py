@@ -55,6 +55,11 @@ _BOX_SUPPORT = (
 
 _RIBBON_C_CM = tuple(float(v) for v in load_ribbon_pose()["robot"]["C_cm"])
 
+
+def ribbon_camera_center_cm() -> tuple[float, ...]:
+    """보정 교체 후 무효화되는 설정 캐시에서 현재 충돌 검사 기준점을 읽는다."""
+    return tuple(float(v) for v in load_ribbon_pose()["robot"]["C_cm"])
+
 # `_cylinder_clearance`가 호출마다 새로 만들던 방향 배열과 같은 값의 상수(방위 17칸 x 고도 19칸 = 323칸)
 _CYL_TH = np.radians(np.arange(-80, 81, 10))
 _CYL_COS_TH, _CYL_SIN_TH = np.cos(_CYL_TH), np.sin(_CYL_TH)
@@ -364,7 +369,7 @@ def check_segment(
     fail_top = pts_cm[:, :, 2].max(axis=1) > TOP_CM
     seg_start = pts_cm[:, :-1]
     seg_pts = seg_start[:, :, None, :] + (pts_cm[:, 1:] - seg_start)[:, :, None, :] * _SEG_FRACS[:, None]
-    cam_d = np.concatenate((seg_pts.reshape(n_samples, -1, 3), pts_cm[:, -1:]), axis=1) - _CAM_PT
+    cam_d = np.concatenate((seg_pts.reshape(n_samples, -1, 3), pts_cm[:, -1:]), axis=1) - ribbon_camera_center_cm()
     cam_gap = np.sqrt((cam_d[:, :, 0] * cam_d[:, :, 0] + cam_d[:, :, 1] * cam_d[:, :, 1]) + cam_d[:, :, 2] * cam_d[:, :, 2]).min(axis=1)
     fail_cam = cam_gap < CAM_CLEAR_CM
 
@@ -576,7 +581,7 @@ def spot_visible_fraction(
     base_pts = np.vstack([np.column_stack([ring, np.zeros(len(ring))]), np.column_stack([ring, np.full(len(ring), h_b)])])
     parts.append(base_pts)
 
-    cam = np.asarray(_RIBBON_C_CM if cam_pos_cm is None else cam_pos_cm, dtype=float).ravel()
+    cam = np.asarray(ribbon_camera_center_cm() if cam_pos_cm is None else cam_pos_cm, dtype=float).ravel()
     projected_parts = []
     for pts in parts:
         dz = np.maximum(cam[2] - pts[:, 2:3], 1.0)

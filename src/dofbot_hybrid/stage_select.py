@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from .config import load_json_config
+from .vlm_ood_router import CascadeInputs, HybridOODCascadeRouter, VisualInputs
 from .depth_height import fuse_height_cm
 from .live_detector import (
     CUP_UPRIGHT_MIN_WIDTH_CM,
@@ -212,6 +213,7 @@ def _resolve_materials(
     vlm_cache: Optional[MutableMapping[VLMCacheKey, VLMResult]],
     vlm_override: str,
     vlm_other_policy: str = "allow",
+    vlm_context_fn: Callable[[DetectedObject], CascadeInputs | None] | None = None,
 ) -> List[DetectedObject]:
     """2-1: 재질 확정. VLM이 YOLO 라벨을 망치지 못하게 한다(재질이 바뀌면 `_relabeled`로 높이·자세도 다시 추정).
 
@@ -225,12 +227,41 @@ def _resolve_materials(
         raise ValueError(f"알 수 없는 vlm_other_policy: {vlm_other_policy!r} (가능: {list(VLM_OTHER_POLICIES)})")
     sheets = settings.sheet_centers_cm
     can_ask = bridge is not None and crop_fn is not None
+    cascade = None
+    if bridge is not None and (getattr(bridge, "vlm_policy", None) == "open_world_logit" or
+                               isinstance(getattr(bridge, "vlm_classifier", None), HybridOODCascadeRouter)):
+        cascade = bridge.ensure_vlm_classifier()
     resolved_objects: List[DetectedObject] = []
     for obj in objects:
         tag = f"{obj.material}#{obj.track_id}"
         yolo_known = obj.material in sheets
         if not yolo_known and vlm_other_policy == "skip":
             notes.append(f"제외: {tag} 안전 OOD 정책(vlm_other_policy=skip, VLM 미상정)")
+            continue
+        if isinstance(cascade, HybridOODCascadeRouter):
+            try:
+                inputs = vlm_context_fn(obj) if vlm_context_fn is not None else None
+                if inputs is None and crop_fn is not None:
+                    crop = crop_fn(obj)
+                    if crop is not None:
+                        inputs = CascadeInputs(VisualInputs(crop), obj.material, obj.confidence)
+                if inputs is None:
+                    notes.append(f"제외: {tag} 로짓 판정용 크롭 없음")
+                    continue
+                res, _ = cascade.classify_visual(inputs.visual, yolo_material=inputs.yolo_material,
+                                                yolo_conf=inputs.yolo_conf, latent=inputs.latent,
+                                                conf_threshold=settings.vlm_conf_threshold)
+            except (RuntimeError, ValueError, OSError) as exc:
+                notes.append(f"제외: {tag} 로짓 판정 실패: {exc}")
+                continue
+            notes.append(f"로짓 판정: {tag} → {res.label} ({res.reason})")
+            if res.label not in sheets:
+                continue  # 원본 scene는 유지되어 계획 단계의 충돌 장애물로 남는다.
+            conf = obj.confidence if res.confidence is None else float(res.confidence)
+            if res.label == obj.material:
+                resolved_objects.append(replace(obj, confidence=conf, source=res.source))
+            else:
+                resolved_objects.append(_relabeled(obj, res.label, conf, res.source, footprint_fn, notes))
             continue
         if not yolo_known and max(float(obj.width_cm), float(obj.length_cm)) < 3.0 and float(obj.height_cm) < 2.6:
             notes.append(f"제외: {tag} 소형 잡음({obj.width_cm:.1f}x{obj.length_cm:.1f}cm, h={obj.height_cm:.1f}cm)")
@@ -456,6 +487,7 @@ def select_candidates(
     vlm_override: Optional[str] = None,
     vlm_other_policy: str = "allow",
     placed_materials: Optional[Set[str]] = None,
+    vlm_context_fn: Callable[[DetectedObject], CascadeInputs | None] | None = None,
 ) -> List[DetectedObject]:
     """집을 후보를 고른다: 재질 확정(VLM 보조) 후 자기 색종이 위 물체 제외, 다른 색종이 점유·걸침 물체 최우선 회수.
 
@@ -471,7 +503,8 @@ def select_candidates(
     if vlm_other_policy not in VLM_OTHER_POLICIES:
         raise ValueError(f"알 수 없는 vlm_other_policy: {vlm_other_policy!r} (가능: {list(VLM_OTHER_POLICIES)})")
     resolved_objects = _resolve_materials(
-        objects, settings, bridge, crop_fn, footprint_fn, notes, vlm_cache, override, vlm_other_policy=vlm_other_policy
+        objects, settings, bridge, crop_fn, footprint_fn, notes, vlm_cache, override,
+        vlm_other_policy=vlm_other_policy, vlm_context_fn=vlm_context_fn,
     )
 
     occupied_own_sheets = {

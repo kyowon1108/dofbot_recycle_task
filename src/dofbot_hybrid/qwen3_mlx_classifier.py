@@ -20,7 +20,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
@@ -264,6 +264,20 @@ class Qwen3MLXClassifier(TwoStageMaterialClassifier):
         self.load()
         assert self._worker is not None
         return self._worker.request({"op": "stats"}, self._effective_timeout(self.settings.request_timeout_s, "통계 조회"))
+
+    def score_tokens(self, image: Image.Image, prompt: str, candidates: Sequence[str | int]) -> dict[str, Any]:
+        """생성과 동일한 상주 작업자에서 첫 토큰 로그확률 및 진단 정보를 받는다."""
+        self.load()
+        assert self._worker is not None
+        buf = io.BytesIO()
+        image.convert("RGB").save(buf, format="PNG")
+        return self._worker.request({
+            "op": "score_tokens", "prompt": prompt, "candidates": list(candidates),
+            "image_png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+        }, self._effective_timeout(self.settings.request_timeout_s, "토큰 채점"))
+
+    def score_first_token(self, image: Image.Image, prompt: str, candidates: Sequence[str]) -> dict[str, float]:
+        return {key: float(value) for key, value in self.score_tokens(image, prompt, candidates)["logprobs"].items()}
 
     def _generate(self, image: Image.Image, prompt: str) -> str:
         self.load()

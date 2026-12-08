@@ -123,6 +123,7 @@ class ContinuousLoopRunner:
         log_jsonl: Path = DEFAULT_LOG_JSONL,
         status_json: Path = DEFAULT_STATUS_JSON,
         python_exe: Optional[str] = None,
+        camera_drift: Optional[str] = None,
     ) -> None:
         self.policy = policy or LoopSafetyPolicy()
         self.presets = presets
@@ -133,6 +134,7 @@ class ContinuousLoopRunner:
         self.log_jsonl = log_jsonl
         self.status_json = status_json
         self.python_exe = python_exe or sys.executable
+        self.camera_drift = camera_drift
         self._stop_requested = False
         self._consecutive_failures = 0
         self._lock_fh: Optional[Any] = None
@@ -379,6 +381,9 @@ class ContinuousLoopRunner:
             ]
             if set(self.materials) != set(VALID_MATERIALS):
                 round_cmd.extend(["--materials", ",".join(self.materials)])
+            if self.camera_drift is not None:
+                # 실제 Park 검사·보정은 팔을 소유한 라운드 자식 프로세스에서만 실행한다.
+                round_cmd.extend(["--camera-drift", self.camera_drift])
             rc, summary, tail, intr = self._run_subprocess(
                 round_cmd,
                 timeout_s=260.0,
@@ -404,6 +409,7 @@ class ContinuousLoopRunner:
                 "stop_reason": summary.get("stop_reason") if summary else None,
                 "elapsed_s": summary.get("elapsed_s") if summary else None,
                 "interrupt_reason": intr,
+                "camera_drift": (summary or {}).get("camera_drift", []),
                 "picks": [
                     {
                         "material": p.get("material"),
@@ -551,6 +557,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-free-gb", type=float, default=10.0, help="최소 디스크 여유 공간(GB)")
     ap.add_argument("--robot-url", default="http://127.0.0.1:5560")
     ap.add_argument("--cam-url", default="http://169.254.10.10:5558")
+    ap.add_argument("--camera-drift", choices=("off", "shadow", "auto"), default=None)
     return ap
 
 
@@ -585,6 +592,7 @@ def main() -> int:
         materials=args.materials_tuple,
         robot_url=args.robot_url,
         cam_url=args.cam_url,
+        camera_drift=args.camera_drift,
     )
 
     def _on_signal(_signum: int, _frame: Any) -> None:

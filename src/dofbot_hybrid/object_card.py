@@ -21,7 +21,7 @@ from .config import load_json_config
 from .material_classifier import CropImage, LocalVLMClassifier, MaterialLabel, VLMResult, _to_rgb
 from .qwen_material_classifier import QwenMaterialClassifier, TwoStageMaterialClassifier
 
-type VLMPolicy = Literal["legacy", "card", "consensus"]
+type VLMPolicy = Literal["legacy", "card", "consensus", "open_world_logit"]
 VLM_POLICIES: Final[tuple[str, ...]] = get_args(VLMPolicy.__value__)
 type VLMBackend = Literal["qwen25_3b", "qwen3_mlx_8b"]
 VLM_BACKENDS: Final[tuple[str, ...]] = get_args(VLMBackend.__value__)
@@ -209,5 +209,14 @@ def build_vlm_classifier(
     qwen = qwen if qwen is not None else build_base_classifier(model_path, backend)
     if policy == "legacy":
         return qwen
+    if policy == "open_world_logit":
+        from .qwen3_mlx_classifier import Qwen3MLXClassifier
+        from .vlm_ood_router import HybridOODCascadeRouter, LogitOODCalibrator
+
+        if not isinstance(qwen, Qwen3MLXClassifier):
+            raise ValueError("open_world_logit 정책은 Qwen3 MLX 백엔드가 필요합니다.")
+        cfg = load_json_config("vision.json")["logit_ood"]
+        return HybridOODCascadeRouter(qwen, calibrator=LogitOODCalibrator(**cfg["calibrator"]),
+                                      maha_hard_ood=cfg["maha_hard_ood"], override_margin=cfg["override_margin"])
     card = ObjectCardClassifier(qwen, config=config)
     return card if policy == "card" else ConsensusClassifier(qwen, card)

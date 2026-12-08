@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple
@@ -872,7 +873,20 @@ class OpenWorldTabletopBackend:
                 out.append(replace(a, track_id=tid_k, split_alternatives=None))
         return out, notes
 
-    def _evaluate_scene(
+    def refresh_pose_dependents(self, payload: Dict[str, Any]) -> None:
+        """프레임 경계에서 갱신 전 기하에 의존하는 파생 객체를 버린다."""
+        for name in ("_arm_masker", "_ghost_filter", "_splitter"):
+            setattr(self, name, None)
+        helper = getattr(self, "_sheet_helper", None)
+        if helper is not None:
+            helper.reload_pose(payload)
+
+    def _evaluate_scene(self, frame_bgr: np.ndarray, **kwargs: Any) -> Tuple[DetectionBatch, Dict[str, Any]]:
+        pin = getattr(self.projector, "using_snapshot", nullcontext)
+        with pin():
+            return self._evaluate_scene_pinned(frame_bgr, **kwargs)
+
+    def _evaluate_scene_pinned(
         self,
         frame_bgr: np.ndarray,
         *,
@@ -978,6 +992,7 @@ class OpenWorldTabletopBackend:
         cup_observations: Dict[int, Any] = {}
         grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
         latent_results: Dict[int, Any] = {}
+        raw_material_evidence: Dict[int, Tuple[str, float]] = {}
         sheet_overlap_cm2: Dict[int, float] = {}
         rim_hints_cm: Dict[int, List[float]] = {}
         height_map_cm = debug.get("height_map_cm")
@@ -1142,6 +1157,7 @@ class OpenWorldTabletopBackend:
                 grasp_yaw_deg=grasp_yaw,
             )
             objects.append(obj)
+            raw_material_evidence[p.track_id] = (p.raw_material, p.confidence)
             boxes_px[p.track_id] = (int(x1), int(y1), int(x2), int(y2))
             crops_bgr[p.track_id] = crop_bgr
             masks_px[p.track_id] = p.mask_px
@@ -1252,6 +1268,7 @@ class OpenWorldTabletopBackend:
             cup_observations=cup_observations,
             grasp_center_shifts=grasp_center_shifts,
             latent_results=latent_results,
+            raw_material_evidence=raw_material_evidence,
             latent_notes=latent_notes,
             sheet_overlap_cm2=sheet_overlap_cm2,
             sheet_filter_notes=sheet_filter_notes,
