@@ -75,6 +75,72 @@ class _RoundMemory:
     pull_attempts: Dict[_SpotKey, int] = field(default_factory=dict)  # 원거리/대형 끌어오기·근거리 전도 위치별 시도 횟수
     abandoned_spots: Dict[_SpotKey, int] = field(default_factory=dict)  # 위치 키 → 포기 횟수
     profile_fallback_disabled: bool = False  # 서버가 한계 밖으로 폴백 계획을 거부한 뒤 같은 판에서 폴백 끔
+    # 같은 물체 재배치 기록: [[(x, y) 관측·끌기 목표 좌표들], 횟수, 재질 그룹]. 격자 키는 끌릴 때마다 바뀌므로(2026-12-09
+    # hook_pull 4연속) 같은 재질 그룹이고 반경(`reposition_same_object.same_object_radius_cm`) 안이면 같은 물체로 본다.
+    # paper·vinyl은 한 그룹(VLM이 끌 때마다 paper/vinyl을 번갈아 답해도 상한이 나뉘지 않게). 성공 배치하면 지운다.
+    repos_history: List[List[Any]] = field(default_factory=list)
+
+
+_REPOS_UNCAPPED = 10 ** 6
+# 재배치 기록 매칭용 재질 그룹: 연질(종이·비닐)은 VLM 재라벨로 서로 바뀔 수 있어 한 그룹으로 묶는다
+_REPOS_SOFT_GROUP: Tuple[str, ...] = ("paper", "vinyl")
+
+
+def _repos_group(material: str) -> str:
+    mat = str(material).lower().strip()
+    return "soft" if mat in _REPOS_SOFT_GROUP else mat
+
+
+def _repos_cfg(settings: Any) -> Tuple[int, float]:
+    """(같은 물체 재배치 상한, 같은 물체 판정 반경 cm). 설정 블록이 없거나 `enabled=false`면 상한 없음(기존 동작)."""
+    cfg = dict(getattr(settings, "reposition_same_object", {}) or {})
+    radius = float(cfg.get("same_object_radius_cm", 3.5))
+    if not cfg or not bool(cfg.get("enabled", True)):
+        return _REPOS_UNCAPPED, radius
+    return int(cfg.get("max_per_object", 2)), radius
+
+
+def _repos_entry(mem: _RoundMemory, material: str, x_cm: float, y_cm: float, radius_cm: float) -> Optional[List[Any]]:
+    """같은 재질 그룹 재배치 기록 중 (x, y)와 반경 안인 좌표를 가진 기록(가장 가까운 것)을 돌려준다."""
+    mat = _repos_group(material)
+    best: Optional[List[Any]] = None
+    best_d = float(radius_cm)
+    for entry in mem.repos_history:
+        if entry[2] != mat:
+            continue
+        for px, py in entry[0]:
+            d = math.hypot(float(x_cm) - px, float(y_cm) - py)
+            if d <= best_d:
+                best, best_d = entry, d
+    return best
+
+
+def _repos_count(mem: _RoundMemory, obj: DetectedObject, radius_cm: float) -> int:
+    entry = _repos_entry(mem, obj.material, obj.x_cm, obj.y_cm, radius_cm)
+    return int(entry[1]) if entry is not None else 0
+
+
+def _forget_reposition(mem: _RoundMemory, obj: DetectedObject, radius_cm: float) -> None:
+    """성공 배치한 물체의 재배치 기록을 지운다(같은 둘레로 끌려온 다른 물체가 남은 기록에 잘못 매칭되지 않게)."""
+    entry = _repos_entry(mem, obj.material, obj.x_cm, obj.y_cm, radius_cm)
+    if entry is not None:
+        mem.repos_history.remove(entry)
+
+
+def _note_reposition(mem: _RoundMemory, plan: PickPlan, radius_cm: float) -> int:
+    """재배치 1회를 같은 물체 기록에 더하고 누적 횟수를 돌려준다. 끌기 목표 좌표도 같은 물체 좌표로 남긴다."""
+    tx, ty = float(plan.target.x_cm), float(plan.target.y_cm)
+    mat = _repos_group(plan.target.material)
+    entry = _repos_entry(mem, mat, tx, ty, radius_cm)
+    if entry is None:
+        entry = [[], 0, mat]
+        mem.repos_history.append(entry)
+    entry[0].append((tx, ty))
+    drop_xy = getattr(getattr(plan, "drop", None), "target_xy_cm", None)
+    if drop_xy is not None and len(drop_xy) >= 2:
+        entry[0].append((float(drop_xy[0]), float(drop_xy[1])))
+    entry[1] = int(entry[1]) + 1
+    return int(entry[1])
 
 
 class OracleOrchestrator(PickExecutor):
@@ -275,9 +341,12 @@ class OracleOrchestrator(PickExecutor):
         direct_max_r = float(pull_cfg.get("direct_max_radius_cm", 25.5))
         pull_max_attempts = int(pull_cfg.get("max_attempts_per_spot", 2))
         pull_min_rem_s = float(pull_cfg.get("min_remaining_s", 36.0))
+        repos_max, repos_radius = _repos_cfg(self.settings)
         plan: Optional[PickPlan] = None
         for c in cands:
             spot = _spot_key(c)
+            repos_done = _repos_count(mem, c, repos_radius)
+            repos_left = repos_done < repos_max
             r_c = math.hypot(float(c.x_cm), float(c.y_cm))
             is_pull_candidate = (r_c > direct_max_r) or (str(c.material).lower().strip() != "plastic")
             is_near_standing = (
@@ -288,10 +357,11 @@ class OracleOrchestrator(PickExecutor):
             )
             can_pull = (
                 self.allow_reposition
+                and repos_left
                 and mem.pull_attempts.get(spot, 0) < (1 if is_near_standing else pull_max_attempts)
                 and (self.endgame_min_remaining_s is None or remaining_s is None or remaining_s >= pull_min_rem_s)
             )
-            can_cup_repos = self.allow_reposition and (c.material not in mem.repositioned_materials)
+            can_cup_repos = self.allow_reposition and repos_left and (c.material not in mem.repositioned_materials)
             allow_repo_for_c = can_pull if (is_pull_candidate or is_near_standing) else can_cup_repos
             fp = self.footprint_fn(c) if self.footprint_fn is not None else None
             rh = self.rim_hint_fn(c) if self.rim_hint_fn is not None else None
@@ -316,7 +386,13 @@ class OracleOrchestrator(PickExecutor):
             except RepositionRequired as rep_exc:
                 if not allow_repo_for_c:
                     mem.unplannable.add(spot)
-                    self._note(f"재배치 생략(시도 상한/잔여시간/비활성): {c.material}#{c.track_id}")
+                    if self.allow_reposition and not repos_left:
+                        # 같은 물체를 이미 상한만큼 끌었다 → 재배치 없이 계획 불가로만 두고 다음 물체로 넘어간다
+                        # (판 내내 제외하지 않음: 다른 물체를 옮긴 뒤 장면이 바뀌면 직접 파지를 다시 본다)
+                        self._note(f"재배치 상한 도달(같은 물체 {repos_done}/{repos_max}회) → 재배치 없이 다음 물체: "
+                                   f"{c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f})")
+                    else:
+                        self._note(f"재배치 생략(시도 상한/잔여시간/비활성): {c.material}#{c.track_id}")
                     continue
                 try:
                     plan = plan_reposition(c, scene, start, self.settings, cup_obs=rep_exc.cup_obs, footprint_cm=fp)
@@ -343,6 +419,11 @@ class OracleOrchestrator(PickExecutor):
         """6-5: 실행 결과를 기록하고 기억을 갱신한다. 치명이면 판 중단 사유, 아니면 빈 문자열."""
         spot = _spot_key(plan.target)
         if plan.strategy_primitive == "reposition":
+            repos_max, repos_radius = _repos_cfg(self.settings)
+            n_same = _note_reposition(mem, plan, repos_radius)
+            if n_same >= repos_max:
+                self._note(f"같은 물체 재배치 {n_same}/{repos_max}회 도달: {plan.target.material}#{plan.target.track_id} "
+                           f"({plan.target.x_cm:.1f},{plan.target.y_cm:.1f}) → 이후 재배치 없이 직접 파지만 시도")
             pull_cfg = getattr(self.settings, "pull_into_workspace", {}) or {}
             direct_max_r = float(pull_cfg.get("direct_max_radius_cm", 25.5))
             if plan.drop.method == "near_paddle_nudge":
@@ -357,6 +438,7 @@ class OracleOrchestrator(PickExecutor):
                     mem.missed_spots.add(spot)
         elif res.success:
             mem.placed_materials.add(plan.target.material)
+            _forget_reposition(mem, plan.target, _repos_cfg(self.settings)[1])
         self._note(f"결과: {res.material}#{res.track_id} motion_ok={res.motion_ok} success={res.success} "
                    f"fail={res.failure_mode or '-'} 포기={res.abandoned} 치명={res.fatal} 경고={len(res.warnings)} "
                    f"프로필={res.profile or '-'} 재파지={res.regrasps} "

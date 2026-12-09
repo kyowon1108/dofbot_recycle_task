@@ -11,6 +11,7 @@ import numpy as np
 
 from ..config import load_json_config
 from ..latent_classifier import latent_detector_kwargs
+from ..latent_fusion import latent_dispute_reason
 from ..live_detector import DetectionBatch, LiveRibbonDetector, _compute_footprint_overlaps
 from .nadir_geometry import VirtualNadirProjector
 from .base import PROPOSAL_BACKENDS, ProposalBackendType, SceneDetector
@@ -275,11 +276,16 @@ class HybridSceneDetector(SceneDetector):
         *,
         primary_conf_min: float = 0.55,
         residual_overlap_max: float = 0.30,
+        vlm_conf_threshold: Optional[float] = None,
+        latent_escalation: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.yolo = yolo
         self.open_world = open_world
         self.primary_conf_min = float(primary_conf_min)
         self.residual_overlap_max = float(residual_overlap_max)
+        # YOLO 고신뢰여도 latent 이견(OOD·재질 불일치)이면 신뢰도를 VLM 문턱 미만으로 강등(configs/vision.json latent_vlm_escalation)
+        self.vlm_conf_threshold = None if vlm_conf_threshold is None else float(vlm_conf_threshold)
+        self.latent_escalation: Dict[str, Any] = dict(latent_escalation or {})
 
     def drift_projector(self) -> VirtualNadirProjector:
         return self.open_world.drift_projector()
@@ -375,6 +381,8 @@ class HybridSceneDetector(SceneDetector):
             for obj in yolo_batch.objects
             if obj.material in _KNOWN_MATERIALS and float(obj.confidence) >= self.primary_conf_min
         ]
+        # 잔여 판정(겹침)은 원래 YOLO 검출로 하고, 강등은 신뢰도만 바꾼다(물체는 YOLO 쪽에 남는다)
+        escalated, esc_notes = self._escalate_latent_disputes(yolo_batch, kept_yolo)
         kept_ow = []
         for ow_obj in ow_batch.objects:
             ow_tid = int(ow_obj.track_id)
@@ -395,7 +403,36 @@ class HybridSceneDetector(SceneDetector):
             if max_ov < self.residual_overlap_max:
                 kept_ow.append(ow_obj)
 
-        return self._merge_batches(yolo_batch, ow_batch, kept_yolo, kept_ow)
+        merged = self._merge_batches(yolo_batch, ow_batch, escalated, kept_ow)
+        if esc_notes:
+            merged.latent_notes.extend(esc_notes)
+        return merged
+
+    def _escalate_latent_disputes(
+        self, yolo_batch: DetectionBatch, kept_yolo: Sequence[Any]
+    ) -> Tuple[List[Any], List[str]]:
+        """latent가 OOD이거나 재질이 다른 고신뢰 YOLO 물체의 신뢰도를 `vlm_conf_threshold - demote_margin`으로 낮춘다.
+
+        선택 단계(`stage_select._resolve_materials`)가 저신뢰로 보고 VLM(Qwen3-VL-8B)에 반드시 다시 묻게 하려는 것이다.
+        원래 (재질, 신뢰도)는 `raw_material_evidence`에 남긴다(이미 있으면 유지). 설정이 비었거나 문턱이 없으면 그대로.
+        """
+        cfg = self.latent_escalation
+        if not cfg or not bool(cfg.get("enabled", False)) or self.vlm_conf_threshold is None:
+            return list(kept_yolo), []
+        demoted_conf = round(self.vlm_conf_threshold - float(cfg.get("demote_margin", 0.01)), 4)
+        out: List[Any] = []
+        notes: List[str] = []
+        for obj in kept_yolo:
+            tid = int(obj.track_id)
+            conf = float(obj.confidence)
+            why = latent_dispute_reason(obj.material, yolo_batch.latent_results.get(tid), cfg)
+            if why is None or conf < self.vlm_conf_threshold:
+                out.append(obj)
+                continue
+            yolo_batch.raw_material_evidence.setdefault(tid, (str(obj.material), conf))
+            out.append(replace(obj, confidence=demoted_conf))
+            notes.append(f"latent 이견 강등 #{tid} {obj.material} {conf:.2f}→{demoted_conf:.2f}: {why} → VLM 재검증 대상")
+        return out, notes
 
     @staticmethod
     def _merge_batches(
@@ -490,7 +527,13 @@ class DetectorFactory:
                 fast_only=fast_only,
                 helper_detector=yolo_det,
             )
-            return HybridSceneDetector(yolo_scene, ow_scene)
+            vision_cfg = load_json_config("vision.json")
+            return HybridSceneDetector(
+                yolo_scene,
+                ow_scene,
+                vlm_conf_threshold=float(vision_cfg.get("vlm_yolo_conf_threshold", 0.55)),
+                latent_escalation=dict(vision_cfg.get("latent_vlm_escalation") or {}),
+            )
 
         ow_backend = OpenWorldTabletopBackend(
             use_yoloe=True,

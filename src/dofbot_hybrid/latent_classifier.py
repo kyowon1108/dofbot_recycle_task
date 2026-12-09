@@ -46,6 +46,10 @@ MAT_TO_IDX: Dict[str, int] = {m: i for i, m in enumerate(MATERIALS)}
 
 POSTURES: Tuple[str, ...] = ("mound_flat", "standing_cyl", "lying_cyl", "cup_upright_inv", "cup_lying")
 POS_TO_IDX: Dict[str, int] = {p: i for i, p in enumerate(POSTURES)}
+# v3(2026-12-09 T4 한국형 쓰레기) 자세 6종: 기존 5종 + 납작 파우치(과자봉지·필름 포장지, 높이 약 1~2.5cm).
+POSTURES_V3: Tuple[str, ...] = POSTURES + ("flat_pouch",)
+# 높이 회귀 헤드 출력(log cm)을 되돌릴 때 쓰는 물리 범위(cm). 작업판 물체 중 가장 낮은 필름 0.3cm, 가장 높은 세운 병 약 20cm.
+HEIGHT_CLIP_CM: Tuple[float, float] = (0.3, 20.0)
 
 BACKBONE_NAME: str = "dinov2_vits14"
 BACKBONE_SOURCE: str = "models--Ruicheng--moge-2-vits-normal"
@@ -86,6 +90,8 @@ class LatentClassification:
     is_bg_fp: bool
     ood_reason: str
     latency_ms: float
+    # v3 보조 높이 회귀 헤드 예측(cm). 높이 헤드가 없는 v1/v2 모델이면 None.
+    height_cm: Optional[float] = None
 
 
 class LoRALinear(nn.Module):
@@ -158,9 +164,21 @@ class VisionBackboneWrapper(nn.Module):
 
 
 class MultiTaskStudentMLP(nn.Module):
-    """Lightweight Multi-Task MLP head on L2-normalized frozen vision latents."""
+    """Lightweight Multi-Task MLP head on L2-normalized frozen vision latents.
 
-    def __init__(self, in_dim: int = 768, hidden_dim: int = DEFAULT_HIDDEN_DIM, dropout: float = 0.25) -> None:
+    `n_postures`·`height_head`는 v3 확장이다. 기본값(5종, 높이 헤드 없음)은 v1/v2 체크포인트와 같은 구조라
+    `load_state_dict(strict=True)`가 그대로 통과한다.
+    """
+
+    def __init__(
+        self,
+        in_dim: int = 768,
+        hidden_dim: int = DEFAULT_HIDDEN_DIM,
+        dropout: float = 0.25,
+        *,
+        n_postures: int = len(POSTURES),
+        height_head: bool = False,
+    ) -> None:
         super().__init__()
         self.norm = nn.LayerNorm(in_dim)
         self.trunk = nn.Sequential(
@@ -172,12 +190,22 @@ class MultiTaskStudentMLP(nn.Module):
             nn.Dropout(dropout * 0.5),
         )
         self.mat_head = nn.Linear(hidden_dim // 2, len(MATERIALS))
-        self.pos_head = nn.Linear(hidden_dim // 2, len(POSTURES))
+        self.pos_head = nn.Linear(hidden_dim // 2, int(n_postures))
+        self.height_head: Optional[nn.Linear] = nn.Linear(hidden_dim // 2, 1) if height_head else None
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x_n = F.normalize(x, dim=-1)
         h = self.trunk(self.norm(x_n))
         return self.mat_head(h), self.pos_head(h), x_n
+
+    def forward_with_height(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """`forward` + 높이 헤드 출력(log cm, [B]). 높이 헤드가 없으면 마지막 값은 None."""
+        x_n = F.normalize(x, dim=-1)
+        h = self.trunk(self.norm(x_n))
+        h_log = self.height_head(h).squeeze(-1) if self.height_head is not None else None
+        return self.mat_head(h), self.pos_head(h), x_n, h_log
 
 
 def letterbox_256(crop_bgr: np.ndarray, size: int = DEFAULT_INPUT_SIZE, pad_val: int = DEFAULT_PAD_VAL) -> np.ndarray:
@@ -466,6 +494,11 @@ class LatentMaterialPostureClassifier:
         self.preprocess_mode: str = str(preprocess_mode if preprocess_mode is not None else payload.get("preprocess_mode", "raw"))
         in_dim = int(payload.get("in_dim", BACKBONE_SPECS[ckpt_backbone]["feat_dim"]))
         hidden_dim = int(payload.get("hidden_dim", DEFAULT_HIDDEN_DIM))
+        ckpt_postures = tuple(str(p) for p in (payload.get("postures") or POSTURES))
+        if ckpt_postures[: len(POSTURES)] != POSTURES:
+            raise ValueError(f"자세 클래스 순서 불일치: 기존 5종 접두가 아님 {ckpt_postures!r}")
+        self.postures: Tuple[str, ...] = ckpt_postures
+        self.has_height_head: bool = bool(payload.get("height_head", False))
 
         if device is None:
             dev_str = "mps" if torch.backends.mps.is_available() else "cpu"
@@ -494,7 +527,12 @@ class LatentMaterialPostureClassifier:
             bb.load_state_dict(delta_sd, strict=False)
 
         self.backbone = bb.to(self.device).eval()
-        self.head = MultiTaskStudentMLP(in_dim=in_dim, hidden_dim=hidden_dim)
+        self.head = MultiTaskStudentMLP(
+            in_dim=in_dim,
+            hidden_dim=hidden_dim,
+            n_postures=len(self.postures),
+            height_head=self.has_height_head,
+        )
         self.head.load_state_dict(payload["head_state_dict"], strict=True)
         self.head = self.head.to(self.device).eval()
 
@@ -549,19 +587,28 @@ class LatentMaterialPostureClassifier:
 
         with torch.inference_mode():
             feat = self.backbone(xb)
-            lm, lp, zn = self.head(feat)
+            if hasattr(self.head, "forward_with_height"):
+                lm, lp, zn, h_log = self.head.forward_with_height(feat)
+            else:  # 테스트 대역·구형 헤드(3-튜플 forward만 제공)
+                lm, lp, zn = self.head(feat)
+                h_log = None
             if self.device.type == "mps":
                 torch.mps.synchronize()
             lm_np = lm.float().cpu().numpy()
             lp_np = lp.float().cpu().numpy()
             zn_np = zn.float().cpu().numpy()
+            h_log_val = None if h_log is None else float(h_log.float().cpu().numpy()[0])
 
         pm = torch.softmax(torch.from_numpy(lm_np), dim=-1).numpy()[0]
         pp = torch.softmax(torch.from_numpy(lp_np), dim=-1).numpy()[0]
         mat_idx = int(pm.argmax())
         pos_idx = int(pp.argmax())
+        postures = tuple(getattr(self, "postures", POSTURES))
         material = MATERIALS[mat_idx]
-        posture = POSTURES[pos_idx]
+        posture = postures[pos_idx]
+        height_cm: Optional[float] = None
+        if h_log_val is not None and math.isfinite(h_log_val):
+            height_cm = round(float(np.clip(math.exp(h_log_val), HEIGHT_CLIP_CM[0], HEIGHT_CLIP_CM[1])), 2)
 
         energy_arr = _energy_from_logits(lm_np)
         energy_val = float(energy_arr[0])
@@ -605,7 +652,7 @@ class LatentMaterialPostureClassifier:
             material=material,
             posture=posture,
             probs_mat={m: round(float(pm[i]), 5) for i, m in enumerate(MATERIALS)},
-            probs_pos={p: round(float(pp[i]), 5) for i, p in enumerate(POSTURES)},
+            probs_pos={p: round(float(pp[i]), 5) for i, p in enumerate(postures)},
             energy_target=round(energy_val, 5),
             knn_sim=round(knn_val, 5),
             mahalanobis=round(maha_val, 5),
@@ -613,6 +660,7 @@ class LatentMaterialPostureClassifier:
             is_bg_fp=is_bg_fp,
             ood_reason=ood_reason,
             latency_ms=latency_ms,
+            height_cm=height_cm,
         )
 
     def classify_crop(self, crop_bgr: np.ndarray) -> LatentClassification:

@@ -22,6 +22,7 @@ import numpy as np
 
 from .config import PACKAGE_ROOT, load_ribbon_pose, load_sheets_5cm, load_task_spec
 from .depth_height import correct_box_sidewall_geometry, fuse_cylinder_posture_log_odds, fuse_height_cm
+from .latent_fusion import fuse_latent_flat_height
 from .vision_bridge import DetectedObject
 
 _NO_PROXY = build_opener(ProxyHandler({}))
@@ -804,8 +805,9 @@ class LiveRibbonDetector:
     ) -> None:
         """리본 카메라 어안 보정 파라미터, YOLO 가중치, 선택적 상태 판정기(Qwen)·잠재분류기를 초기화한다.
 
-        `latent_mode`: `off`(분류기 호출 안 함) | `shadow`(분류 결과를 `latent_results`·`latent_notes`에 기록만) |
-        `assist`(누운 컵 자세 보정, 저신뢰·other 재질 보정, 색종이 구역 안 R2 가림 구간의 배경 판정 보조만).
+        `latent_mode`: `off`(분류기 호출 안 함) | `shadow`(분류 결과를 `latent_results`·`latent_notes`에 기록만. 단
+        `configs/sheets_5cm.json` latent_flat_fusion.apply_in_shadow=1이면 종이·비닐 납작 봉지의 자세·높이만 낮춘다) |
+        `assist`(누운 컵 자세 보정, 저신뢰·other 재질 보정, 색종이 구역 안 R2 가림 구간의 배경 판정 보조, 납작 봉지 높이 융합).
         어떤 모드에서도 색종이 구역 밖 물체를 `is_bg_fp`·`is_ood`로 버리지 않는다.
         """
         if latent_mode not in LATENT_MODES:
@@ -843,6 +845,10 @@ class LiveRibbonDetector:
         self.cup_mask_trust = {k: float(v) for k, v in sheets_cfg["cup_mask_trust"].items() if not k.startswith("_")}
         self.posture_history_cfg = {k: float(v) for k, v in sheets_cfg["posture_history"].items() if not k.startswith("_")}
         self.latent_assist_cfg = {k: float(v) for k, v in sheets_cfg["latent_assist"].items() if not k.startswith("_")}
+        # 납작 봉지 높이 융합(shadow·assist 공통, 라벨 불변). 블록이 없으면 끔(configs/sheets_5cm.json latent_flat_fusion)
+        self.latent_flat_cfg = {
+            k: float(v) for k, v in (sheets_cfg.get("latent_flat_fusion") or {}).items() if not k.startswith("_")
+        }
         # 같은 자리 물체 자세 이력: [{mat, x, y, posture, height, pending, pending_n, last_seen}]
         self._posture_hist: List[Dict[str, Any]] = []
         self._frame_idx = 0
@@ -1519,6 +1525,17 @@ class LiveRibbonDetector:
                     f"latent 자세 보정 #{tid}: plastic→lying(lying_cyl p={lying_cyl_prob:.2f}, h={height_cm}cm)"
                 )
 
+            # assist ③(apply_in_shadow=1이면 shadow도): 종이·비닐이 latent 근거로 납작 봉지면 규칙 높이(paper mound 최대 4.8cm)를 낮춘다.
+            # 재질 라벨은 바꾸지 않는다(라벨 변경은 VLM 재검증 몫, 2026-12-09 초코파이 봉지 paper 4.8cm 고정 대응).
+            flat_on = assist or bool(self.latent_flat_cfg.get("apply_in_shadow", 0.0))
+            flat_fused = (
+                fuse_latent_flat_height(mat, posture, height_cm, w0, latent_res, self.latent_flat_cfg) if flat_on else None
+            )
+            pre_flat = (posture, height_cm)
+            if flat_fused is not None:
+                posture, height_cm, flat_note = flat_fused
+                latent_notes.append(f"#{tid} {flat_note}")
+
             # depth_details 사전 융합(MoGe-2 + DINOv2 로그-오즈): plane_z 재투영 전에 자세·높이를 확정한다.
             ddet = dict((depth_details or {}).get(tid) or {})
             ddet_valid = bool(ddet.get("valid_depth", ddet.get("height_cm") is not None))
@@ -1545,6 +1562,17 @@ class LiveRibbonDetector:
                         height_cm = YAKULT_STANDING_HEIGHT_CM if w0 <= YAKULT_MAX_WIDTH_CM else CUP_UPRIGHT_HEIGHT_CM
                     elif d_h is not None:
                         height_cm = fuse_height_cm(height_cm, d_h, material=mat, posture=posture, mask_area_px=m_px)
+                elif mat == "paper" and d_h is not None and flat_fused is not None:
+                    # 납작 봉지 융합된 종이: 깊이가 납작 상한 이하면 융합 높이에서 더 내리기만 하고(하한 flat_height_min_cm),
+                    # 깊이가 납작 상한보다 높으면 융합을 취소하고 기존 종이 깊이 분기(높은 쪽)로 되돌린다.
+                    flat_hi = float(self.latent_flat_cfg.get("flat_height_max_cm", 2.6))
+                    flat_lo = float(self.latent_flat_cfg.get("flat_height_min_cm", 1.0))
+                    if float(d_h) <= flat_hi:
+                        height_cm = round(min(float(height_cm), max(flat_lo, float(d_h))), 2)
+                    else:
+                        posture, height_cm = pre_flat
+                        height_cm = round(min(16.0, max(float(d_h), 0.85 * float(height_cm), 0.8)), 2)
+                        latent_notes.append(f"#{tid} 납작 봉지 융합 취소: 깊이 높이 {float(d_h):.2f}cm > {flat_hi:.1f}cm")
                 elif mat == "paper" and d_h is not None:
                     height_cm = round(min(16.0, max(float(d_h), 0.85 * float(height_cm), 0.8)), 2)
                 elif mat == "other" and d_h is not None:

@@ -42,6 +42,16 @@
     "material_yolo_conf_max": 0.55,
     "material_min_prob": 0.8
   },
+  "latent_flat_fusion": {
+    "_basis": "2026-12-09 초코파이 봉지 paper mound 4.8cm 고정(estimate_height_and_posture paper 규칙 clamp(w*0.75,2.4,4.8)) 대응. assist와(apply_in_shadow=1이면) shadow에서 latent가 paper/vinyl 물체를 납작 봉지로 볼 때 높이·자세만 낮춘다(shadow의 '검출 결과 불변' 예외, 0이면 shadow에서 끔)(재질 라벨은 불변, 규칙 높이보다 높이지 않음). v3: flat_pouch 확률 ≥ flat_pouch_min_prob 또는 높이 헤드 ≤ flat_height_max_cm. v2(높이 헤드 없음): YOLO paper인데 latent vinyl 확률 ≥ vinyl_min_prob이면 vinyl 규칙 높이. latent OOD면 latent 재질 vinyl·flat_pouch 확률 ≥ ood_flat_pouch_min_prob(짬뽕 초코파이 0.80)일 때만 융합(짬뽕 요플레 컵 일부 paper 검출이 OOD인데 2.15cm로 내려간 사례 차단). 상한 2.6cm는 vinyl 규칙 상한과 같다.",
+    "enabled": 1.0,
+    "apply_in_shadow": 1.0,
+    "flat_pouch_min_prob": 0.5,
+    "flat_height_max_cm": 2.6,
+    "flat_height_min_cm": 1.0,
+    "ood_flat_pouch_min_prob": 0.7,
+    "vinyl_min_prob": 0.6
+  },
   "_mode_basis": "5x5cm 색종이에서는 어떤 물체도 전체 발자국이 들어가지 않음(LKW_test_place 4건 실패). 과제 규정 '맞는 색종이로 옮겨 그리퍼를 놓으면 성공'에 맞춰 전 재질 중심 판정으로 통일.",
   "bin_colors": {
     "paper": "blue",

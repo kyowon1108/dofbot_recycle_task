@@ -45,7 +45,7 @@ class DetectedObject:
     length_cm: float
     height_cm: float
     source: str  # "yolo_v10" | "local_vlm"
-    posture: str = "unknown"  # "standing" | "lying" | "mound" | "flat" | "unknown"
+    posture: str = "unknown"  # "standing" | "lying" | "inverted" | "mound" | "flat" | "flat_pouch"(넓은 납작 봉지) | "unknown"
     grasp_yaw_deg: float = 0.0
 
 

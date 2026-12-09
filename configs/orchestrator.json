@@ -64,6 +64,25 @@
     "min_remaining_s": 36.0,
     "basis": "2026-12-08 Round 2 paper#1(-7.9, 25.3, 원단 31.2~32.9cm) 오프라인 감사: conservative center_enclose 한계 r=25.5cm, 닫힌 J6=165° tip_z=1.5cm 후크 최대 도달 r=27.50cm, 빈 측면 대각선 긁기(Lateral Rake) 경로는 conservative·Pi 한계·이웃 4개 충돌 전부 통과(load<=63.9), Pull(16~20s)+재인식+Pick(20~24s) 최소 잔여 36.0s"
   },
+  "reposition_same_object": {
+    "_basis": "2026-12-09 실기 20261209_144624~144742: 초코파이 봉지 hook_pull 4연속(-8.95,16.65)→(-8.78,15.81)→(-8.60,15.59)×2. 2.5cm 격자 키(_spot_key)가 끌릴 때마다 (-4,7)→(-4,6)→(-3,6)으로 바뀌어 위치별 상한 2회가 매번 초기화됨. 같은 재질 그룹(paper·vinyl은 한 그룹: VLM 재라벨이 번갈아도 상한 유지)·반경 매칭(끌기 1회 이동 0.3~0.9cm, 끌기 목표 (-8.29,15.41)까지 포함, 성공 배치하면 기록 삭제)으로 같은 물체 재배치를 max_per_object회로 제한하고, 넘으면 재배치 없이 다음 물체로 넘어간다(직접 파지는 계속 시도). enabled=false 또는 블록 없음 = 상한 없음(기존 동작).",
+    "enabled": true,
+    "max_per_object": 2,
+    "same_object_radius_cm": 3.5
+  },
+  "flat_pouch_edge_pinch": {
+    "_basis": "2026-12-09 초코파이 봉지 8.66x12.08cm(높이 1.5~2.0cm 교사 추정, 실기 메타 4.8cm는 paper 규칙값) 대응. 자세 flat_pouch(latent v3 flat_pouch 확률 >= sheets_5cm.json latent_flat_fusion.flat_pouch_min_prob)이고 짧은 변이 열린 집게 간격보다 넓으면, 발자국 모서리 쪽 국소 현(chord)이 min_chord_cm~(열린 간격-edge_margin_cm)인 지점을 닫힘 방향에 정렬된 J5(strict, 미세 편차 제외)로 걸쳐 모서리를 접어 쥔다. 오프라인 실측 열린 간격 finger_gap_cm(open_deg=40) 5.82cm, 국소 현 상한 5.22cm. 높이 융합만으로는 자세가 flat(edge_pinch 아님)이므로 v2 롤백 시 edge_pinch는 나오지 않는다. 모서리를 쥔 봉지의 늘어짐(운반 중 쓸림)은 실기 미검증(추정).",
+    "enabled": true,
+    "materials": [
+      "vinyl",
+      "paper"
+    ],
+    "edge_margin_cm": 0.6,
+    "min_chord_cm": 2.0,
+    "band_half_cm": 0.6,
+    "max_pad_z_cm": 1.2,
+    "close_width_cm": 1.4
+  },
   "meridian_blocking": {
     "enabled": true,
     "corridor_half_width_cm": 3.8,

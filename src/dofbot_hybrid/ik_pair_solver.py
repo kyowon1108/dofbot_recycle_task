@@ -103,6 +103,7 @@ _DIRECT_PRIMITIVES: Tuple[str, ...] = (
     "inverted_body_enclose",
     "lying_bottom_enclose",
     "external_override",
+    "edge_pinch",
 )
 
 
@@ -176,6 +177,7 @@ def _select_spec(
         cup_obs=cup_obs,
         strategy_override=strategy_override,
         exclude_primitives=tuple(exclude_primitives),
+        edge_pinch_cfg=dict(getattr(settings, "flat_pouch_edge_pinch", None) or {}),
     )
     if spec is None:
         narrow = min(float(target.width_cm), float(target.length_cm))

@@ -121,6 +121,16 @@ class OrchestratorSettings:
         default_factory=lambda: dict(_ORCH_CFG.get("near_field_paddle_nudge") or {})
     )
     on_sheet_exit_margin_cm: float = float(_ORCH_CFG.get("on_sheet_exit_margin_cm", 2.2))
+    # 같은 물체(반경 매칭) 재배치·끌어오기 상한(configs/orchestrator.json reposition_same_object, 2026-12-09 hook_pull 4연속 대응)
+    reposition_same_object: Mapping[str, Any] = field(
+        default_factory=lambda: dict(_ORCH_CFG.get("reposition_same_object") or {})
+    )
+    # 넓은 납작 봉지 모서리 집기(configs/orchestrator.json flat_pouch_edge_pinch)
+    flat_pouch_edge_pinch: Mapping[str, Any] = field(
+        default_factory=lambda: dict(_ORCH_CFG.get("flat_pouch_edge_pinch") or {})
+    )
+    # YOLO 고신뢰여도 latent 이견(OOD·재질 불일치)이면 VLM 재판정(configs/vision.json latent_vlm_escalation). 빈 dict = 끔
+    latent_vlm_escalation: Mapping[str, Any] = field(default_factory=dict)
 
 
 def load_orchestrator_settings(profile: str = "conservative") -> OrchestratorSettings:
@@ -183,6 +193,9 @@ def load_orchestrator_settings(profile: str = "conservative") -> OrchestratorSet
         vinyl_aligned_asym_z=dict(orch.get("vinyl_aligned_asym_z") or {}),
         near_field_paddle_nudge=dict(orch.get("near_field_paddle_nudge") or {}),
         on_sheet_exit_margin_cm=float(orch.get("on_sheet_exit_margin_cm", 2.2)),
+        reposition_same_object=dict(orch.get("reposition_same_object") or {}),
+        flat_pouch_edge_pinch=dict(orch.get("flat_pouch_edge_pinch") or {}),
+        latent_vlm_escalation=dict(vision.get("latent_vlm_escalation") or {}),
     )
 
 

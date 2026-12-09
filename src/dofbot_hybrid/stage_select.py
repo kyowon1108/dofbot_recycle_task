@@ -24,6 +24,7 @@ import numpy as np
 from .config import load_json_config
 from .vlm_ood_router import CascadeInputs, HybridOODCascadeRouter, VisualInputs
 from .depth_height import fuse_height_cm
+from .latent_fusion import latent_dispute_reason
 from .live_detector import (
     CUP_UPRIGHT_MIN_WIDTH_CM,
     CUP_UPRIGHT_STANDING_MAX_ASYM_CM,
@@ -126,9 +127,12 @@ def _ask_vlm(
     crop_fn: Callable[[DetectedObject], Any],
     vlm_cache: Optional[MutableMapping[VLMCacheKey, VLMResult]],
     notes: List[str],
+    force: bool = False,
 ) -> Optional[VLMResult]:
     """VLM 판정 하나. 같은 판의 같은 자리 물체는 `vlm_cache`의 답(보류 포함)을 재사용한다.
 
+    `force`: latent 이견 승격처럼 YOLO가 고신뢰여도 VLM을 반드시 부를 때 `classify_with_fallback(test2=True)`로
+    고신뢰 우회를 끈다(브리지 문턱 값과 무관). 우회된 답(source `yolo_v10`)은 캐시에 남기지 않는다.
     예외는 notes에 남기고 None을 돌려준다. 예외는 기억하지 않아 다음 호출에서 다시 묻는다.
     """
     key = _vlm_cache_key(obj)
@@ -137,11 +141,14 @@ def _ask_vlm(
         notes.append(f"VLM 판정 재사용: {obj.material}#{obj.track_id} → {res.label}")
         return res
     try:
-        res = bridge.classify_with_fallback(crop_fn(obj), obj.material, obj.confidence)  # type: ignore[arg-type]
+        if force:
+            res = bridge.classify_with_fallback(crop_fn(obj), obj.material, obj.confidence, test2=True)  # type: ignore[arg-type]
+        else:
+            res = bridge.classify_with_fallback(crop_fn(obj), obj.material, obj.confidence)  # type: ignore[arg-type]
     except Exception as exc:
         notes.append(f"VLM 재판정 실패: {obj.material}#{obj.track_id}: {exc}")
         return None
-    if vlm_cache is not None:
+    if vlm_cache is not None and str(getattr(res, "source", "")) != "yolo_v10":
         vlm_cache[key] = res
     return res
 
@@ -167,6 +174,10 @@ def _relabeled(
     posture, height_cm = estimate_height_and_posture(
         label, obj.x_cm, obj.y_cm, obj.width_cm, obj.length_cm, (math.cos(yaw_rad), math.sin(yaw_rad)),
     )
+    # 검출기가 latent 근거로 납작 봉지(flat_pouch)로 본 종이·비닐은 재라벨 뒤에도 그 자세·낮은 높이를 유지한다
+    # (VLM이 vinyl→paper로 바꿔도 paper mound 4.8cm 규칙으로 되돌아가지 않게, 2026-12-09 초코파이 봉지).
+    if str(getattr(obj, "posture", "")) == "flat_pouch" and label in ("paper", "vinyl"):
+        posture, height_cm = "flat_pouch", round(min(float(height_cm), float(obj.height_cm)), 2)
     # OpenWorld/MoGe-2로 측정된 유효 높이가 있는 OOD 물체(other -> paper/vinyl/plastic)는 고정 규칙값으로 덮어쓰지 않고 보수 융합한다.
     if obj.material == "other" and 0.8 <= float(obj.height_cm) <= 16.0:
         if label == "paper" and float(obj.height_cm) > float(height_cm):
@@ -267,16 +278,31 @@ def _resolve_materials(
             notes.append(f"제외: {tag} 소형 잡음({obj.width_cm:.1f}x{obj.length_cm:.1f}cm, h={obj.height_cm:.1f}cm)")
             continue
         low_conf = obj.confidence < settings.vlm_conf_threshold
+        force_vlm = False
         if yolo_known and not low_conf:
-            resolved_objects.append(obj)
-            continue
+            # YOLO 고신뢰여도 latent가 OOD이거나 재질이 다르면 VLM 재판정 대상으로 올린다(저신뢰와 같은 규칙으로 VLM을 따른다)
+            dispute = None
+            esc_cfg = getattr(settings, "latent_vlm_escalation", None)
+            if esc_cfg and vlm_context_fn is not None:
+                try:
+                    ctx = vlm_context_fn(obj)
+                except Exception as exc:  # 문맥 조회 실패는 기존 동작(YOLO 유지)으로
+                    ctx = None
+                    notes.append(f"latent 문맥 조회 실패: {tag}: {exc}")
+                dispute = latent_dispute_reason(obj.material, getattr(ctx, "latent", None), esc_cfg)
+            if dispute is None:
+                resolved_objects.append(obj)
+                continue
+            notes.append(f"latent 이견 → VLM 재검증 승격: {tag} YOLO {obj.confidence:.2f} ({dispute})")
+            low_conf = True
+            force_vlm = True
         if not can_ask:
             if yolo_known:
                 resolved_objects.append(obj)
             else:
                 notes.append(f"제외: {tag} YOLO {obj.material}, VLM 없음")
             continue
-        res = _ask_vlm(obj, bridge, crop_fn, vlm_cache, notes)  # type: ignore[arg-type]
+        res = _ask_vlm(obj, bridge, crop_fn, vlm_cache, notes, force=force_vlm)  # type: ignore[arg-type]
         if res is None or res.label not in sheets:
             why = "실패" if res is None else f"보류({res.label})"
             if yolo_known:

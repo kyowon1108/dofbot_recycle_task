@@ -56,7 +56,7 @@ SYMMETRY_AXIS_SLICE_FRACS: Tuple[float, ...] = (0.18, 0.30, 0.42, 0.54, 0.66, 0.
 class GraspTargetSpec:
     """단일 물체에 대해 선택된 파지 전략 및 목표 기하."""
 
-    grasp_primitive: str  # center_enclose | rim_pinch | taper_body_enclose | inverted_body_enclose | lying_bottom_enclose | reposition | external_override | skip
+    grasp_primitive: str  # center_enclose | rim_pinch | taper_body_enclose | inverted_body_enclose | lying_bottom_enclose | edge_pinch | reposition | external_override | skip
     target_xy_cm: Tuple[float, float]
     pad_z_cm: float
     close_width_cm: float
@@ -459,6 +459,83 @@ def _pick_compressible_paper_grasp(
     return best_res
 
 
+def _pick_flat_pouch_edge_pinch(
+    obj: DetectedObject,
+    footprint_cm: Optional[Sequence[Sequence[float]]],
+    open_gap_cm: float,
+    cfg: Mapping[str, Any],
+) -> Optional[Tuple[Tuple[float, float], float, float]]:
+    """`_flat_pouch_edge_candidates`의 최우선 후보 1개(없으면 None)."""
+    cands = _flat_pouch_edge_candidates(obj, footprint_cm, open_gap_cm, cfg)
+    return cands[0] if cands else None
+
+
+def _flat_pouch_edge_candidates(
+    obj: DetectedObject,
+    footprint_cm: Optional[Sequence[Sequence[float]]],
+    open_gap_cm: float,
+    cfg: Mapping[str, Any],
+) -> List[Tuple[Tuple[float, float], float, float]]:
+    """넓은 납작 봉지의 모서리 쪽 국소 현(chord)을 집게가 걸쳐 쥘 지점 `((x, y), 닫힘 방향 yaw_deg, 현 길이)` 후보열.
+
+    발자국(없으면 중심·폭·길이·yaw 직사각형)을 15° 간격 닫힘 방향마다 훑어, 축 방향 양 끝 쪽(전체 길이의 6~35%) 띠
+    (±band_half_cm) 안 닫힘 방향 폭이 `min_chord_cm` 이상·`open_gap_cm - edge_margin_cm` 이하인 지점을 고른다.
+    직사각형 봉지에서는 모서리 대각선 방향 현이 뽑힌다(모서리를 접어 쥐기). 우선순위: 작업 반경 안 → 현이 긴 것
+    (봉지를 더 많이 물림) → 로봇 쪽(반경 작은) 지점. yaw 규약은 `_pick_compressible_paper_grasp`와 같다(닫힘 방향 각).
+    작업 반경 밖 후보는 버린다. 호출부는 정렬 J5가 관절 한계 안에 있는 첫 후보를 쓴다.
+    """
+    edge_margin = float(cfg.get("edge_margin_cm", 0.6))
+    min_chord = float(cfg.get("min_chord_cm", 2.0))
+    band_half = float(cfg.get("band_half_cm", 0.6))
+    max_chord = float(open_gap_cm) - edge_margin
+    if max_chord <= min_chord:
+        return []
+    if footprint_cm is not None and len(footprint_cm) >= 3:
+        fp = np.asarray(footprint_cm, dtype=np.float64)[:, :2]
+    else:
+        yaw = math.radians(float(getattr(obj, "grasp_yaw_deg", 0.0)))
+        w2, l2 = 0.5 * float(obj.width_cm), 0.5 * float(obj.length_cm)
+        u_w = np.array([math.cos(yaw), math.sin(yaw)])
+        u_l = np.array([-u_w[1], u_w[0]])
+        c = np.array([float(obj.x_cm), float(obj.y_cm)])
+        fp = np.stack([c + sw * w2 * u_w + sl * l2 * u_l for sw, sl in ((1, 1), (-1, 1), (-1, -1), (1, -1))])
+    if not np.all(np.isfinite(fp)):
+        return []
+    pts = np.asarray(
+        [fp[i] * (1.0 - t) + fp[(i + 1) % len(fp)] * t for i in range(len(fp)) for t in np.linspace(0.0, 1.0, 32, endpoint=False)],
+        dtype=np.float64,
+    )
+    mean = pts.mean(axis=0)
+    found: List[Tuple[Tuple[float, float], Tuple[Tuple[float, float], float, float]]] = []
+    for deg in range(0, 180, 15):
+        rad = math.radians(float(deg))
+        nrm = np.array([math.cos(rad), math.sin(rad)])  # 닫힘(현) 방향
+        ax = np.array([-nrm[1], nrm[0]])
+        u = (pts - mean) @ ax
+        v = (pts - mean) @ nrm
+        u_lo, u_hi = float(u.min()), float(u.max())
+        span = u_hi - u_lo
+        if span < 2.0 * band_half + 0.5:
+            continue
+        for frac in (0.06, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.94):
+            uc = u_lo + frac * span
+            band = np.abs(u - uc) <= band_half
+            if int(band.sum()) < 4:
+                continue
+            chord = float(v[band].max() - v[band].min())
+            if chord < min_chord or chord > max_chord:
+                continue
+            vc = 0.5 * float(v[band].max() + v[band].min())
+            xy = mean + uc * ax + vc * nrm
+            r = math.hypot(float(xy[0]), float(xy[1]))
+            if not (RADIUS_MIN_CM <= r <= RADIUS_MAX_CM):
+                continue
+            found.append(((-round(chord, 2), round(r, 2)),
+                          ((round(float(xy[0]), 2), round(float(xy[1]), 2)), round(float(deg % 180), 1), round(chord, 2))))
+    found.sort(key=lambda kc: kc[0])
+    return [c for _, c in found]
+
+
 def _pick_rim_pinch_target(
     obj: DetectedObject,
     footprint_cm: Optional[Sequence[Sequence[float]]] = None,
@@ -753,8 +830,12 @@ def select_grasp_strategy(
     cup_obs: Optional[CupObservation] = None,
     strategy_override: Optional[Mapping[str, Any]] = None,
     exclude_primitives: Sequence[str] = (),
+    edge_pinch_cfg: Optional[Mapping[str, Any]] = None,
 ) -> Optional[GraspTargetSpec]:
     """물체 기하·자세·외부 VLM 전략을 바탕으로 목표 좌표/파지 폭/J5 후보를 결정한다.
+
+    `edge_pinch_cfg`: 넓은 납작 봉지 모서리 집기 설정(`OrchestratorSettings.flat_pouch_edge_pinch`). None이면
+    `configs/orchestrator.json`의 `flat_pouch_edge_pinch`를 읽는다(대시보드·스크립트 호출 호환).
 
     `exclude_primitives`: 컵 전용 분기(allow_rim_pinch)에서 건너뛸 프리미티브. 계획기가 한 전략의 IK·충돌 계획에 실패했을 때
     같은 컵의 다른 전략(예: rim_pinch -> lying_bottom_enclose)으로 넘어가도록 다시 부르는 용도다.
@@ -1026,6 +1107,43 @@ def select_grasp_strategy(
 
         # 5) unknown 자세: 맹목적 림 폴백 금지
         return _reposition_spec(f"컵 자세 불명({cup_obs.reason}) → 재배치 필요")
+
+    # 넓은 납작 봉지(자세 flat_pouch, 과자봉지 등): 짧은 변이 열린 집게 간격보다 넓으면 중앙 파지 시 손가락이 봉지 윗면에
+    # 내려앉으므로, 모서리 국소 현(<= 열린 간격 - 여유)을 걸쳐 집는다(edge_pinch). 닫힘 방향이 현에 정렬된 J5만 쓴다
+    # (strict, ±8°/±15° 미세 편차도 제외): 정렬되지 않은 J5로 닫으면 실제 닫힘 방향 폭이 열린 간격을 넘는다.
+    # 정렬 J5가 관절 한계 밖이면 다음 현 후보, 모두 안 되면 아래 기존 분기(비닐 중앙 파지·종이 재배치)로 넘어간다.
+    edge_cfg = dict(
+        edge_pinch_cfg if edge_pinch_cfg is not None else (load_json_config("orchestrator.json").get("flat_pouch_edge_pinch") or {})
+    )
+    if (
+        edge_cfg.get("enabled", False)
+        and "edge_pinch" not in excluded
+        and str(getattr(obj, "posture", "")) == "flat_pouch"
+        and str(obj.material).lower().strip() in tuple(edge_cfg.get("materials") or ())
+        and narrow > float(open_gap_cm)
+    ):
+        for (ex, ey), e_yaw, chord in _flat_pouch_edge_candidates(obj, footprint_cm, open_gap_cm, edge_cfg):
+            j5s, n_aligned = _aligned_j5_with_count(
+                ex, ey, e_yaw, profile=profile, default_j5_deg=default_j5_deg, strict=True
+            )
+            j5s = j5s[:n_aligned]
+            if not j5s:
+                continue
+            pad_z = min(_default_pad_z(obj, material_cfg), float(edge_cfg.get("max_pad_z_cm", 1.2)))
+            close_w = float(edge_cfg.get("close_width_cm", 1.4))
+            return GraspTargetSpec(
+                grasp_primitive="edge_pinch",
+                target_xy_cm=(ex, ey),
+                pad_z_cm=round(pad_z, 2),
+                close_width_cm=round(close_w, 2),
+                grasp_yaw_deg=round(float(e_yaw), 1),
+                j5_candidates=j5s,
+                recommended_j5_deg=j5s[0],
+                reason=(f"납작 봉지 모서리 집기 (짧은 변 {narrow:.1f}>{open_gap_cm:.2f}cm, 모서리 현 {chord:.1f}cm, "
+                        f"({ex:.1f},{ey:.1f}) 정렬 J5={j5s[0]:.0f}°)"),
+                n_aligned_j5=n_aligned,
+                strict_j5=True,
+            )
 
     # 일반 물체(야쿠르트·종이·비닐 등): 짧은 변이 열린 집게 간격 안(또는 연질 구긴 종이 다각형 로컬 현<=6.47cm)이면 중앙 파지.
     # 단, 강체 길쭉한 물체는 90° 오정렬 J5 폴백을 엄격히 금지(strict_j5=True)한다.
