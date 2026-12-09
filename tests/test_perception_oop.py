@@ -787,5 +787,61 @@ def test_continuous_loop_accepts_scatter_already_at_target(tmp_path, monkeypatch
     assert any("run_real_round.py" in arg for c in cmds_seen for arg in c)
 
 
+def test_yoloe_proposer_preserves_unclipped_mask_with_clip_mask() -> None:
+    import torch
+    from dofbot_hybrid.perception.nadir_geometry import NADIR_H, NADIR_W
+    from dofbot_hybrid.perception.yoloe_sam_backend import YoloePromptFreeProposer
+
+    prop = YoloePromptFreeProposer.__new__(YoloePromptFreeProposer)
+    prop.device = "cpu"
+    prop.imgsz = 640
+    prop.conf = 0.08
+    prop.iou = 0.55
+    prop.min_area_px = 180
+    prop.max_area_px = 26000
+    prop.min_work_frac = 0.45
+    prop.max_box_w = 340
+    prop.max_box_h = 260
+
+    # 두 물체 합성: #1은 work_mask 경계를 살짝 걸침(65% 내부 + 35% 바깥), #2는 거의 바깥(20% 내부)
+    m_edge = np.zeros((NADIR_H, NADIR_W), dtype=np.float32)
+    m_edge[200:260, 560:640] = 1.0  # 60*80=4800px
+    m_out = np.zeros((NADIR_H, NADIR_W), dtype=np.float32)
+    m_out[50:110, 620:700] = 1.0
+
+    work_mask = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    work_mask[180:300, 500:612] = True  # m_edge 왼쪽 52px(=65%)만 포함
+    clip_mask = np.ones((NADIR_H, NADIR_W), dtype=bool)
+
+    class _FakeBoxes:
+        def __init__(self, xyxy, conf, cls) -> None:
+            self.xyxy = xyxy
+            self.conf = conf
+            self.cls = cls
+
+        def __len__(self) -> int:
+            return len(self.xyxy)
+
+    class _FakeModel:
+        names = {0: "bottle", 1: "board"}
+
+        def predict(self, *_a, **_k):
+            masks_t = torch.from_numpy(np.stack([m_edge, m_out], axis=0))
+            boxes = _FakeBoxes(
+                torch.tensor([[560.0, 200.0, 640.0, 260.0], [620.0, 50.0, 700.0, 110.0]]),
+                torch.tensor([0.89, 0.80]),
+                torch.tensor([0, 1]),
+            )
+            return [SimpleNamespace(masks=SimpleNamespace(data=masks_t), boxes=boxes)]
+
+    prop.model = _FakeModel()
+    raw, _ = prop.propose(np.zeros((NADIR_H, NADIR_W, 3), dtype=np.uint8), work_mask, clip_mask=clip_mask)
+    assert len(raw) == 1
+    assert raw[0].cls_name == "bottle"
+    # work_mask로 잘리지 않고 전체 4800px 보존
+    assert raw[0].area_px == 4800
+
+
+
 
 

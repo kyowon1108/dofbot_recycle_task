@@ -62,6 +62,29 @@ class TestSplitterPrimitives(unittest.TestCase):
         # 신뢰도 하한 미만은 도려내지 않는다.
         self.assertIsNone(sp.carve_out(container, inner, inner_conf=0.1, inner_h90=None, lab_nadir=lab, height_of=lambda _m: None))
 
+    def test_carve_out_blocks_single_cup_and_donut_c_shape(self) -> None:
+        sp = TouchingObjectSplitter()
+        lab = np.zeros((300, 400, 3), dtype=np.float32)
+        lab[..., 0] = 220.0
+        # 1) 단일 요플레 컵(면적 ~8800px < 9500) + 빨간 바닥(~4300px) -> 분할 금지
+        cup = np.zeros((300, 400), dtype=bool)
+        cup[100:195, 150:242] = True  # 8740px
+        red_bottom = np.zeros_like(cup)
+        red_bottom[112:178, 162:228] = True  # 4356px
+        lab[red_bottom, 1] = 80.0
+        self.assertIsNone(
+            sp.carve_out(cup, red_bottom, inner_conf=0.55, inner_h90=None, lab_nadir=lab, height_of=lambda _m: None)
+        )
+        # 2) 컨테이너가 >= 9500px여도 중심 동심원으로 파먹어 도넛/C자(solidity < 0.72)가 되면 분할 금지
+        big_cup = np.zeros((300, 400), dtype=np.uint8)
+        cv2.circle(big_cup, (200, 150), 62, 1, -1)  # ~12070px
+        inner_disc = np.zeros((300, 400), dtype=np.uint8)
+        cv2.circle(inner_disc, (200, 150), 42, 1, -1)  # 정중앙 동심원 -> 링/C-자 잔여
+        lab[inner_disc > 0, 1] = 85.0
+        self.assertIsNone(
+            sp.carve_out(big_cup > 0, inner_disc > 0, inner_conf=0.60, inner_h90=None, lab_nadir=lab, height_of=lambda _m: None)
+        )
+
     def test_appearance_split_two_materials_vs_uniform(self) -> None:
         sp = TouchingObjectSplitter(vit=_ColorPatchVit(), device=torch.device("cpu"), cm_per_px=0.0743)
         img = np.full((440, 760, 3), (40, 45, 35), dtype=np.uint8)

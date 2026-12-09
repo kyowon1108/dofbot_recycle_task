@@ -347,6 +347,10 @@ class OpenWorldTabletopBackend:
 
         base_work = self.projector.work_mask
         work = (base_work & ~arm_mask) if arm_any else base_work
+        # 경계 반원(in_arc)·하단선 걸침 물체가 일자로 잘리지 않도록 클리핑만 valid_fov_mask ∩ (~arm) 으로 완화한다.
+        prop_clip = self.projector.valid_fov_mask & (~self.projector.arm_zone_mask)
+        if arm_any:
+            prop_clip = prop_clip & ~arm_mask
         splitter = self._get_splitter()
         sheet_union = self.projector.sheet_union_mask
         occ_set = set(occupied_sheets or ())
@@ -358,7 +362,12 @@ class OpenWorldTabletopBackend:
 
         # Cue A: YOLOE-26m Prompt-Free (조명·색온도 불변 전경 제안)
         raw_yoloe, yoloe_ms = (
-            self.yoloe.propose(nadir_bgr, base_work, deadline_monotonic=self._deadline_monotonic)
+            self.yoloe.propose(
+                nadir_bgr,
+                base_work,
+                clip_mask=prop_clip,
+                deadline_monotonic=self._deadline_monotonic,
+            )
             if (self.use_yoloe and self.yoloe is not None)
             else ([], 0.0)
         )
@@ -383,9 +392,11 @@ class OpenWorldTabletopBackend:
                 if arm_ov >= arm_reject:
                     arm_notes.append(f"팔 겹침 기각(yoloe conf={float(ry.confidence):.2f}, 겹침 {arm_ov:.2f})")
                     continue
-            m = ry.mask_nadir & work
+            m = ry.mask_nadir & prop_clip
             area = int(m.sum())
             if area < self.min_area_nadir_px or area > 26000:
+                continue
+            if float((m & base_work).sum()) / float(max(1, area)) < 0.35:
                 continue
             unocc_ov = float((m & unocc_sheet_union).sum()) / float(max(1, area))
             unocc_iou = self._max_unoccupied_sheet_iou(m, occupied_sheets)

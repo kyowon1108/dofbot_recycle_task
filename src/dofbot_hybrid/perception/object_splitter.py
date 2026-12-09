@@ -30,12 +30,13 @@ class SplitterConfig:
     # Watershed(기존 값 유지: 2026-12-08 회귀 프레임에서 검증된 기본값)
     ws_min_peak_dist_px: int = 44
     ws_min_split_area_px: int = 2600
-    # Container Carve-Out — 기존 karea>=9000(≈50cm²)·rem>=3000(≈17cm²)은 종이 공(≈20cm²)+비닐(≈60cm²) 조합을
-    # 거의 통과시키지 못했다. 종이 공 최소 실측 21cm², 비닐 조각 최소 실측 ≈12cm² 기준으로 완화한다.
-    carve_min_container_px: int = 4000  # ≈22cm²
+    # Container Carve-Out — 단일 컵(≈8892px)+내부 빨간 바닥(≈4339px)의 C자·도넛 오분할을 막기 위해
+    # 컨테이너 최소 면적을 9500px(맞닿은 종이+비닐 ≈16345px)로 두고, 잔여 조각 볼록도(solidity) 하한을 강제한다.
+    carve_min_container_px: int = 9500  # ≈52cm²
     carve_max_inner_ratio: float = 0.75
     carve_min_inner_conf: float = 0.18
     carve_min_remainder_px: int = 1500  # ≈8.3cm²
+    carve_min_rem_solidity: float = 0.72
     carve_min_lab_diff: float = 18.0
     carve_min_height_diff_cm: float = 1.2
     # 거대 마스크 외관 분할 후보 조건(핸드오프 기준: 면적>=5500px 또는 장변>=13.5cm)
@@ -143,8 +144,14 @@ class TouchingObjectSplitter:
             return None
         rem_raw = container & (cv2.dilate(inner.astype(np.uint8), np.ones((7, 7), np.uint8)) == 0)
         rem_clean = _largest_cc(rem_raw)
-        if int(rem_clean.sum()) < cfg.carve_min_remainder_px:
+        rem_area = int(rem_clean.sum())
+        if rem_area < cfg.carve_min_remainder_px:
             return None
+        cnts, _ = cv2.findContours(rem_clean.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts:
+            hull_area = float(cv2.contourArea(cv2.convexHull(max(cnts, key=cv2.contourArea))))
+            if hull_area > 0.0 and (float(rem_area) / hull_area) < float(cfg.carve_min_rem_solidity):
+                return None
         lab_diff = float(np.linalg.norm(np.median(lab_nadir[inner], axis=0) - np.median(lab_nadir[rem_clean], axis=0)))
         h_rem = height_of(rem_clean)
         h_diff = abs(float(inner_h90) - float(h_rem)) if (inner_h90 is not None and h_rem is not None) else 0.0

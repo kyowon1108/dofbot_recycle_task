@@ -92,6 +92,7 @@ class YoloePromptFreeProposer:
         nadir_bgr: np.ndarray,
         work_mask: np.ndarray,
         *,
+        clip_mask: Optional[np.ndarray] = None,
         deadline_monotonic: Optional[float] = None,
     ) -> Tuple[List[RawYoloeMask], float]:
         t0 = time.perf_counter()
@@ -143,7 +144,8 @@ class YoloePromptFreeProposer:
             work_frac = float((mask & work_mask).sum()) / float(max(1, area))
             if work_frac < self.min_work_frac:
                 continue
-            clipped = mask & work_mask
+            effective_clip = work_mask if clip_mask is None else clip_mask
+            clipped = mask & effective_clip
             c_area = int(clipped.sum())
             if c_area < self.min_area_px:
                 continue
