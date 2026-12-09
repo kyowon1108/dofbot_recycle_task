@@ -93,9 +93,13 @@ class HeldObjectFootprint:
     name: str = "held"
 
     @property
-    def grasp_jaw_axis_deg(self) -> float:
+    def grasp_jaw_raw_deg(self) -> float:
         gx, gy = self.grasp_xy_cm
-        return _wrap180(base_angle(gx, gy) - float(self.grasp_j5_real_deg))
+        return base_angle(gx, gy) - float(self.grasp_j5_real_deg)
+
+    @property
+    def grasp_jaw_axis_deg(self) -> float:
+        return _wrap180(self.grasp_jaw_raw_deg)
 
     @property
     def rel_yaw_deg(self) -> float:
@@ -108,14 +112,14 @@ class HeldObjectFootprint:
             return 0.0, 0.0
         dx = float(self.center_xy_cm[0]) - float(self.grasp_xy_cm[0])
         dy = float(self.center_xy_cm[1]) - float(self.grasp_xy_cm[1])
-        a = math.radians(self.grasp_jaw_axis_deg)
+        a = math.radians(self.grasp_jaw_raw_deg)
         return dx * math.cos(a) + dy * math.sin(a), -dx * math.sin(a) + dy * math.cos(a)
 
     def placed_box(self, drop_xy_cm: Tuple[float, float], drop_j5_real_deg: float) -> OrientedBox:
         """놓기점·놓기 J5에서 물체가 놓인 뒤의 월드 OBB."""
         px, py = float(drop_xy_cm[0]), float(drop_xy_cm[1])
         jaw_drop = base_angle(px, py) - float(drop_j5_real_deg)
-        delta = jaw_drop - self.grasp_jaw_axis_deg
+        delta = jaw_drop - self.grasp_jaw_raw_deg
         ou, ov = self._offset_in_jaw_frame()
         a = math.radians(jaw_drop)
         cx = px + ou * math.cos(a) - ov * math.sin(a)

@@ -215,7 +215,8 @@ def build_vlm_classifier(
 
         if not isinstance(qwen, Qwen3MLXClassifier):
             raise ValueError("open_world_logit 정책은 Qwen3 MLX 백엔드가 필요합니다.")
-        cfg = load_json_config("vision.json")["logit_ood"]
+        v_cfg = load_json_config("vision.json")
+        cfg = (v_cfg.get("qwen3_mlx") or {}).get("logit_ood") or v_cfg.get("logit_ood") or {}
         return HybridOODCascadeRouter(qwen, calibrator=LogitOODCalibrator(**cfg["calibrator"]),
                                       maha_hard_ood=cfg["maha_hard_ood"], override_margin=cfg["override_margin"])
     card = ObjectCardClassifier(qwen, config=config)

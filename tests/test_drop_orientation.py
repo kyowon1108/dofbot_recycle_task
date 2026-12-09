@@ -157,6 +157,39 @@ class TestPlanCenterDropWithFootprint(unittest.TestCase):
         if free_plan.method == "polar_j1":
             self.assertIsNotNone(free_plan.orientation)
 
+    def test_p1_09_eccentric_offset_no_180_flip_at_j5_200(self) -> None:
+        # J5=200°에서도 raw 집게각을 유지해 물체 중심 오프셋(+2cm)이 180° 반전(-2cm)되지 않아야 한다.
+        h = HeldObjectFootprint(
+            length_cm=10.0,
+            width_cm=4.0,
+            grasp_yaw_deg=0.0,
+            grasp_xy_cm=(0.0, 15.0),
+            grasp_j5_real_deg=200.0,
+            center_xy_cm=(2.0, 15.0),
+        )
+        box = h.placed_box((0.0, 18.0), base_angle(0.0, 18.0) - (base_angle(0.0, 15.0) - 200.0))
+        self.assertAlmostEqual(box.center_xy_cm[0], 2.0, places=3)
+        self.assertAlmostEqual(box.center_xy_cm[1], 18.0, places=3)
+
+    def test_p0_05_rejects_drop_when_all_orientations_collide(self) -> None:
+        sol = solve_continuous_pitch(-10.0, 17.0, 1.2, profile="conservative", gripper_deg=120.0)
+        self.assertIsNotNone(sol)
+        obj = DetectedObject(1, "vinyl", 0.9, -10.0, 17.0, 4.0, 14.0, 2.0, "open_world", "flat", 0.0)
+        held = HeldObjectFootprint.from_detected(obj, grasp_servo_deg=sol.servo_deg, grasp_xy_cm=(-10.0, 17.0))
+        tx, ty = 11.33, 10.94
+        ring = tuple(
+            Obstacle(
+                x_cm=tx + 4.0 * math.cos(math.radians(deg)),
+                y_cm=ty + 4.0 * math.sin(math.radians(deg)),
+                radius_cm=2.2,
+                height_cm=3.5,
+                name=f"block#{i}",
+            )
+            for i, deg in enumerate(range(0, 360, 45))
+        )
+        plan = plan_center_drop("vinyl", sol.servo_deg, neighbors=ring, profile="conservative", held_footprint=held)
+        self.assertFalse(plan.ok)
+
 
 if __name__ == "__main__":
     unittest.main()

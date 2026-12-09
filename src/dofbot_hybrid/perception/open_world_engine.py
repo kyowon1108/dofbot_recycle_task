@@ -945,6 +945,7 @@ class OpenWorldTabletopBackend:
 
             mat = p.raw_material
             mat_conf = round(min(0.35, float(p.confidence)), 4)
+            depth_3d_real = bool(p.valid_depth and p.height_p90_cm is not None and float(p.height_p90_cm) >= 1.0)
             lat_res = None
             if latent_classifier is not None and eff_latent_mode != "off":
                 try:
@@ -953,14 +954,23 @@ class OpenWorldTabletopBackend:
                     latent_notes.append(f"latent 예외 #{p.track_id}: {exc}")
                     lat_res = None
                 if lat_res is not None and assist_latent:
-                    if bool(getattr(lat_res, "is_bg_fp", False)):
-                        note = f"기각 #{p.track_id}: latent is_bg_fp=True"
-                        latent_notes.append(note)
-                        sheet_filter_notes.append(note)
-                        continue
                     p_targets = [float(lat_res.probs_mat.get(k, 0.0)) for k in ("paper", "vinyl", "plastic")]
                     max_target_prob = max(p_targets) if p_targets else 0.0
-                    if not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
+                    if bool(getattr(lat_res, "is_bg_fp", False)):
+                        if not depth_3d_real:
+                            note = f"기각 #{p.track_id}: latent is_bg_fp=True"
+                            latent_notes.append(note)
+                            sheet_filter_notes.append(note)
+                            continue
+                        note = (
+                            f"보류 #{p.track_id}: latent is_bg_fp=True이나 3D 실물"
+                            f"(h={float(p.height_p90_cm or 0.0):.2f}cm) → other/VLM·장애물 유지"
+                        )
+                        latent_notes.append(note)
+                        sheet_filter_notes.append(note)
+                        mat = "other"
+                        mat_conf = round(min(0.35, max_target_prob), 4)
+                    elif not lat_res.is_ood and lat_res.material in ("paper", "vinyl", "plastic"):
                         mat = lat_res.material
                         mat_conf = _calibrate_id_mat_conf(lat_res.probs_mat, mat, float(p.confidence))
                     else:

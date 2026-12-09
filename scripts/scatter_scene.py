@@ -419,7 +419,7 @@ def main() -> int:
     logging.getLogger("dofbot_hybrid").setLevel(logging.INFO)
 
     st = load_orchestrator_settings(profile=args.profile)
-    latent_clf = build_latent_classifier(load_json_config("vision.json"), mode="assist") if args.proposal_backend == "open_world" else None
+    latent_clf = build_latent_classifier(load_json_config("vision.json"), mode="assist") if args.proposal_backend in ("open_world", "hybrid") else None
     if latent_clf is not None:
         latent_clf.warmup()
     detector = DetectorFactory.create(args.proposal_backend, latent_classifier=latent_clf, latent_mode="assist")

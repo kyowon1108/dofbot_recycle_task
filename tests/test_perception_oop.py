@@ -141,8 +141,9 @@ class _FakeSceneDetector(SceneDetector):
 
 
 def test_detector_factory_resolve_backend_and_validation() -> None:
-    assert load_json_config("vision.json")["proposal_backend"] == "open_world"
-    assert DetectorFactory.resolve_backend() == "open_world"
+    assert load_json_config("vision.json")["proposal_backend"] == "hybrid"
+    assert DetectorFactory.resolve_backend() == "hybrid"
+    assert DetectorFactory.resolve_backend("open_world") == "open_world"
     assert DetectorFactory.resolve_backend("yolo") == "yolo"
     assert DetectorFactory.resolve_backend(None, {"proposal_backend": "yolo"}) == "yolo"
     with pytest.raises(ValueError, match="알 수 없는 제안 백엔드"):
@@ -258,9 +259,9 @@ def test_live_vision_session_oop_delegation(monkeypatch) -> None:
     assert fake_det.detect_calls[-1] == ({"plastic"}, False, True)
 
 
-def test_scatter_scene_defaults_to_open_world_and_allows_yolo_override() -> None:
+def test_scatter_scene_defaults_to_hybrid_and_allows_yolo_override() -> None:
     ss = _load_script_module("scripts/scatter_scene.py", "scatter_oop_test")
-    assert ss._parse_args(["--approved"]).proposal_backend == "open_world"
+    assert ss._parse_args(["--approved"]).proposal_backend == "hybrid"
     assert ss._parse_args(["--approved", "--proposal-backend", "yolo"]).proposal_backend == "yolo"
 
 
@@ -493,7 +494,14 @@ def test_open_world_latent_mode_off_shadow_assist_and_bg_fp(monkeypatch) -> None
 
     c_bg = _StubLatent(is_bg_fp=True)
     b_bg = backend.detect_batch(frame, latent_classifier=c_bg, latent_mode="assist", fast_only=True)
-    assert len(b_bg.objects) == 0
+    assert len(b_bg.objects) == 1 and b_bg.objects[0].material == "other" and b_bg.objects[0].confidence <= 0.35
+
+    from dataclasses import replace as _dc_replace
+
+    prop_flat = _dc_replace(prop, valid_depth=False, height_p90_cm=None)
+    monkeypatch.setattr(backend, "propose", lambda *_a, **_k: ([prop_flat], {"height_map_cm": None}))
+    b_bg_flat = backend.detect_batch(frame, latent_classifier=c_bg, latent_mode="assist", fast_only=True)
+    assert len(b_bg_flat.objects) == 0
 
 
 def test_grasp_coverage_paper_compression_cup_rim_v2_and_tip_band() -> None:
@@ -840,6 +848,137 @@ def test_yoloe_proposer_preserves_unclipped_mask_with_clip_mask() -> None:
     assert raw[0].cls_name == "bottle"
     # work_mask로 잘리지 않고 전체 4800px 보존
     assert raw[0].area_px == 4800
+
+
+def test_p0_03_is_bg_fp_preserved_as_other_when_3d_depth_real(monkeypatch) -> None:
+    from dofbot_hybrid.perception import OpenWorldTabletopBackend, Proposal, VirtualNadirProjector
+    from dofbot_hybrid.perception.nadir_geometry import NADIR_H, NADIR_W
+
+    proj = VirtualNadirProjector()
+    mask = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    mask[220:300, 320:400] = True
+    nadir_poly = np.array([[320, 220], [400, 220], [400, 300], [320, 300]], dtype=float)
+    fisheye_poly = proj.nadir_poly_to_fisheye_px(nadir_poly).tolist()
+    xs = [p[0] for p in fisheye_poly]
+    ys = [p[1] for p in fisheye_poly]
+    prop = Proposal(
+        1,
+        (int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))),
+        fisheye_poly,
+        mask,
+        "yoloe_pf",
+        0.82,
+        "other",
+        height_p90_cm=3.5,
+        height_p50_cm=2.2,
+        mat_mae_cm=0.1,
+        valid_depth=True,
+        dino_peak=0.35,
+        nadir_area_px=int(mask.sum()),
+    )
+
+    class _Bg3DLatent:
+        preprocess_mode = "raw"
+
+        def classify(self, _crop):
+            return SimpleNamespace(
+                material="plastic",
+                posture="lying",
+                probs_mat={"paper": 0.05, "vinyl": 0.05, "plastic": 0.25, "other": 0.65},
+                probs_pos={"lying_cyl": 0.8},
+                is_ood=True,
+                is_bg_fp=True,
+            )
+
+    backend = OpenWorldTabletopBackend.__new__(OpenWorldTabletopBackend)
+    backend.projector = proj
+    backend.min_area_nadir_px = 200
+    monkeypatch.setattr(backend, "propose", lambda *_a, **_k: ([prop], {"height_map_cm": None}))
+    frame = np.full((972, 1296, 3), 40, dtype=np.uint8)
+    batch = backend.detect_batch(frame, latent_classifier=_Bg3DLatent(), latent_mode="assist", fast_only=False)
+    assert len(batch.objects) == 1
+    assert batch.objects[0].material == "other"
+    assert batch.objects[0].confidence <= 0.35
+    assert any("3D 실물" in n for n in batch.latent_notes)
+
+
+def test_hybrid_scene_detector_merges_residuals_and_guards_arm_busy() -> None:
+    from dofbot_hybrid.perception import HybridSceneDetector
+
+    raw_yolo = _FakeRawYolo()
+    yolo_det = YoloSceneDetector(raw_yolo)  # type: ignore[arg-type]
+
+    o_cup = DetectedObject(1, "plastic", 0.94, -10.0, 15.0, 5.0, 6.0, 4.8, "yolo", "inverted", 0.0)
+    o_low = DetectedObject(2, "paper", 0.40, 0.0, 15.0, 4.0, 4.0, 3.0, "yolo", "mound", 0.0)
+    yolo_batch = DetectionBatch(
+        objects=[o_cup, o_low],
+        boxes_px={1: (100, 100, 180, 180), 2: (200, 200, 240, 240)},
+        crops_bgr={1: np.zeros((10, 10, 3), dtype=np.uint8), 2: np.zeros((10, 10, 3), dtype=np.uint8)},
+        masks_px={
+            1: [[100, 100], [180, 100], [180, 180], [100, 180]],
+            2: [[200, 200], [240, 200], [240, 240], [200, 240]],
+        },
+        footprints_cm={1: [[-12, 12], [-8, 12], [-8, 18], [-12, 18]]},
+        raw_material_evidence={1: ("plastic", 0.94)},
+        latent_notes=["yolo_note"],
+    )
+    yolo_det.detect = lambda *_a, **_k: yolo_batch  # type: ignore[method-assign]
+
+    ow_dup = DetectedObject(3, "other", 0.35, -10.0, 15.0, 5.0, 6.0, 4.8, "open_world", "lying", 0.0)
+    ow_snack = DetectedObject(4, "other", 0.35, 12.0, 16.0, 6.0, 8.0, 2.5, "open_world", "flat", 15.0)
+    ow_batch = DetectionBatch(
+        objects=[ow_dup, ow_snack],
+        boxes_px={3: (102, 102, 178, 178), 4: (400, 120, 480, 200)},
+        crops_bgr={3: np.zeros((10, 10, 3), dtype=np.uint8), 4: np.full((12, 12, 3), 77, dtype=np.uint8)},
+        masks_px={
+            3: [[102, 102], [178, 102], [178, 178], [102, 178]],
+            4: [[400, 120], [480, 120], [480, 200], [400, 200]],
+        },
+        footprints_cm={4: [[9, 12], [15, 12], [15, 20], [9, 20]]},
+        latent_notes=["ow_note"],
+        sheet_filter_notes=["ow_filter"],
+    )
+    ow_calls: list[Any] = []
+
+    class _StubOW:
+        supports_internal_depth = True
+
+        def detect(self, _frame, **kwargs):
+            ow_calls.append(kwargs)
+            return ow_batch
+
+        def drift_projector(self):
+            return None
+
+        def refresh_pose_dependents(self, _p):
+            pass
+
+        def set_deadline(self, _d):
+            pass
+
+        def close(self):
+            pass
+
+    hyb = HybridSceneDetector(yolo_det, _StubOW())  # type: ignore[arg-type]
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    merged = hyb.detect(frame, occupied_sheets={"vinyl"}, arm_joints_deg=[90, 90, 90, 90, 90, 40], arm_busy=False)
+    assert hyb.name == "hybrid"
+    assert hyb.supports_arm_mask is True
+    assert len(merged.objects) == 2
+    assert [o.track_id for o in merged.objects] == [1, 2]
+    assert merged.objects[0].material == "plastic" and merged.objects[0].source == "yolo"
+    assert merged.objects[1].material == "other" and merged.objects[1].source == "open_world"
+    assert 1 in merged.boxes_px and 2 in merged.boxes_px
+    assert int(merged.crops_bgr[2][0, 0, 0]) == 77
+    assert any("hybrid 융합: yolo=1, ow_residual=1" in n for n in merged.latent_notes)
+
+    yolo_called_when_busy = []
+    yolo_det.detect = lambda *_a, **_k: (yolo_called_when_busy.append(True) or yolo_batch)  # type: ignore[method-assign]
+    busy_res = hyb.detect(frame, arm_joints_deg=[120, 80, 90, 90, 90, 40], arm_busy=True)
+    assert yolo_called_when_busy == []
+    assert busy_res is ow_batch
+    assert ow_calls[-1]["arm_busy"] is True
+
 
 
 

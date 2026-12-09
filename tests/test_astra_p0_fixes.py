@@ -166,7 +166,7 @@ class TestAstraP0Fixes(unittest.TestCase):
 
     def test_parse_args_open_world_backend_and_vlm_prompt(self) -> None:
         args_default = _RRR._parse_args(["--approved"])
-        self.assertEqual(args_default.proposal_backend, "open_world")
+        self.assertEqual(args_default.proposal_backend, "hybrid")
         self.assertFalse(args_default.open_world_fast)
         self.assertTrue(args_default.allow_rim_pinch)
         self.assertTrue(args_default.allow_reposition)

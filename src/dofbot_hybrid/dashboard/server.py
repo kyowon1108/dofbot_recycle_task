@@ -290,7 +290,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         # 실기(run_real_round.py)와 같은 팩토리·설정(configs/vision.json)으로 통합 검출기를 생성한다.
                         latent_mode = resolve_latent_mode()
                         backend_name = DetectorFactory.resolve_backend(getattr(srv, "proposal_backend", None))
-                        eff_latent_mode = "assist" if (backend_name == "open_world" and latent_mode == "shadow") else latent_mode
+                        eff_latent_mode = "assist" if (backend_name in ("open_world", "hybrid") and latent_mode == "shadow") else latent_mode
                         latent_clf = build_latent_classifier(mode=eff_latent_mode)
                         if latent_clf is not None:
                             latent_clf.warmup()

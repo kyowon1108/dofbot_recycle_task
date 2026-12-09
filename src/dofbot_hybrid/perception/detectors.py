@@ -2,18 +2,83 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Union, cast
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union, cast
 
+import cv2
 import numpy as np
 
 from ..config import load_json_config
 from ..latent_classifier import latent_detector_kwargs
-from ..live_detector import DetectionBatch, LiveRibbonDetector
+from ..live_detector import DetectionBatch, LiveRibbonDetector, _compute_footprint_overlaps
 from .nadir_geometry import VirtualNadirProjector
 from .base import PROPOSAL_BACKENDS, ProposalBackendType, SceneDetector
 from .moge_surface import close_surface_worker
 from .open_world_engine import OpenWorldTabletopBackend
+
+_KNOWN_MATERIALS: Tuple[str, ...] = ("paper", "vinyl", "plastic")
+_BATCH_ITEM_FIELDS: Tuple[str, ...] = (
+    "boxes_px",
+    "crops_bgr",
+    "masks_px",
+    "footprints_cm",
+    "grasp_axes_px",
+    "cup_observations",
+    "grasp_center_shifts",
+    "latent_results",
+    "sheet_overlap_cm2",
+    "rim_hints_cm",
+    "raw_material_evidence",
+)
+
+
+def _pair_overlap_ratio(
+    poly_a: Optional[Sequence[Sequence[float]]],
+    box_a: Optional[Tuple[int, int, int, int]],
+    poly_b: Optional[Sequence[Sequence[float]]],
+    box_b: Optional[Tuple[int, int, int, int]],
+) -> float:
+    """두 물체 마스크(또는 바운딩 박스)의 `max(IoU, 교집합/작은면적)` 겹침 비율을 반환한다."""
+    pa = np.asarray(poly_a, dtype=np.float64).reshape(-1, 2) if poly_a is not None else np.empty((0, 2))
+    pb = np.asarray(poly_b, dtype=np.float64).reshape(-1, 2) if poly_b is not None else np.empty((0, 2))
+    if len(pa) >= 3 and len(pb) >= 3 and np.all(np.isfinite(pa)) and np.all(np.isfinite(pb)):
+        pts_all = np.vstack([pa, pb])
+        x0 = int(np.floor(pts_all[:, 0].min()))
+        y0 = int(np.floor(pts_all[:, 1].min()))
+        x1 = int(np.ceil(pts_all[:, 0].max()))
+        y1 = int(np.ceil(pts_all[:, 1].max()))
+        w = x1 - x0 + 1
+        h = y1 - y0 + 1
+        if 1 <= w <= 2400 and 1 <= h <= 2400:
+            ma = np.zeros((h, w), dtype=np.uint8)
+            mb = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(ma, [np.round(pa - np.array([x0, y0])).astype(np.int32)], 1)
+            cv2.fillPoly(mb, [np.round(pb - np.array([x0, y0])).astype(np.int32)], 1)
+            area_a = int(ma.sum())
+            area_b = int(mb.sum())
+            if area_a > 0 and area_b > 0:
+                inter = int(np.logical_and(ma > 0, mb > 0).sum())
+                if inter <= 0:
+                    return 0.0
+                union = area_a + area_b - inter
+                return float(max(inter / max(1, union), inter / min(area_a, area_b)))
+
+    if box_a is None or box_b is None:
+        return 0.0
+    ax0, ay0, ax1, ay1 = (int(box_a[0]), int(box_a[1]), int(box_a[2]), int(box_a[3]))
+    bx0, by0, bx1, by1 = (int(box_b[0]), int(box_b[1]), int(box_b[2]), int(box_b[3]))
+    area_a = max(0, ax1 - ax0) * max(0, ay1 - ay0)
+    area_b = max(0, bx1 - bx0) * max(0, by1 - by0)
+    if area_a <= 0 or area_b <= 0:
+        return 0.0
+    ix = max(0, min(ax1, bx1) - max(ax0, bx0))
+    iy = max(0, min(ay1, by1) - max(ay0, by0))
+    inter = ix * iy
+    if inter <= 0:
+        return 0.0
+    union = area_a + area_b - inter
+    return float(max(inter / max(1, union), inter / min(area_a, area_b)))
 
 
 def _calib_dict_from(detector: LiveRibbonDetector) -> Dict[str, Any]:
@@ -198,6 +263,187 @@ class OpenWorldSceneDetector(SceneDetector):
         self.helper_detector.save_debug_overlay(frame_bgr, batch, out_path)
 
 
+class HybridSceneDetector(SceneDetector):
+    """YOLO v10(1차 정밀 검출) + OpenWorld(2차 잔여 미학습 물체·OOD 보완) 혼합 검출기."""
+
+    supports_arm_mask: bool = True
+
+    def __init__(
+        self,
+        yolo: YoloSceneDetector,
+        open_world: OpenWorldSceneDetector,
+        *,
+        primary_conf_min: float = 0.55,
+        residual_overlap_max: float = 0.30,
+    ) -> None:
+        self.yolo = yolo
+        self.open_world = open_world
+        self.primary_conf_min = float(primary_conf_min)
+        self.residual_overlap_max = float(residual_overlap_max)
+
+    def drift_projector(self) -> VirtualNadirProjector:
+        return self.open_world.drift_projector()
+
+    def refresh_pose_dependents(self, payload: Dict[str, Any]) -> None:
+        self.yolo.refresh_pose_dependents(payload)
+        self.open_world.refresh_pose_dependents(payload)
+
+    @property
+    def name(self) -> str:
+        return "hybrid"
+
+    @property
+    def supports_internal_depth(self) -> bool:
+        return self.open_world.supports_internal_depth
+
+    @property
+    def decision_frames(self) -> int:
+        return 1
+
+    @property
+    def state_judge_enabled(self) -> bool:
+        return self.yolo.state_judge_enabled
+
+    @property
+    def calib_dict(self) -> Dict[str, Any]:
+        return self.yolo.calib_dict
+
+    @property
+    def latent_assist_cfg(self) -> Dict[str, Any]:
+        return self.yolo.latent_assist_cfg
+
+    def pixel_to_robot_plane(self, pts_px: np.ndarray, *, z_cm: float = 0.0) -> np.ndarray:
+        return self.yolo.pixel_to_robot_plane(pts_px, z_cm=z_cm)
+
+    def robot_to_pixel_3d(self, pts_xyz_cm: np.ndarray) -> np.ndarray:
+        return self.yolo.robot_to_pixel_3d(pts_xyz_cm)
+
+    def set_deadline(self, deadline_monotonic: Optional[float]) -> None:
+        self.open_world.set_deadline(deadline_monotonic)
+
+    def reset_history(self) -> None:
+        self.yolo.reset_history()
+
+    def close(self) -> None:
+        self.open_world.close()
+        self.yolo.close()
+
+    def save_debug_overlay(
+        self,
+        frame_bgr: np.ndarray,
+        batch: DetectionBatch,
+        out_path: Union[str, Path],
+    ) -> None:
+        self.yolo.save_debug_overlay(frame_bgr, batch, out_path)
+
+    def detect(
+        self,
+        frame_bgr: np.ndarray,
+        *,
+        occupied_sheets: Optional[Set[str]] = None,
+        use_state_judge: bool = True,
+        fast_only: Optional[bool] = None,
+        arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
+        arm_busy: bool = False,
+    ) -> DetectionBatch:
+        if arm_busy:
+            return self.open_world.detect(
+                frame_bgr,
+                occupied_sheets=occupied_sheets,
+                use_state_judge=use_state_judge,
+                fast_only=fast_only,
+                arm_joints_deg=arm_joints_deg,
+                arm_busy=True,
+            )
+
+        yolo_batch = self.yolo.detect(
+            frame_bgr,
+            occupied_sheets=occupied_sheets,
+            use_state_judge=use_state_judge,
+        )
+        ow_batch = self.open_world.detect(
+            frame_bgr,
+            occupied_sheets=occupied_sheets,
+            use_state_judge=use_state_judge,
+            fast_only=fast_only,
+            arm_joints_deg=arm_joints_deg,
+            arm_busy=False,
+        )
+
+        kept_yolo = [
+            obj
+            for obj in yolo_batch.objects
+            if obj.material in _KNOWN_MATERIALS and float(obj.confidence) >= self.primary_conf_min
+        ]
+        kept_ow = []
+        for ow_obj in ow_batch.objects:
+            ow_tid = int(ow_obj.track_id)
+            ow_poly = ow_batch.masks_px.get(ow_tid)
+            ow_box = ow_batch.boxes_px.get(ow_tid)
+            max_ov = max(
+                (
+                    _pair_overlap_ratio(
+                        ow_poly,
+                        ow_box,
+                        yolo_batch.masks_px.get(int(yo.track_id)),
+                        yolo_batch.boxes_px.get(int(yo.track_id)),
+                    )
+                    for yo in kept_yolo
+                ),
+                default=0.0,
+            )
+            if max_ov < self.residual_overlap_max:
+                kept_ow.append(ow_obj)
+
+        return self._merge_batches(yolo_batch, ow_batch, kept_yolo, kept_ow)
+
+    @staticmethod
+    def _merge_batches(
+        yolo_batch: DetectionBatch,
+        ow_batch: DetectionBatch,
+        kept_yolo: Sequence[Any],
+        kept_ow: Sequence[Any],
+    ) -> DetectionBatch:
+        merged_objects: List[Any] = []
+        merged_fields: Dict[str, Dict[int, Any]] = {name: {} for name in _BATCH_ITEM_FIELDS}
+        sources = [(yolo_batch, obj) for obj in kept_yolo] + [(ow_batch, obj) for obj in kept_ow]
+        for new_id, (src_batch, obj) in enumerate(sources, start=1):
+            old_id = int(obj.track_id)
+            merged_objects.append(replace(obj, track_id=new_id))
+            for field_name in _BATCH_ITEM_FIELDS:
+                src_map = getattr(src_batch, field_name)
+                if old_id in src_map:
+                    merged_fields[field_name][new_id] = src_map[old_id]
+
+        overlaps = _compute_footprint_overlaps(merged_fields["footprints_cm"])
+        for obj in merged_objects:
+            overlaps.setdefault(int(obj.track_id), [])
+
+        latent_notes = (
+            list(yolo_batch.latent_notes)
+            + list(ow_batch.latent_notes)
+            + [f"hybrid 융합: yolo={len(kept_yolo)}, ow_residual={len(kept_ow)}"]
+        )
+        sheet_filter_notes = list(yolo_batch.sheet_filter_notes) + list(ow_batch.sheet_filter_notes)
+        return DetectionBatch(
+            objects=merged_objects,
+            boxes_px=merged_fields["boxes_px"],
+            crops_bgr=merged_fields["crops_bgr"],
+            masks_px=merged_fields["masks_px"],
+            footprints_cm=merged_fields["footprints_cm"],
+            grasp_axes_px=merged_fields["grasp_axes_px"],
+            overlaps=overlaps,
+            cup_observations=merged_fields["cup_observations"],
+            grasp_center_shifts=merged_fields["grasp_center_shifts"],
+            latent_results=merged_fields["latent_results"],
+            latent_notes=latent_notes,
+            sheet_overlap_cm2=merged_fields["sheet_overlap_cm2"],
+            sheet_filter_notes=sheet_filter_notes,
+            rim_hints_cm=merged_fields["rim_hints_cm"],
+            raw_material_evidence=merged_fields["raw_material_evidence"],
+        )
+
+
 class DetectorFactory:
     """`configs/vision.json` 및 CLI 옵션에 따라 표준 `SceneDetector`를 생성한다."""
 
@@ -227,6 +473,24 @@ class DetectorFactory:
             l_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_classifier, latent_mode)
             yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)
             return YoloSceneDetector(yolo_det)
+
+        if resolved == "hybrid":
+            l_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_classifier, latent_mode)
+            yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)
+            yolo_scene = YoloSceneDetector(yolo_det)
+            ow_backend = OpenWorldTabletopBackend(
+                use_yoloe=True,
+                use_sam_refine=True,
+                use_self_cal_anomaly=True,
+            )
+            ow_scene = OpenWorldSceneDetector(
+                ow_backend,
+                latent_classifier=latent_classifier,
+                latent_mode=latent_mode,
+                fast_only=fast_only,
+                helper_detector=yolo_det,
+            )
+            return HybridSceneDetector(yolo_scene, ow_scene)
 
         ow_backend = OpenWorldTabletopBackend(
             use_yoloe=True,

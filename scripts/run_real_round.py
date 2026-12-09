@@ -979,7 +979,7 @@ def main() -> int:
             qwen_judge = get_state_judge(DEFAULT_MODEL_DIR)
             qwen_judge.load()
 
-    uses_vlm = args.object_card is not None or args.test2 or args.proposal_backend == "open_world"
+    uses_vlm = args.object_card is not None or args.test2 or args.proposal_backend in ("open_world", "hybrid")
     bridge = _build_bridge(args, qwen_judge)
     if uses_vlm:
         # 팔을 움직이기 전에 Qwen 콜드 로드(약 3.6s)와 가중치·MPS 오류를 드러낸다.
@@ -1002,7 +1002,7 @@ def main() -> int:
 
     # 잠재 분류기 및 장면 검출기: 팔을 움직이기 전에 로드·예열한다.
     latent_explicit = any(arg == "--latent" or arg.startswith("--latent=") for arg in sys.argv[1:])
-    effective_latent_mode = "assist" if (args.proposal_backend == "open_world" and args.latent == "shadow" and not latent_explicit) else args.latent
+    effective_latent_mode = "assist" if (args.proposal_backend in ("open_world", "hybrid") and args.latent == "shadow" and not latent_explicit) else args.latent
     latent_clf, latent_info = _build_latent(effective_latent_mode)
     latent_info["configured_latent_mode"] = args.latent
     latent_info["effective_latent_mode"] = effective_latent_mode
@@ -1016,11 +1016,11 @@ def main() -> int:
         state_judge=_build_qwen_sheet_filter(),
         fast_only=bool(args.open_world_fast),
     )
-    if args.proposal_backend == "open_world":
+    if args.proposal_backend in ("open_world", "hybrid"):
         print(
             json.dumps(
                 {
-                    "proposal_backend": "open_world",
+                    "proposal_backend": args.proposal_backend,
                     "open_world_fast": bool(args.open_world_fast),
                     "open_world_init_ms": round((time.perf_counter() - t_det) * 1000, 1),
                 },

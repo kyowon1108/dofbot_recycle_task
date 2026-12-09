@@ -169,8 +169,11 @@ def plan_center_drop(
         for c in ranked:
             choice_by_j5[(round(px, 2), round(py, 2), round(c.j5_real_deg, 2))] = c
         good = [c for c in ranked if optimizer.acceptable(c)]
-        pool = good if good else ranked
-        return [c.j5_real_deg for c in pool[:DROP_ORIENTATION_MAX_J5_TRIES]] or [j5_deg]
+        if not good:
+            good = [c for c in ranked if c.collision_free]
+        if not good:
+            return []
+        return [c.j5_real_deg for c in good[:DROP_ORIENTATION_MAX_J5_TRIES]]
 
     def _drop_floor_ok(q_closed: Sequence[float]) -> bool:
         """닫힌 놓기 자세와 연 직후(open_j6) 자세 모두 서보 처짐 여유(`DROP_MIN_PAD_LOW_CM`) 이상인지 확인한다."""

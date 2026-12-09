@@ -10,8 +10,8 @@ import numpy as np
 
 from ..live_detector import DetectionBatch, LiveRibbonDetector
 
-ProposalBackendType = Literal["open_world", "yolo"]
-PROPOSAL_BACKENDS: Final[Tuple[str, ...]] = ("open_world", "yolo")
+ProposalBackendType = Literal["open_world", "yolo", "hybrid"]
+PROPOSAL_BACKENDS: Final[Tuple[str, ...]] = ("open_world", "yolo", "hybrid")
 
 
 class SceneDetector(ABC):
@@ -23,7 +23,7 @@ class SceneDetector(ABC):
     @property
     @abstractmethod
     def name(self) -> str:
-        """백엔드 식별자 (`open_world` | `yolo`)."""
+        """백엔드 식별자 (`open_world` | `yolo` | `hybrid`)."""
 
     @property
     def supports_internal_depth(self) -> bool:

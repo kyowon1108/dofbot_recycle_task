@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .arm_masker import ArmMaskConfig, ArmMaskResult, RobotArmMasker
 from .base import PROPOSAL_BACKENDS, ProposalBackendType, SceneDetector
-from .detectors import DetectorFactory, OpenWorldSceneDetector, YoloSceneDetector
+from .detectors import DetectorFactory, HybridSceneDetector, OpenWorldSceneDetector, YoloSceneDetector
 from .ghost_filter import GhostFilterConfig, ProposalGhostFilter, RunStateTrustPolicy
 from .nadir_geometry import NADIR_H, NADIR_W, VirtualNadirProjector
 from .object_splitter import LatentSplitVerifier, SplitterConfig, TouchingObjectSplitter, VinylProposalMerger
@@ -16,6 +16,7 @@ __all__ = [
     "SceneDetector",
     "YoloSceneDetector",
     "OpenWorldSceneDetector",
+    "HybridSceneDetector",
     "DetectorFactory",
     "OpenWorldTabletopBackend",
     "YoloV10Backend",

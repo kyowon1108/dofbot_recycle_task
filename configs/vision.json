@@ -1,5 +1,5 @@
 {
-  "proposal_backend": "open_world",
+  "proposal_backend": "hybrid",
   "vlm_yolo_conf_threshold": 0.55,
   "vlm_model_directory": "qwen2.5-vl-3b-instruct",
   "vlm_policy": "legacy",
