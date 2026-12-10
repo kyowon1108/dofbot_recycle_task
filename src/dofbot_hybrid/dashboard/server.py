@@ -55,6 +55,7 @@ from ..perception.tuning import dataclass_from_mapping, section as _tuning_secti
 from ..siglip2_judge import build_siglip2_material_judge
 from ..vision_bridge import DetectedObject
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
+from .ik_worker import BackgroundIKWorker
 from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
 from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
 from .vision_projector import DashboardVisionProjector
@@ -115,7 +116,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._detectors: Dict[str, SceneDetector] = {}
         self._latent_clf: Any = None
         self._clip_judges: Dict[str, Any] = {}
-        self._ik_cache: Dict[Any, Dict[str, Any]] = {}
+        self._ik_worker = BackgroundIKWorker(
+            auto_start=bool(enable_vision),
+            half_span_cm=JAW_HALF_SPAN_PREVIEW_CM,
+        )
         vision_cfg = load_json_config("vision.json")
         default_backend = DetectorFactory.resolve_backend(proposal_backend, vision_cfg)
         self.vision_mode: str = "task2_yolo_clip" if default_backend == "yolo_clip" else "task1_yolo"
@@ -129,6 +133,12 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, DashboardHandler)
 
     def server_close(self) -> None:
+        ik_worker = getattr(self, "_ik_worker", None)
+        if ik_worker is not None:
+            try:
+                ik_worker.stop()
+            except Exception:
+                pass
         super().server_close()
         closed: set[int] = set()
         for det in [getattr(self, "_detector", None), *getattr(self, "_detectors", {}).values()]:
@@ -506,6 +516,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         on_target_sheet = occupied_mat == obj.material
                         on_wrong_sheet = occupied_mat if (occupied_mat is not None and occupied_mat != obj.material) else None
                         cup_obs = batch.cup_observations.get(obj.track_id)
+                        rim_hint = (getattr(batch, "rim_hints_cm", None) or {}).get(obj.track_id)
                         spec = select_grasp_strategy(
                             obj,
                             open_gap_cm=open_gap_cm,
@@ -530,6 +541,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 "on_target_sheet": on_target_sheet,
                                 "on_wrong_sheet": on_wrong_sheet,
                                 "cup_obs": cup_obs,
+                                "rim_hint": rim_hint,
                                 "spec": spec,
                             }
                         )
@@ -540,52 +552,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         footprint_fn=lambda o: batch.footprints_cm.get(o.track_id),
                     )
                     ordered_ids = {o.track_id: idx for idx, o in enumerate(ordered_objs)}
-                    ik_cache = getattr(srv, "_ik_cache", None)
-                    scene_sig = tuple(
-                        sorted(
-                            (
-                                o.material,
-                                round(float(o.x_cm) / 2.0),
-                                round(float(o.y_cm) / 2.0),
-                                str(getattr(o, "posture", "")),
-                            )
-                            for o in resolved_preview_objs
-                        )
-                    )
-
-                    def _ik_cache_key(o: DetectedObject, cup_obs_o: Any = None):
-                        return (
-                            o.material,
-                            round(float(o.x_cm) * 2.0),
-                            round(float(o.y_cm) * 2.0),
-                            str(getattr(o, "posture", "")),
-                            str(getattr(o, "known_object", "")),
-                            round(float(o.width_cm) * 2.0),
-                            round(float(o.length_cm) * 2.0),
-                            round(float(o.height_cm) * 2.0),
-                            round(float(getattr(o, "grasp_yaw_deg", 0.0)) / 5.0),
-                            getattr(cup_obs_o, "posture", None) if cup_obs_o is not None else None,
-                            bool(getattr(cup_obs_o, "shape_untrusted", False)) if cup_obs_o is not None else False,
-                            scene_sig,
-                        )
-
-                    pre_by_tid = {it["obj"].track_id: it for it in pre_items}
-                    # 캐시에 없는 물체 중 우선순위 순서대로 1개만 동기 IK를 계산해 실시간 지연을 막는다.
-                    uncached_tids: List[int] = []
-                    for cand_o in ordered_objs:
-                        c_cup = (pre_by_tid.get(cand_o.track_id) or {}).get("cup_obs")
-                        ck = _ik_cache_key(cand_o, c_cup)
-                        if (ik_cache is None or ck not in ik_cache) and cand_o.track_id not in uncached_tids:
-                            uncached_tids.append(cand_o.track_id)
-                            break
-                    if not uncached_tids:
-                        for item in pre_items:
-                            tid_i = item["obj"].track_id
-                            ck = _ik_cache_key(item["obj"], item["cup_obs"])
-                            if (ik_cache is None or ck not in ik_cache) and tid_i not in uncached_tids:
-                                uncached_tids.append(tid_i)
-                                break
-                    uncached_tid_set = set(uncached_tids)
+                    ik_worker: Optional[BackgroundIKWorker] = getattr(srv, "_ik_worker", None)
+                    if ik_worker is not None:
+                        pre_by_tid = {it["obj"].track_id: it for it in pre_items}
+                        ordered_items = [pre_by_tid[o.track_id] for o in ordered_objs if o.track_id in pre_by_tid]
+                        for it in pre_items:
+                            if it["obj"].track_id not in ordered_ids:
+                                ordered_items.append(it)
+                        ik_worker.submit(ordered_items, resolved_preview_objs, start_q, orch_settings)
 
                     objects_out: List[Dict[str, Any]] = []
                     for item in pre_items:
@@ -618,12 +592,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         pick_z_cm = round(float(spec.pad_z_cm), 2) if spec is not None else round(max(1.2, float(obj.height_cm) * 0.42), 2)
 
                         ik_cache_jaw_pts: Optional[List[List[float]]] = None
-                        ik_key = _ik_cache_key(obj, cup_obs)
                         if not width_ok:
                             ik_reason = f"폭 {obj.width_cm:.1f}cm > 열린 집게 {open_gap_cm:.1f}cm"
                         elif obj.material in orch_settings.materials:
-                            if ik_cache is not None and ik_key in ik_cache:
-                                cached_ik = ik_cache[ik_key]
+                            cached_ik = ik_worker.lookup(obj, cup_obs) if ik_worker is not None else None
+                            if cached_ik is not None:
                                 grasp_primitive = cached_ik["grasp_primitive"]
                                 gx, gy = cached_ik["gx"], cached_ik["gy"]
                                 rec_j5 = cached_ik["rec_j5"]
@@ -635,81 +608,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 ik_reason = cached_ik["ik_reason"]
                                 ik_preview_obj = cached_ik["ik_preview"]
                                 ik_cache_jaw_pts = cached_ik.get("jaw_pts_cm")
-                            elif obj.track_id in uncached_tid_set:
-                                try:
-                                    rim_hint = (getattr(batch, "rim_hints_cm", None) or {}).get(obj.track_id)
-                                    plan = plan_pick_with_fallback(
-                                        obj,
-                                        resolved_preview_objs,
-                                        start_q,
-                                        orch_settings,
-                                        allow_rim_pinch=True,
-                                        allow_reposition=True,
-                                        footprint_cm=footprint_cm,
-                                        rim_hint_xy_cm=rim_hint,
-                                        cup_obs=cup_obs,
-                                    )
-                                    grasp_sol = plan.grasp
-                                    grasp_primitive = plan.strategy_primitive
-                                    gx, gy = float(plan.grasp_tip_cm[0]), float(plan.grasp_tip_cm[1])
-                                    rec_j5 = float(grasp_sol.real_deg[4])
-                                    # 손끝 기준 z를 넣어 /api/twin/preview 및 3D 유령 팔과 정합시킨다.
-                                    pick_z_cm = round(float(grasp_sol.tip_cm[2]), 2)
-                                    proj_z = round(float(plan.grasp_pad_z_cm), 2)
-                                    ik_ok = True
-                                    ik_mode = grasp_sol.approach_class
-                                    shoulder_load = grasp_sol.shoulder_load
-                                    goal_q = list(grasp_sol.servo_deg)
-                                    jaw_world = DashboardVisionProjector.jaw_axis_world_cm(
-                                        grasp_sol,
-                                        (gx, gy, DashboardVisionProjector.jaw_yaw_deg(gx, gy, rec_j5), proj_z),
-                                        open_deg=orch_settings.open_deg,
-                                        half_span_cm=JAW_HALF_SPAN_PREVIEW_CM,
-                                    )
-                                    ik_cache_jaw_pts = [[round(float(v), 3) for v in row] for row in jaw_world]
-                                    path_cm: List[List[float]] = []
-                                    for alpha in np.linspace(0.0, 1.0, 25):
-                                        q_interp = [s_v + float(alpha) * (g_v - s_v) for s_v, g_v in zip(start_q, goal_q)]
-                                        tip_m, _, _ = tip_state(servo_to_real(q_interp))
-                                        path_cm.append([round(float(v) * 100.0, 2) for v in tip_m])
-                                    ik_preview_obj = {
-                                        "path_ok": True,
-                                        "profile": plan.profile or grasp_sol.profile,
-                                        "approach_class": grasp_sol.approach_class,
-                                        "tilt_from_vertical_deg": grasp_sol.tilt_from_vertical_deg,
-                                        "shoulder_load": grasp_sol.shoulder_load,
-                                        "body_low_cm": grasp_sol.body_low_cm,
-                                        "pad_low_cm": grasp_sol.pad_low_cm,
-                                        "tip_cm": list(grasp_sol.tip_cm),
-                                        "servo_deg": goal_q,
-                                        "geometry": compute_robot_geometry(goal_q),
-                                        "path_cm": path_cm,
-                                    }
-                                except (PlanError, RepositionRequired) as plan_exc:
-                                    ik_ok = False
-                                    ik_reason = str(plan_exc)
-                                    ik_preview_obj = {"path_ok": False, "reason": ik_reason}
-                                if ik_cache is not None:
-                                    if len(ik_cache) >= 64:
-                                        ik_cache.pop(next(iter(ik_cache)))
-                                    ik_cache[ik_key] = {
-                                        "grasp_primitive": grasp_primitive,
-                                        "gx": gx,
-                                        "gy": gy,
-                                        "rec_j5": rec_j5,
-                                        "pick_z_cm": pick_z_cm,
-                                        "proj_z": proj_z,
-                                        "ik_ok": ik_ok,
-                                        "ik_mode": ik_mode,
-                                        "shoulder_load": shoulder_load,
-                                        "ik_reason": ik_reason,
-                                        "ik_preview": ik_preview_obj,
-                                        "jaw_pts_cm": ik_cache_jaw_pts,
-                                    }
                             else:
                                 ik_ok = False
                                 ik_mode = "fast_preview"
-                                ik_reason = "대기 중 (IK 순차 계산)"
+                                ik_reason = "IK 백그라운드 계산 중"
                                 ik_preview_obj = None
 
                         grasp_pt_px = srv._detector.robot_to_pixel_3d(
@@ -1094,6 +996,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             srv.proposal_backend = "yolo_clip" if srv.vision_mode == "task2_yolo_clip" else "yolo"
             srv._vision_cache = None
             srv._vision_ts = 0.0
+            if getattr(srv, "_ik_worker", None) is not None:
+                srv._ik_worker.clear()
         self._send_json(
             {
                 "ok": True,

@@ -185,6 +185,52 @@ class TestDashboard(unittest.TestCase):
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         self.assertIn('<option value="conservative" selected>', html)
 
+    def test_background_ik_worker_nonblocking_and_jitter_tolerant(self) -> None:
+        import time
+        from types import SimpleNamespace
+        from dofbot_hybrid.dashboard.ik_worker import BackgroundIKWorker
+        from dofbot_hybrid.grasp_strategy import GraspTargetSpec
+        from dofbot_hybrid.kinematics import solve_continuous_pitch
+        from dofbot_hybrid.orchestrator import load_orchestrator_settings
+        from dofbot_hybrid.vision_bridge import DetectedObject
+
+        settings = load_orchestrator_settings()
+        sol = solve_continuous_pitch(0.0, 18.0, 2.0, profile="conservative", j5_deg=90.0, gripper_deg=40.0)
+        self.assertIsNotNone(sol)
+        calls: list[int] = []
+
+        def fake_planner(obj, scene, start_q, orch_settings, **_kw):
+            calls.append(obj.track_id)
+            return SimpleNamespace(
+                grasp=sol,
+                strategy_primitive="center_enclose",
+                grasp_tip_cm=(obj.x_cm, obj.y_cm, float(sol.tip_cm[2])),
+                grasp_pad_z_cm=2.0,
+                profile="conservative",
+            )
+
+        worker = BackgroundIKWorker(auto_start=True, planner_fn=fake_planner)
+        try:
+            obj = DetectedObject(1, "plastic", 0.95, 0.0, 18.0, 4.0, 4.5, 8.4, "yolo", posture="standing", grasp_yaw_deg=90.0)
+            spec = GraspTargetSpec("center_enclose", (0.0, 18.0), 6.8, 3.0, 90.0, (90.0,), 90.0, "test")
+            worker.submit([{"obj": obj, "spec": spec, "cup_obs": None}], [obj], settings.park_pose_deg, settings)
+            deadline = time.monotonic() + 2.0
+            hit = None
+            while time.monotonic() < deadline and hit is None:
+                hit = worker.lookup(obj, None)
+                time.sleep(0.02)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertTrue(hit["ik_ok"])
+            self.assertEqual(len(calls), 1)
+            # 0.3cm·4° 미세 지터는 동일 캐시 키/스팟으로 즉시 히트해야 한다
+            jitter_obj = DetectedObject(2, "plastic", 0.94, 0.25, 18.2, 4.1, 4.4, 8.4, "yolo", posture="standing", grasp_yaw_deg=94.0)
+            self.assertIsNotNone(worker.lookup(jitter_obj, None))
+            worker.clear()
+            self.assertIsNone(worker.lookup(obj, None))
+        finally:
+            worker.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
