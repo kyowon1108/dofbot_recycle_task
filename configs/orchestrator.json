@@ -132,7 +132,12 @@
       "pad_z": ["abs", 1.50],
       "close_width_cm": null,
       "close_width_cap_cm": 3.2,
-      "basis": "구긴 종이 공은 폭 한계 검사 유지 후 말랑한 특성을 감안해 pad_z=1.50cm(비스듬히 바닥 근처 파지)와 닫힘 폭 상한 3.2cm(약 136°)로 단단히 압축 파지"
+      "basis": "구긴 종이 공은 폭 한계 검사 유지 후 말랑한 특성을 감안해 pad_z=1.50cm(비스듬히 바닥 근처 파지)와 닫힘 폭 상한 3.2cm(약 136°)로 단단히 압축 파지",
+      "standing_top_clear": {
+        "height_margin_cm": 0.1,
+        "palm_clear_cm": 0.45,
+        "basis": "2026-12-10 Task1 서 있는 보라 종이팩(높이 12cm, configs/task_spec.json task1_known_objects.paper_pack): 자세 standing일 때만 적용. 값은 materials.plastic.standing_top_clear(야쿠르트 실기 검증)와 같게 두어 손바닥이 팩 윗면에 닿아 넘어뜨리지 않도록 패드를 올린다. 종이공(mound)·누운 팩에는 적용되지 않는다."
+      }
     },
     "vinyl": {
       "pad_z": ["abs", 1.50],

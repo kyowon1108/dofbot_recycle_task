@@ -9,6 +9,7 @@ from .ghost_filter import GhostFilterConfig, ProposalGhostFilter, RunStateTrustP
 from .nadir_geometry import NADIR_H, NADIR_W, VirtualNadirProjector
 from .object_splitter import LatentSplitVerifier, SplitterConfig, TouchingObjectSplitter, VinylProposalMerger
 from .open_world_engine import OpenWorldTabletopBackend, Proposal, YoloV10Backend
+from .yolo_clip_backend import YoloClipConfig, YoloClipSceneDetector, load_yolo_clip_config
 
 __all__ = [
     "PROPOSAL_BACKENDS",
@@ -17,6 +18,9 @@ __all__ = [
     "YoloSceneDetector",
     "OpenWorldSceneDetector",
     "HybridSceneDetector",
+    "YoloClipSceneDetector",
+    "YoloClipConfig",
+    "load_yolo_clip_config",
     "DetectorFactory",
     "OpenWorldTabletopBackend",
     "YoloV10Backend",

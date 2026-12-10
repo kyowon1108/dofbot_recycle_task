@@ -1,4 +1,6 @@
 {
+  "yolo_weights": "models/yolo/seg26m_v12_task1_best.pt",
+  "_yolo_weights_basis": "2026-12-10 Task1 신규 2종(보라 종이팩=paper, 초코파이=vinyl) 보강 v12(v11에서 T4 20epoch 미세조정, freeze 10, 탑뷰 52장 x4 + 오려붙이기 240장). 신규 미학습 8장(experiments/20261210_yolo_new_objects/eval_cmp_v10_v11_v12.json, 라벨 오류 3건 육안 확인 후): 종이팩 8/8 평균 0.96·최저 0.94, 초코파이 8/8(v10은 0/8 재질 오답), 기존 3종 전부 정답. 검증 27장 seg mAP50-95 v10 0.774 / v11 0.904 / v12 0.911. 롤백: models/yolo/seg26m_v10_best.pt",
   "proposal_backend": "hybrid",
   "vlm_yolo_conf_threshold": 0.55,
   "vlm_model_directory": "qwen2.5-vl-3b-instruct",
@@ -59,7 +61,8 @@
   },
   "latent": {
     "mode": "shadow",
-    "model_dir": "models/latent_distill_v3_t4_korean",
+    "model_dir": "models/latent_distill_v31_task1",
+    "_promoted_v31_basis": "2026-12-10 v3.1 승격(experiments/20261210_latent_v31/REPORT.md): v3에 Task1 신규 2종 크롭 추가 재학습(A100) + 공구 방향 투영 보정. Mahalanobis 문턱 -11.44755 등 v3 값 그대로 사용. 신규 미학습 8장 OOD 거절 종이팩 7→3, 초코파이 4→0. real_33 33/33, sheet_fp_267 267/267, tools_r8 48/48 유지(공구 48은 보정에도 사용해 독립 검증 미확인). 롤백: model_dir=models/latent_distill_v3_t4_korean",
     "ood_gate_mode": "mahalanobis",
     "ood_maha_threshold": -11.44755,
     "ood_softmax_threshold": 0.3786,
@@ -67,6 +70,148 @@
     "_promoted_v3_basis": "2026-12-09 v3 승격(experiments/20261209_t4_korean_trash/CLAUDE_FINAL_REPORT.md): Colab T4(FP16 AMP) DINOv2 ViT-B/14(MoGe-2) LoRA last2, 재질 4 + 자세 6(flat_pouch 추가) + 높이 회귀 헤드, 한국형 번들 8088(AI-Hub 140_val·71362·71385 + real_raw 12-09 + 매트 합성 + gpt-4.1-mini 교사 494건). OOD: 도메인 ID 585 + 12-09 실기 233크롭 그룹 5-fold OOF Mahalanobis 5% 분위수 -11.44755(softmax 0.3786, energy 2.59998은 energy/hybrid 모드 전용). 같은 mahalanobis 게이트 v2→v3: real_33 100→100%, real_33_rot8 재질 100→100%·오거절 5.68→3.41%, lying_cup_78 100→100%, nine_9 100→100%(오거절 11.1→0%), sheet_fp_267 차단 100→100%, tools_r8 차단 100→100%(AUROC 0.9897→0.9894, FPR95 0), 실기 38에피소드 목표 재질 34/34 유지, M4 Pro MPS 33.2→32.3ms. 홀드아웃(20261209_144624 첫 판) 초코파이 3/3 vinyl·flat_pouch·1.99~2.26cm. 롤백: model_dir='models/latent_distill_v2_vitb14_lora', ood_maha_threshold=-10.37719, ood_softmax_threshold=0.44351, ood_energy_threshold=1.47321.",
     "_promoted_v2_basis": "2026-12-09 P1 파레토 1위 dinov2_vitb14__lora_last2 + 완전 이차형식 Mahalanobis 5-fold OOF 재보정 승격. M4 Pro MPS 31.3ms, real_33 100%, real_33_rot8 100%(오거절 9.47%), lying_cup_78 100%, nine_9 100%, sheet_fp_267 100%, tools_r8_block 100%(maha AUROC 0.9897, FPR95 0.0%). 롤백: model_dir='models/latent_distill', ood_gate_mode='energy' 또는 git checkout main. 근거: experiments/20261208_colab_a100/outputs_v2/p1_pareto_summary.json, recalibration_summary.json. 2026-12-09 추가 전환: ood_gate_mode를 softmax_maha→mahalanobis로 전환 (r33_rot8 오거절 6.64%→2.73%, sheet_fp_rot8 bg_fp_rate=1.0, tools_rot8 OOD 100% 유지, 파란 색종이 위 paper softmax=0.413 오거절 해소).",
     "_basis": "2026-12-08 잠재 분류기 연결(scripts/run_real_round.py --latent, dashboard/server.py 공용 팩토리 build_latent_classifier). mode: off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙. 기본 shadow 근거: .omc/handoffs/solutions-merged-20261208.md 3절 채택안(실기 2판 shadow 로그 확인 후 assist). OOD 정책 is_ood = pred_other OR energy_target < ood_energy_threshold, kNN은 정보용(회전만으로 아는 물체 kNN 0.71~0.73). ood_energy_threshold 1.47321: experiments/20261208_latent_distill/recalibrate_ood.py 실측(recalibrate_ood_result.json) — 번들 도메인 3재질 585크롭 x 회전·반전 8종 LOEO 오거절 ≤2% 동작점(93/4680=1.99%). 같은 조건 기존 thr95_energy 1.95131(ood_stats.npz)은 10.8%, 기존 에너지 AND kNN은 27.3%. 빈 색종이 오검출 2136/2136 차단 유지, 공구 6개 x8 차단은 47/48→12/48로 감소(위험). null이면 ood_stats.npz thr95_energy. is_bg_fp는 이 값과 무관(thr95_energy 기준 유지)."
+  },
+  "siglip2_judge": {
+    "enabled": false,
+    "model": "siglip2",
+    "_basis": "2026-12-10 오프라인 비교 평가(experiments/20261210_clip_offline_eval/REPORT.md, results_clip_offline.json) 실측 기반 모델 선택형 2단계 MaterialJudge 경량 캐스케이드(Test2 전용, latent v3 is_ood & ~is_bg_fp 승격 크롭만 전달). 기본 enabled=false로 Task1 동작 100% 불변 유지. `model` 키로 `models`의 프리셋(`siglip2` | `openai_clip`) 또는 `model_name:pretrained` 문자열을 선택한다. 각 모델의 tau_lse·tau_reject·tau_accept는 평가 셋과 에피소드·해시가 완전 분리된 stage calibration(438장: ID 330 + other 108)에서만 선정했다. 가중치는 models/hf_cache 오프라인 전용.",
+    "models": {
+      "siglip2": {
+        "model_name": "ViT-B-16-SigLIP2-256",
+        "pretrained": "webli",
+        "tau_lse": 0.1,
+        "tau_reject": 0.468591,
+        "tau_accept": 0.572969,
+        "min_material_margin": 0.0,
+        "_basis": "1순위 모델. stage calibration dev AUROC 0.8587(tau_lse=0.1), tau_reject=0.468591(dev ID 5% 분위수 thr_tpr95), tau_accept=0.572969(dev ID 20% 분위수). Mode C 단일 문턱 5개 합격선 전부 통과: real_33 33/33(plastic 16/16), tools 48/48, sheet_fp 267/267, novel_3mat 73/82(CLIP)·75/82(v3), novel_other 37/37, M4 Pro MPS 단건 지연 중앙값 18.47~19.41ms."
+      },
+      "openai_clip": {
+        "model_name": "ViT-B-16",
+        "pretrained": "openai",
+        "tau_lse": 0.05,
+        "tau_reject": 0.522877,
+        "tau_accept": 0.735048,
+        "min_material_margin": 0.0,
+        "_basis": "대조·선택형 OpenAI CLIP. stage calibration dev AUROC 0.7971(tau_lse=0.05), tau_reject=0.522877(dev ID 5% 분위수 thr_tpr95), tau_accept=0.735048(dev ID 20% 분위수). Mode C 단일 문턱 5개 합격선 통과: real_33 33/33(plastic 16/16), tools 47/48, sheet_fp 267/267, novel_3mat 70/82(CLIP)·76/82(v3), novel_other 37/37, M4 Pro MPS 단건 지연 중앙값 17.82ms."
+      }
+    },
+    "hf_cache_dir": "models/hf_cache",
+    "offline_only": true,
+    "device": "mps",
+    "input_size": 256,
+    "pad_val": 114,
+    "fallback_backend": "qwen3_mlx_8b",
+    "prompt_templates": [
+      "a top-down photo of {}",
+      "a close-up photo of {} on a dark workbench",
+      "an overhead camera image of {}",
+      "{}"
+    ],
+    "id_buckets": {
+      "paper_sheet": "paper",
+      "paper_carton": "paper",
+      "cardboard": "paper",
+      "plastic_bag": "vinyl",
+      "foil_wrapper": "vinyl",
+      "pet_bottle": "plastic",
+      "plastic_cup": "plastic",
+      "rigid_container": "plastic"
+    },
+    "id_bucket_phrases": {
+      "paper_sheet": [
+        "loose waste paper or paper tissue (not a colored placement square)",
+        "crumpled white waste paper ball or tissue paper",
+        "folded scrap paper or paper napkin"
+      ],
+      "paper_carton": [
+        "paper beverage or milk carton",
+        "milk carton or juice paper box packaging",
+        "coated paper beverage carton"
+      ],
+      "cardboard": [
+        "discarded cardboard or folding paper box",
+        "corrugated cardboard box or brown paper box",
+        "folded paper box or paper packaging"
+      ],
+      "plastic_bag": [
+        "thin flexible plastic bag or clear film",
+        "translucent thin vinyl shopping bag or plastic film",
+        "crumpled clear plastic wrap or flexible plastic pouch"
+      ],
+      "foil_wrapper": [
+        "flexible snack or food wrapper including metallized film",
+        "shiny metallic snack wrapper or chocolate pie pouch",
+        "flexible aluminum foil snack bag or candy wrapper"
+      ],
+      "pet_bottle": [
+        "rigid plastic beverage bottle, with or without cap",
+        "clear or colored rigid PET plastic bottle or yogurt drink bottle",
+        "small molded plastic drink bottle"
+      ],
+      "plastic_cup": [
+        "disposable molded plastic cup or yogurt cup, upright or sideways",
+        "disposable plastic yogurt cup or beverage cup",
+        "rigid plastic cup lying on its side or upright"
+      ],
+      "rigid_container": [
+        "other rigid molded plastic waste container or packaging",
+        "hard molded plastic food container, lid, or bottle cap",
+        "rigid solid plastic packaging or tub"
+      ]
+    },
+    "ood_bucket_phrases": {
+      "metal_tool": [
+        "hand tool or hardware: scissors, screwdriver, pliers, cutter, bolt",
+        "metal scissors, screwdriver, pliers, box cutter, or wrench",
+        "steel hand tool or metal hardware"
+      ],
+      "stationery": [
+        "pen, marker, eraser or similar reusable stationery",
+        "ballpoint pen, marker pen, pencil, eraser, or ruler",
+        "office stationery item"
+      ],
+      "tape_or_cable": [
+        "tape roll, cable, cable tie or cord",
+        "roll of adhesive tape, masking tape, or duct tape",
+        "electrical wire, USB cable, or power cord"
+      ],
+      "wood_ceramic_glass": [
+        "wood, ceramic or glass object",
+        "wooden object, ceramic mug, porcelain bowl, or glass bottle",
+        "glass jar or ceramic tableware"
+      ],
+      "electronics": [
+        "battery, electronic component or device",
+        "electronic device, battery, circuit board, or computer mouse",
+        "metal aluminum beverage can or tin can"
+      ],
+      "empty_background": [
+        "no target object, bare mat or flat colored placement square",
+        "empty black mat with a flat colored square paper marker",
+        "bare dark table surface with no trash object"
+      ]
+    },
+    "explicit_other_buckets": [
+      "metal_tool",
+      "stationery",
+      "tape_or_cable",
+      "wood_ceramic_glass",
+      "electronics",
+      "empty_background"
+    ]
+  },
+  "yolo_clip_fastpath": {
+    "enabled": false,
+    "_basis": "2026-12-10 Test2 경량 빠른 경로(experiments/20261210_test2_fastpath/REPORT.md): YOLO v12 1차 검출 + YOLOE-26m-pf 잔여 미지 물체 제안만 수행(MoGe-2·SAM2.1·SelfCalDINO 미로드·미실행) + 1차 YOLO 겹침 사전 제거(pre-dedup)로 중복 latent 추론 제거. 기본 enabled=false 및 proposal_backend=hybrid 유지로 Task1 기본 동작 100% 불변. 실기 사용: --proposal-backend yolo_clip --test2 --test2-siglip2.",
+    "primary_conf_min": 0.55,
+    "residual_overlap_max": 0.30,
+    "yoloe_conf": 0.08,
+    "yoloe_iou": 0.55,
+    "yoloe_imgsz": 640,
+    "min_area_nadir_px": 200,
+    "max_area_nadir_px": 26000,
+    "unocc_sheet_iou_max": 0.62,
+    "dedup_iou_max": 0.50
   },
   "open_world_perception": {
     "_basis": "2026-12-09 experiments/20261209_perception_drop_fix 실측(raw rest 31장 fast/full 264행, live_touching_vinyl_paper_raw, 211 raw 프레임 팔 오버레이). nadir 1px≈0.0743cm(z=0).",

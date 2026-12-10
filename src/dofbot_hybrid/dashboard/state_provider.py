@@ -22,7 +22,7 @@ from urllib.request import ProxyHandler, build_opener
 
 _NO_PROXY_OPENER = build_opener(ProxyHandler({}))
 
-from ..config import PACKAGE_ROOT, get_arm_profile, load_sheets_5cm, load_task_spec
+from ..config import PACKAGE_ROOT, default_yolo_weights, get_arm_profile, load_sheets_5cm, load_task_spec
 from ..kinematics import arm_points, servo_to_real, shoulder_load, tip_state
 
 _KNOWN_DOFBOT_SESSIONS = frozenset(
@@ -288,7 +288,7 @@ def scan_assets() -> Dict[str, Any]:
     models_root = PACKAGE_ROOT / "models"
     datasets_root = PACKAGE_ROOT / "datasets"
 
-    yolo_path = models_root / "yolo" / "seg26m_v10_best.pt"
+    yolo_path = default_yolo_weights()  # configs/vision.json yolo_weights(실기 기본 가중치)
     smolvla_weights = models_root / "smolvla_base" / "model.safetensors"
     ckpt_dir = models_root / "checkpoints"
     ckpts = [d.name for d in sorted(ckpt_dir.iterdir()) if d.is_dir() and not d.name.startswith("._")] if ckpt_dir.is_dir() else []
@@ -304,6 +304,7 @@ def scan_assets() -> Dict[str, Any]:
     )
 
     return {
+        "yolo_weights": yolo_path.name,
         "yolo_v10_ready": yolo_path.is_file(),
         "yolo_v10_mb": round(yolo_path.stat().st_size / (1024 ** 2), 1) if yolo_path.is_file() else 0.0,
         "smolvla_base_ready": smolvla_weights.is_file(),

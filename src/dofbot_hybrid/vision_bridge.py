@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, List, Literal, Optional
 
-from .config import MODELS_DIR, load_json_config, load_task_spec
+from .config import MODELS_DIR, default_yolo_weights, load_json_config, load_task_spec
 from .material_classifier import (
     MATERIAL_LABEL_PROMPT,
     CropImage as CropImage,
@@ -49,6 +49,7 @@ class DetectedObject:
     source: str  # "yolo_v10" | "local_vlm" | "remote_vlm"
     posture: str = "unknown"  # "standing" | "lying" | "inverted" | "mound" | "flat" | "flat_pouch"(넓은 납작 봉지) | "unknown"
     grasp_yaw_deg: float = 0.0
+    known_object: str = ""  # Task1 규격으로 확인한 신규 물체 이름(configs/task_spec.json task1_known_objects), 없으면 ""
 
 
 class SmolVLM2Classifier(LocalVLMClassifier):
@@ -137,7 +138,7 @@ class VisionBridge:
         vlm_policy: VLMPolicy | None = None,
         vlm_backend: str | None = None,
     ):
-        self.yolo_weights = Path(yolo_weights or (MODELS_DIR / "yolo" / "seg26m_v10_best.pt"))
+        self.yolo_weights = Path(yolo_weights or default_yolo_weights())
         self.vlm_classifier: Optional[MaterialJudge] = vlm_classifier
         if vlm_conf_threshold is None:
             vlm_conf_threshold = float(load_json_config("vision.json")["vlm_yolo_conf_threshold"])
@@ -185,7 +186,7 @@ class VisionBridge:
         """YOLO v10 가중치를 지연 로드한다."""
         if self._model is None:
             if not self.yolo_weights.is_file():
-                raise FileNotFoundError(f"YOLO v10 모델 없음: {self.yolo_weights}")
+                raise FileNotFoundError(f"YOLO 모델 없음: {self.yolo_weights}")
             from ultralytics import YOLO
 
             self._model = YOLO(str(self.yolo_weights))

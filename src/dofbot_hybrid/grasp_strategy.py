@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from .config import get_arm_profile, load_json_config
+from .config import get_arm_profile, load_json_config, load_task_spec
 from .kinematics import OFFSETS_DEG, base_angle, body_pts_m, pad_mid_offset_cm, tcp_of
 from .live_detector import CupObservation, analyze_cup_observation
 from .placement import gripper_open_deg
@@ -1119,8 +1119,14 @@ def select_grasp_strategy(
     edge_cfg = dict(
         edge_pinch_cfg if edge_pinch_cfg is not None else (load_json_config("orchestrator.json").get("flat_pouch_edge_pinch") or {})
     )
+    # Task1 규격 물체가 중앙 파지 지정(`task_spec.json task1_known_objects.<이름>.grasp == "center"`)이면 모서리 집기를 건너뛴다.
+    known_name = str(getattr(obj, "known_object", "") or "")
+    known_center = bool(known_name) and (
+        ((load_task_spec().get("task1_known_objects") or {}).get(known_name) or {}).get("grasp") == "center"
+    )
     if (
         edge_cfg.get("enabled", False)
+        and not known_center
         and "edge_pinch" not in excluded
         and str(getattr(obj, "posture", "")) == "flat_pouch"
         and str(obj.material).lower().strip() in tuple(edge_cfg.get("materials") or ())

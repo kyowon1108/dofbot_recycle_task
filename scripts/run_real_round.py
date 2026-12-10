@@ -429,6 +429,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--test2-policy", choices=TEST2_POLICIES, default=None,
                     help="--test2와 함께만 쓴다. assist(기본)=위 규칙, force=예전 강제 재판정(모든 물체를 VLM에 다시 묻고 "
                          "VLM 답을 따름, VLM 보류면 YOLO 라벨 유지). 실측상 force는 손해(실기 33크롭 YOLO 32/33 vs VLM 14/33)")
+    ap.add_argument("--test2-siglip2", action="store_true",
+                    help="--test2와 함께만 쓴다. 2단계 재질 판정 입구에 SigLIP2 NegLabel 2단 캐스케이드(siglip2_cascade)를 연결한다")
     ap.add_argument("--stage-policy", default="off", choices=("off", "risk", "keep"),
                     help="복귀/대이동 버벅임 해소를 위한 Pi /speed_config stage_policy")
     ap.add_argument("--allow-rim-pinch", action=argparse.BooleanOptionalAction, default=True,
@@ -499,6 +501,8 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ap.error(f"--max-picks는 1 이상이어야 합니다: {args.max_picks}")
     if args.test2_policy is not None and not args.test2:
         ap.error("--test2-policy는 --test2와 함께 써야 합니다")
+    if args.test2_siglip2 and not args.test2:
+        ap.error("--test2-siglip2는 --test2와 함께 써야 합니다")
     if args.test2 and args.test2_policy is None:
         args.test2_policy = TEST2_POLICIES[0]
     vision_cfg = load_json_config("vision.json")
@@ -514,7 +518,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def _effective_latent_mode(args: argparse.Namespace) -> str:
-    if (args.proposal_backend in ("open_world", "hybrid") and args.latent == "shadow"
+    if (args.proposal_backend in ("open_world", "hybrid", "yolo_clip") and args.latent == "shadow"
             and not args.latent_explicit and not args.respect_vision_latent):
         return "assist"
     return args.latent
@@ -1008,12 +1012,18 @@ def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBri
 
     생성 백엔드는 `configs/vision.json`의 `vlm_backend`(qwen25_3b|qwen3_mlx_8b)를 `build_vlm_classifier`가 고른다.
     """
+    vision_cfg = load_json_config("vision.json")
+    use_siglip2 = bool(args.test2) and (
+        bool(getattr(args, "test2_siglip2", False))
+        or bool((vision_cfg.get("siglip2_judge") or {}).get("enabled", False))
+    )
     bridge = VisionBridge(
         vlm_conf_threshold=TEST2_FORCE_VLM_THRESHOLD if _test2_force(args) else None,
         vlm_policy=args.object_card,
+        vlm_backend="siglip2_cascade" if use_siglip2 else None,
     )
     # 상태 판정기(3B)와 가중치 공유는 재질 백엔드도 3B일 때만 한다. 8B는 별도 MLX 작업자 프로세스라 공유할 것이 없다.
-    shares_3b = load_json_config("vision.json")["vlm_backend"] == "qwen25_3b"
+    shares_3b = (not use_siglip2) and vision_cfg["vlm_backend"] == "qwen25_3b"
     if qwen_judge is not None and shares_3b and (args.test2 or bridge.vlm_classifier is not None):
         if bridge.vlm_classifier is None:
             bridge.vlm_classifier = QwenMaterialClassifier(qwen_judge.model_path)
@@ -1110,14 +1120,14 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
             qwen_judge = get_state_judge(DEFAULT_MODEL_DIR)
             qwen_judge.load()
 
-    uses_vlm = args.enable_active_peek or args.object_card is not None or args.test2 or args.proposal_backend in ("open_world", "hybrid")
+    uses_vlm = args.enable_active_peek or args.object_card is not None or args.test2 or args.proposal_backend in ("open_world", "hybrid", "yolo_clip")
     bridge = _build_bridge(args, qwen_judge)
     vlm_backend = None
     if uses_vlm:
         # 팔을 움직이기 전에 Qwen 콜드 로드(약 3.6s)와 가중치·MPS 오류를 드러낸다.
         t_load = time.perf_counter()
         bridge.ensure_vlm_classifier().load()  # type: ignore[attr-defined]
-        vlm_backend = load_json_config("vision.json")["vlm_backend"]
+        vlm_backend = bridge.vlm_backend or load_json_config("vision.json")["vlm_backend"]
         print(json.dumps({"vlm_policy": bridge.vlm_policy,
                           "vlm_backend": vlm_backend,
                           "vlm_preload_ms": round((time.perf_counter() - t_load) * 1000, 1)},
@@ -1168,7 +1178,7 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
         state_judge=_build_qwen_sheet_filter(),
         fast_only=bool(args.open_world_fast),
     )
-    if args.proposal_backend in ("open_world", "hybrid"):
+    if args.proposal_backend in ("open_world", "hybrid", "yolo_clip"):
         print(
             json.dumps(
                 {

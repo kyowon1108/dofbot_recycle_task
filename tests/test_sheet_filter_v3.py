@@ -16,6 +16,7 @@ os.environ.setdefault("YOLO_OFFLINE", "1")
 import cv2
 import numpy as np
 
+from dofbot_hybrid.config import FALLBACK_YOLO_WEIGHTS, PACKAGE_ROOT
 from dofbot_hybrid.live_detector import CupObservation, LiveRibbonDetector
 from dofbot_hybrid.vision_bridge import DetectedObject
 
@@ -47,7 +48,9 @@ class TestSceneFixture1516(unittest.TestCase):
     def setUpClass(cls):
         cls.img = cv2.imread(str(FIXTURE))
         assert cls.img is not None, FIXTURE
-        cls.det = LiveRibbonDetector()
+        # 색종이 필터(R1·R2)가 실제로 걸러내는지 보는 고정 회귀라, 빈 색종이를 원시 검출하던 v10 가중치로 고정한다.
+        # 기본 가중치(v12)는 원시 단계에서 이미 빈 색종이를 잡지 않으므로 아래 TestSceneFixture1516DefaultWeights에서 따로 본다.
+        cls.det = LiveRibbonDetector(model_path=PACKAGE_ROOT / FALLBACK_YOLO_WEIGHTS)
         cls.batch = cls.det.detect_frame(cls.img, occupied_sheets=set(), use_state_judge=False)
 
     def test_five_real_objects_and_no_empty_sheet_hits(self):
@@ -84,6 +87,19 @@ class TestSceneFixture1516(unittest.TestCase):
         self.assertGreaterEqual(obs.bottom_width_cm, 3.5)
         self.assertLessEqual(obs.taper_asym_cm, 3.0)
 
+
+
+class TestSceneFixture1516DefaultWeights(unittest.TestCase):
+    """기본 가중치(configs/vision.json yolo_weights)로도 실물 5개, 빈 초록·주황 색종이 검출 0개를 유지한다."""
+
+    def test_default_weights_keep_five_objects_and_no_empty_sheet_hits(self):
+        img = cv2.imread(str(FIXTURE))
+        det = LiveRibbonDetector()
+        objs = det.detect_frame(img, occupied_sheets=set(), use_state_judge=False).objects
+        self.assertEqual(len(objs), 5, [(o.material, o.x_cm, o.y_cm) for o in objs])
+        for mat in ("vinyl", "plastic"):
+            sx, sy = det.sheets[mat]["center_cm"]
+            self.assertEqual([o for o in objs if math.hypot(o.x_cm - sx, o.y_cm - sy) <= 2.5], [], f"빈 {mat} 색종이 오검출")
 
 class TestSheetFpThreeRules(unittest.TestCase):
     """합성 다각형으로 R0/R1/R2 경계를 본다."""

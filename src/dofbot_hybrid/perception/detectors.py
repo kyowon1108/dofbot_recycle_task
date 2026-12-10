@@ -584,6 +584,24 @@ class DetectorFactory:
             yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)
             return YoloSceneDetector(yolo_det)
 
+        if resolved == "yolo_clip":
+            from .yolo_clip_backend import YoloClipSceneDetector, load_yolo_clip_config
+
+            l_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_classifier, latent_mode)
+            yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)
+            yolo_scene = YoloSceneDetector(yolo_det)
+            vision_cfg = load_json_config("vision.json")
+            escalation = dict(vision_cfg.get("latent_vlm_escalation") or {})
+            escalation.setdefault("plastic_enabled", True)
+            return YoloClipSceneDetector(
+                yolo_scene,
+                config=load_yolo_clip_config(vision_cfg),
+                latent_classifier=latent_classifier,
+                latent_mode=latent_mode,
+                vlm_conf_threshold=float(vision_cfg.get("vlm_yolo_conf_threshold", 0.55)),
+                latent_escalation=escalation,
+            )
+
         if resolved == "hybrid":
             l_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_classifier, latent_mode)
             yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)

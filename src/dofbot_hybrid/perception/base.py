@@ -10,8 +10,8 @@ import numpy as np
 
 from ..live_detector import DetectionBatch, LiveRibbonDetector
 
-ProposalBackendType = Literal["open_world", "yolo", "hybrid"]
-PROPOSAL_BACKENDS: Final[Tuple[str, ...]] = ("open_world", "yolo", "hybrid")
+ProposalBackendType = Literal["open_world", "yolo", "hybrid", "yolo_clip"]
+PROPOSAL_BACKENDS: Final[Tuple[str, ...]] = ("open_world", "yolo", "hybrid", "yolo_clip")
 
 
 class SceneDetector(ABC):

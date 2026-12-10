@@ -1,6 +1,6 @@
 """리본 카메라 라이브 프레임 + YOLO v10 + 12-07 보정 기반 3D 좌표 검출기.
 
-Pi 카메라(5558)에서 프레임을 받아 `seg26m_v10_best.pt` 로 물체 마스크·바운딩박스를 추론하고,
+Pi 카메라(5558)에서 프레임을 받아 `configs/vision.json` `yolo_weights`(기본 v12, 없으면 v10) 로 물체 마스크·바운딩박스를 추론하고,
 `configs/calib/ribbon_pose_current.json` 어안 외부 보정으로 로봇 평면 좌표(cm)와 크기를 계산해
 `OracleOrchestrator` 가 바로 소비할 수 있는 `DetectedObject` 목록을 생성한다.
 """
@@ -20,7 +20,7 @@ from urllib.request import ProxyHandler, build_opener
 import cv2
 import numpy as np
 
-from .config import PACKAGE_ROOT, load_ribbon_pose, load_sheets_5cm, load_task_spec
+from .config import PACKAGE_ROOT, default_yolo_weights, load_ribbon_pose, load_sheets_5cm, load_task_spec
 from .depth_height import correct_box_sidewall_geometry, fuse_cylinder_posture_log_odds, fuse_height_cm
 from .latent_fusion import fuse_latent_flat_height
 from .vision_bridge import DetectedObject
@@ -190,6 +190,89 @@ def apply_gray_world_wb(
         out[fg] = corrected[fg]
         return out
     return corrected
+
+
+def _mask_hue_fraction(frame_bgr: np.ndarray, poly_px: np.ndarray, lo: int, hi: int) -> float:
+    """다각형 마스크 안에서 색상(H, OpenCV 0~179)이 [lo, hi]인 유채색 화소 비율. lo > hi면 0을 지나는 구간(빨강)."""
+    h_img, w_img = frame_bgr.shape[:2]
+    mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.asarray(poly_px, dtype=np.int32).reshape(-1, 2)], 1)
+    n = int(mask.sum())
+    if n <= 0:
+        return 0.0
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    sel = (mask > 0) & (hsv[..., 1] > 60) & (hsv[..., 2] > 50)
+    hue = hsv[..., 0][sel]
+    hit = ((hue >= lo) & (hue <= hi)) if lo <= hi else ((hue >= lo) | (hue <= hi))
+    return float(hit.sum()) / float(n)
+
+
+def task1_known_object_override(
+    frame_bgr: np.ndarray,
+    poly_px: np.ndarray,
+    material: str,
+    width_cm: float,
+    length_cm: float,
+    known_cfg: Mapping[str, Any],
+) -> Optional[Tuple[str, str, float, float]]:
+    """Task1 신규 물체(`configs/task_spec.json` `task1_known_objects`)를 마스크 색으로 찾아 규격 자세·높이를 돌려준다.
+
+    반환 `(이름, 자세, 높이cm, 색 비율)` 또는 None. 상자(`standing_max_aspect` 있음)는 1차 투영 길이/폭 비로
+    서 있음(높이=가장 긴 변)과 누움을 가른다. 누우면 위에서 보이는 폭이 넓은 면이면 높이=가장 짧은 변, 좁은 면이면 가운데 변.
+    봉지는 `flat_pouch`, 높이 `pouch_height_cm`.
+    """
+    for name, spec in known_cfg.items():
+        if name.startswith("_") or not isinstance(spec, Mapping) or spec.get("material") != material:
+            continue
+        lo, hi = spec.get("hue_range") or spec.get("hue_range_wrap")
+        frac = _mask_hue_fraction(frame_bgr, poly_px, int(lo), int(hi))
+        if frac < float(spec["min_hue_frac"]):
+            continue
+        if "standing_max_aspect" in spec:
+            dims = sorted(float(v) for v in spec["size_cm"])  # [가장 짧은 변, 가운데 변, 가장 긴 변]
+            aspect = max(width_cm, length_cm) / max(min(width_cm, length_cm), 0.1)
+            if aspect < float(spec["standing_max_aspect"]):
+                return name, "standing", dims[2], frac
+            # 누움: 위에서 넓은 면(가운데 변 폭)이 보이면 짧은 변이 높이, 좁은 면이 보이면 가운데 변이 높이
+            wide = min(width_cm, length_cm) >= float(spec["lying_wide_face_min_width_cm"])
+            return name, "lying", (dims[0] if wide else dims[1]), frac
+        return name, "flat_pouch", float(spec["pouch_height_cm"]), frac
+    return None
+
+
+def _known_object_duplicates(
+    objects: Sequence[DetectedObject],
+    footprints_cm: Mapping[int, List[List[float]]],
+    overlaps: Mapping[int, List[Dict[str, Any]]],
+    known_tids: Mapping[int, Tuple[str, float]],
+    known_cfg: Mapping[str, Any],
+) -> Dict[int, str]:
+    """Task1 신규 물체와 같은 재질로 크게 겹친 다른 검출을 중복으로 골라 `{번호: 메모}`로 돌려준다.
+
+    겹침 비율 = 겹친 넓이 / 두 발자국 중 작은 넓이. 문턱은 `task1_known_objects.<이름>.duplicate_min_overlap_ratio`.
+    둘 다 같은 이름으로 확인됐으면 색 비율이 높은 쪽을 남긴다(봉지 몸통 vs 투명 창 조각).
+    """
+    by_id = {o.track_id: o for o in objects}
+    out: Dict[int, str] = {}
+    for k_tid, (k_name, k_frac) in sorted(known_tids.items(), key=lambda kv: -kv[1][1]):
+        spec = known_cfg.get(k_name) or {}
+        ratio_min = spec.get("duplicate_min_overlap_ratio")
+        k_obj = by_id.get(k_tid)
+        if ratio_min is None or k_obj is None or k_tid in out:
+            continue
+        k_area = abs(float(cv2.contourArea(np.asarray(footprints_cm[k_tid], dtype=np.float32))))
+        for ov in overlaps.get(k_tid, []):
+            o_tid = int(ov["other_id"])
+            o_obj = by_id.get(o_tid)
+            if o_obj is None or o_tid in out or o_obj.material != k_obj.material:
+                continue
+            if o_tid in known_tids and (known_tids[o_tid][0] != k_name or known_tids[o_tid][1] > k_frac):
+                continue
+            o_area = abs(float(cv2.contourArea(np.asarray(footprints_cm[o_tid], dtype=np.float32))))
+            ratio = float(ov["overlap_cm2"]) / max(min(k_area, o_area), 1e-6)
+            if ratio >= float(ratio_min):
+                out[o_tid] = f"#{o_tid} {o_obj.material} 제거: Task1 {k_name}(#{k_tid})와 같은 물체로 판단(겹침 {ratio:.2f})"
+    return out
 
 
 def estimate_height_and_posture(
@@ -812,7 +895,7 @@ class LiveRibbonDetector:
         """
         if latent_mode not in LATENT_MODES:
             raise ValueError(f"latent_mode는 {LATENT_MODES} 중 하나여야 한다: {latent_mode!r}")
-        self.model_path = model_path or (PACKAGE_ROOT / "models" / "yolo" / "seg26m_v10_best.pt")
+        self.model_path = model_path or default_yolo_weights()
         self.conf_threshold = float(conf_threshold)
         self.state_judge = state_judge
         self.latent_classifier = latent_classifier
@@ -833,6 +916,7 @@ class LiveRibbonDetector:
             float(spec["workspace_arc"]["center_cm"][1]),
         )
         self.arc_radius_cm = float(spec["workspace_arc"]["radius_cm"])
+        self.task1_known_cfg: Dict[str, Any] = dict(spec.get("task1_known_objects") or {})
         sheets_cfg = load_sheets_5cm()
         self.sheets = {k: dict(v) for k, v in sheets_cfg["bins"].items()}
         self.sheet_min_side_cm = float(sheets_cfg.get("detector_min_side_cm", 3.5))
@@ -1309,6 +1393,7 @@ class LiveRibbonDetector:
         raw_material_evidence: Dict[int, Tuple[str, float]] = {}
         latent_notes: List[str] = []
         sheet_overlap_cm2: Dict[int, float] = {}
+        known_tids: Dict[int, Tuple[str, float]] = {}  # Task1 규격으로 확인한 신규 물체 번호 → (이름, 색 비율)
         sheet_filter_notes: List[str] = []
         self._frame_idx += 1
         max_age = int(self.posture_history_cfg["max_age_frames"])
@@ -1579,6 +1664,19 @@ class LiveRibbonDetector:
                     height_cm = round(min(16.0, max(0.8, float(d_h))), 2)
 
             # 같은 자리 물체 자세 깜빡임 방지: 새 자세는 연속 확인 뒤에만 바꾼다(첫 관측은 그대로)
+            # Task1 신규 물체(보라 종이팩·초코파이): 빠른 경로는 깊이가 없어 재질 규칙 높이가 틀리므로 규격으로 덮어쓴다.
+            known_box_standing = False
+            k_name = None
+            known = (
+                task1_known_object_override(frame_bgr, poly_arr, mat, w0, l0, self.task1_known_cfg)
+                if self.task1_known_cfg and mat in ("paper", "vinyl")
+                else None
+            )
+            if known is not None:
+                k_name, posture, height_cm, k_frac = known
+                known_box_standing = posture == "standing"
+                latent_notes.append(f"#{tid} Task1 규격 {k_name}: {posture} {height_cm:.1f}cm (색 {k_frac:.2f}, 투영 {w0:.1f}x{l0:.1f}cm)")
+                known_tids[tid] = (k_name, float(k_frac))
             posture, height_cm, hist_note = self._stable_posture(mat, cx0, cy0, posture, height_cm, hist_used)
             if hist_note is not None:
                 latent_notes.append(f"#{tid} {hist_note}")
@@ -1594,7 +1692,7 @@ class LiveRibbonDetector:
             if not np.all(np.isfinite(rob_pts)):
                 continue
             cx, cy, width_cm, length_cm, u_maj, u_min, grasp_yaw = _rect_geometry(rob_pts)
-            if ddet_valid and (mat == "paper" or (mat == "other" and float(height_cm) >= 3.5)):
+            if known_box_standing or (ddet_valid and (mat == "paper" or (mat == "other" and float(height_cm) >= 3.5))):
                 cx, cy, width_cm, length_cm = correct_box_sidewall_geometry(
                     cx, cy, width_cm, length_cm, u_min, u_maj, height_cm, self.c_rob
                 )
@@ -1621,6 +1719,7 @@ class LiveRibbonDetector:
                 source="yolo_v10",
                 posture=posture,
                 grasp_yaw_deg=grasp_yaw,
+                known_object=k_name or "",
             )
             fp_cm = [[round(float(x), 2), round(float(y), 2)] for x, y in rob_pts]
             objects.append(obj_det)
@@ -1712,6 +1811,16 @@ class LiveRibbonDetector:
             tid += 1
 
         overlaps = _compute_footprint_overlaps(footprints_cm)
+        # 같은 초코파이 봉지가 두 조각(빨강 몸통·투명 창)으로 따로 검출되면, 색으로 확인한 쪽만 남긴다.
+        drop = _known_object_duplicates(objects, footprints_cm, overlaps, known_tids, self.task1_known_cfg)
+        if drop:
+            for d_tid, d_note in drop.items():
+                latent_notes.append(d_note)
+                for store in (boxes_px, crops_bgr, masks_px, footprints_cm, grasp_axes_px, cup_observations,
+                              grasp_center_shifts, latent_results, raw_material_evidence, sheet_overlap_cm2):
+                    store.pop(d_tid, None)
+            objects = [o for o in objects if o.track_id not in drop]
+            overlaps = _compute_footprint_overlaps(footprints_cm)
         return DetectionBatch(
             objects,
             boxes_px,

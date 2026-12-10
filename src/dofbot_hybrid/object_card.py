@@ -221,6 +221,15 @@ def register_material_judge(name: str, factory: MaterialJudgeFactory) -> None:
     MATERIAL_JUDGE_FACTORIES[key] = factory
 
 
+def _build_siglip2_cascade(model_path: Path) -> MaterialJudge:
+    from .siglip2_judge import build_siglip2_material_judge
+
+    return build_siglip2_material_judge(model_path)
+
+
+register_material_judge("siglip2_cascade", _build_siglip2_cascade)
+
+
 def build_base_classifier(model_path: Path, backend: str | None = None) -> MaterialJudge:
     """생성 백엔드를 만든다. 미지정이면 `configs/vision.json`의 `vlm_backend`. 가중치·작업자는 아직 띄우지 않는다.
 
