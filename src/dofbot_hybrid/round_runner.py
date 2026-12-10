@@ -29,6 +29,8 @@ from .orch_settings import (
     OrchestratorSettings,
     load_orchestrator_settings,
 )
+from .pipeline.catalog import DEADLINE, OUTER_PAPER, PROFILE, RECOVERY, REPOSITION, STRATEGY
+from .pipeline.stages import PIPELINE, SelectionMemory
 from .stage_execute import PickExecutor, PickResult
 from .stage_plan import PickPlan, PlanError, RepositionRequired, plan_pick_with_fallback, plan_reposition
 from .stage_select import select_candidates
@@ -231,18 +233,26 @@ class OracleOrchestrator(PickExecutor):
         picks: List[PickResult] = []
         mem = _RoundMemory()
         stop_reason = ""
+        decisions = self.decision_log.active()
 
         try:
             while True:
                 stop_reason = self._round_limit_reason(t0, picks, limit)
                 if stop_reason:
+                    if decisions is not None:
+                        decisions.policy(DEADLINE, "중단", stop_reason, checkpoint="바퀴 시작")
                     break
                 try:
-                    scene = list(self.vision())
+                    scene = PIPELINE.perception.run(self.vision)
                 except Exception as exc:
                     stop_reason = f"비전 오류: {exc}"
                     break
+                if decisions is not None:
+                    decisions.scan(scene)
+                    note_start = len(self.log)
                 cands_all, cands = self._round_candidates(scene, mem)
+                if decisions is not None:
+                    decisions.selection(cands, self.log[note_start:])
                 if not cands:
                     stop_reason = "남은 대상 없음"
                     break
@@ -250,21 +260,35 @@ class OracleOrchestrator(PickExecutor):
                 if start is None:
                     stop_reason = "현재 자세 읽기 실패(계획 시작점 없음)"
                     break
-                plan = self._plan_first_feasible(cands, scene, start, mem, remaining_s=(round_deadline - self.clock()))
+                plan = PIPELINE.grasp.run(
+                    lambda: self._plan_first_feasible(cands, scene, start, mem, remaining_s=(round_deadline - self.clock()))
+                )
                 if plan is None:
                     if len(cands) < len(cands_all):
                         continue  # 새 대상이 모두 계획 불가 → 다음 바퀴에서 포기했던 물체를 다시 시도
                     stop_reason = "계획 가능한 대상 없음"
                     break
+                if decisions is not None:
+                    decisions.plan(plan)
                 stop_reason = self._round_limit_reason(t0, picks, limit)  # 비전·계획에 쓴 시간 뒤 실행 직전 다시 확인
                 if stop_reason:
+                    if decisions is not None:
+                        decisions.policy(DEADLINE, "실행 생략", stop_reason, checkpoint="실행 직전")
+                        decisions.failure(DEADLINE, stop_reason)
                     break
                 self._note(f"실행[{plan.strategy_primitive}]: {plan.target.material}#{plan.target.track_id} → {plan.drop.method} "
                            f"운반 {plan.drop.carry_height_cm}cm, 열림 {plan.open_deg}° 닫힘 {plan.close_deg}° J5={plan.grasp.servo_deg[4]:.0f}° "
                            f"프로필={plan.profile or self.settings.profile}" + (f" ({plan.plan_note})" if plan.plan_note else ""))
-                res = self._execute_with_deadline(plan, start, round_deadline)
+                res = PIPELINE.execution.run(self._execute_with_deadline, plan, start, round_deadline)
                 picks.append(res)
                 stop_reason = self._record_outcome(plan, res, mem)
+                if decisions is not None:
+                    decisions.executed(res)
+                    if res.fatal or res.abandoned or res.warnings:
+                        decisions.policy(RECOVERY, res.failure_mode or "경고", res.reason)
+                    if res.fatal or res.abandoned or res.failure_mode in ("j6_stall", "empty_close"):
+                        decisions.failure(RECOVERY, res.reason, None if res.fatal else "기존 판 재시도 정책")
+                    decisions.end_attempt()
                 if stop_reason:
                     break
                 park_check = getattr(self.vision, "check_park_camera", None)
@@ -277,7 +301,12 @@ class OracleOrchestrator(PickExecutor):
                 setter = getattr(target_hook, "set_deadline", None)
                 if callable(setter):
                     setter(None)
-        return RoundResult(picks, stop_reason, round(self.clock() - t0, 3), list(self.log))
+        result = RoundResult(picks, stop_reason, round(self.clock() - t0, 3), list(self.log))
+        if decisions is not None:
+            decisions.end_attempt()
+            decisions.round_meta.update(stop_reason=result.stop_reason, elapsed_s=result.elapsed_s,
+                                        n_success=result.n_success)
+        return result
 
     # --- run_round 하위 단계 ------------------------------------------------
     def _round_limit_reason(self, t0: float, picks: Sequence[PickResult], limit: int) -> str:
@@ -302,9 +331,8 @@ class OracleOrchestrator(PickExecutor):
     def _round_candidates(self, scene: Sequence[DetectedObject],
                           mem: _RoundMemory) -> Tuple[List[DetectedObject], List[DetectedObject]]:
         """6-2: (계획 불가·놓침 위치를 뺀 전체 후보, 이번 바퀴 후보). 포기했던 물체는 다른 대상이 없을 때만 이번 후보에 든다."""
-        cands_all = [
-            c
-            for c in select_candidates(
+        ranked = PIPELINE.material.run(
+            lambda: select_candidates(
                 scene,
                 self.settings,
                 bridge=self.bridge,
@@ -316,12 +344,10 @@ class OracleOrchestrator(PickExecutor):
                 placed_materials=mem.placed_materials,
                 vlm_context_fn=getattr(self.vision, "vlm_context_for", None),
             )
-            if _spot_key(c) not in mem.unplannable
-            and _spot_key(c) not in mem.missed_spots
-        ]
-        # 포기했던 물체는 다른 대상을 모두 처리한 뒤에만 다시 시도한다
-        cands = [c for c in cands_all if _spot_key(c) not in mem.abandoned_spots] or cands_all
-        return cands_all, cands
+        )
+        return PIPELINE.selection.run(
+            ranked, SelectionMemory(mem.unplannable, mem.missed_spots, mem.abandoned_spots.keys()), _spot_key
+        )
 
     def _read_start_state(self) -> Optional[List[float]]:
         """6-3: 계획 시작점(현재 실측 자세). 읽기 예외는 기록하고 None."""
@@ -343,7 +369,8 @@ class OracleOrchestrator(PickExecutor):
         pull_min_rem_s = float(pull_cfg.get("min_remaining_s", 36.0))
         repos_max, repos_radius = _repos_cfg(self.settings)
         plan: Optional[PickPlan] = None
-        for c in cands:
+        decisions = self.decision_log.active()
+        for rank, c in enumerate(cands, 1):
             spot = _spot_key(c)
             repos_done = _repos_count(mem, c, repos_radius)
             repos_left = repos_done < repos_max
@@ -363,6 +390,12 @@ class OracleOrchestrator(PickExecutor):
             )
             can_cup_repos = self.allow_reposition and repos_left and (c.material not in mem.repositioned_materials)
             allow_repo_for_c = can_pull if (is_pull_candidate or is_near_standing) else can_cup_repos
+            if decisions is not None:
+                decisions.begin_attempt(c, rank)
+                decisions.policy(
+                    REPOSITION, "허용" if allow_repo_for_c else "불허", radius_cm=r_c, remaining_s=remaining_s,
+                    same_object_attempts=repos_done, pull_candidate=is_pull_candidate, near_candidate=is_near_standing,
+                )
             fp = self.footprint_fn(c) if self.footprint_fn is not None else None
             rh = self.rim_hint_fn(c) if self.rim_hint_fn is not None else None
             co = self.cup_obs_fn(c) if self.cup_obs_fn is not None else None
@@ -384,6 +417,9 @@ class OracleOrchestrator(PickExecutor):
                 )
                 break
             except RepositionRequired as rep_exc:
+                if decisions is not None:
+                    policy = OUTER_PAPER if "외곽 고경사 종이 파지 불안정" in str(rep_exc) else REPOSITION
+                    decisions.failure(policy, str(rep_exc), "비파지 재계획" if allow_repo_for_c else "다음 대상")
                 if not allow_repo_for_c:
                     mem.unplannable.add(spot)
                     if self.allow_reposition and not repos_left:
@@ -401,8 +437,12 @@ class OracleOrchestrator(PickExecutor):
                 except PlanError as rep_err:
                     mem.unplannable.add(spot)
                     self._note(f"재배치 계획 불가: {c.material}#{c.track_id}: {rep_err}")
+                    if decisions is not None:
+                        decisions.failure(REPOSITION, str(rep_err), "다음 대상")
             except PlanError as exc:
                 if (is_pull_candidate or is_near_standing) and can_pull and ("집기 IK 해 없음" in str(exc) or "위 대기 IK 해 없음" in str(exc) or "폭" in str(exc)):
+                    if decisions is not None:
+                        decisions.failure(STRATEGY, str(exc), "원거리/근거리 비파지 전이")
                     try:
                         plan = plan_reposition(c, scene, start, self.settings, cup_obs=co, footprint_cm=fp)
                         self._note(f"원거리/근거리 비파지 전이 계획: {c.material}#{c.track_id} → ({plan.grasp_tip_cm[0]:.1f},{plan.grasp_tip_cm[1]:.1f})")
@@ -410,9 +450,15 @@ class OracleOrchestrator(PickExecutor):
                     except PlanError as pull_err:
                         mem.unplannable.add(spot)
                         self._note(f"계획·비파지 불가: {c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f}): {pull_err}")
+                        if decisions is not None:
+                            decisions.failure(REPOSITION, str(pull_err), "다음 대상")
                         continue
                 mem.unplannable.add(spot)
                 self._note(f"계획 불가: {c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f}): {exc}")
+                if decisions is not None:
+                    decisions.failure(STRATEGY, str(exc), "다음 대상")
+        if plan is None and decisions is not None:
+            decisions.end_attempt()
         return plan
 
     def _record_outcome(self, plan: PickPlan, res: PickResult, mem: _RoundMemory) -> str:
@@ -451,6 +497,8 @@ class OracleOrchestrator(PickExecutor):
                 mem.profile_fallback_disabled = True
                 mem.missed_spots.add(spot)
                 self._note(f"프로필 폴백 비활성화(서버 한계 거부: {plan.profile} → 남은 판 conservative만 사용)")
+                if (decisions := self.decision_log.active()) is not None:
+                    decisions.failure(PROFILE, res.reason, self.settings.profile)
             else:
                 mem.abandoned_spots[spot] = mem.abandoned_spots.get(spot, 0) + 1
                 if mem.abandoned_spots[spot] >= MAX_OBJECT_ATTEMPTS:

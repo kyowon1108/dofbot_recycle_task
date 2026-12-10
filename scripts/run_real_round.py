@@ -75,6 +75,8 @@ from dofbot_hybrid.orchestrator import (
     move_ms,
     object_obstacle,
 )
+from dofbot_hybrid.pipeline.catalog import ARRIVAL, BACKEND, LATENT, RECOVERY, STATIONARY
+from dofbot_hybrid.pipeline.decision_log import NullSink, RoundDecisionLog
 from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier, TwoStageMaterialClassifier, make_two_panel_crop
 from dofbot_hybrid.safety import check_segment, is_spot_visible
 from dofbot_hybrid.stage_select import (
@@ -84,6 +86,7 @@ from dofbot_hybrid.vision_bridge import DetectedObject, VLMResult, VisionBridge
 from dofbot_hybrid.vlm_ood_router import VisualInputs
 
 LIVE_RUN_STATE_PATH = PACKAGE_ROOT / "experiments" / "live_run_state.json"
+ROUND_DECISIONS_PATH = PACKAGE_ROOT / "logs" / "round_decisions"
 
 # `--test2-policy` 값. assist(기본)=YOLO other·저신뢰만 VLM에 묻고 YOLO 고신뢰 라벨은 유지, force=예전 강제 재판정(모든 물체).
 # 근거: experiments/20261208_object_card/README.md 실기 33크롭 YOLO 라벨 32/33, 강제 재판정(Qwen2.5-VL-3B) 14/33.
@@ -557,6 +560,8 @@ def _orchestrator_settings(args: argparse.Namespace, st: OrchestratorSettings) -
 class LiveVisionSession:
     """실기 1판 동안 장면 인식·깊이 융합·정지 캐시·검증 콜백 상태를 캡슐화하는 OOP 세션."""
 
+    decision_log: RoundDecisionLog | NullSink = NullSink()
+
     def __init__(
         self,
         detector: SceneDetector,
@@ -820,6 +825,28 @@ class LiveVisionSession:
         objs_out = self._apply_depth_fusion(frame, batch)
         if self.vlm_cache:
             prune_vlm_cache(self.vlm_cache, objs_out, batch.crops_bgr)
+        try:
+            if (decisions := self.decision_log.active()) is not None:
+                decisions.policy(STATIONARY, "재사용" if cached_frame is not None else "새 촬영", scan_index=self.vision_calls)
+                decisions.vision_evidence({
+                    "raw_materials": {
+                        str(track): {"material": mat, "confidence": float(conf)}
+                        for track, (mat, conf) in (batch.raw_material_evidence or {}).items()
+                    },
+                    "latent": {
+                        str(track): {
+                            "material": getattr(latent, "material", None),
+                            "posture": getattr(latent, "posture", None),
+                            "is_ood": getattr(latent, "is_ood", None),
+                            "is_bg_fp": getattr(latent, "is_bg_fp", None),
+                        }
+                        for track, latent in (batch.latent_results or {}).items()
+                    },
+                    "latent_notes": list(batch.latent_notes or ()),
+                    "sheet_filter_notes": list(batch.sheet_filter_notes or ()),
+                })
+        except Exception as exc:  # noqa: BROAD_EXCEPT_OK 보고용 기록 실패가 인식 결과를 막지 않게 한다.
+            print(f"[경고] 판 결정 기록 실패(인식 증거): {exc}", flush=True)
         self._write_state(
             {
                 "phase": "detect",
@@ -961,6 +988,9 @@ class LiveVisionSession:
                 "occupied_sheets": sorted(self.occupied_sheets),
             }
         )
+        if (decisions := self.decision_log.active()) is not None:
+            decisions.verified(verified, reason)
+            decisions.policy(ARRIVAL, "통과" if verified else "실패", reason)
         return verified
 
     def save_final_overlay(self, out_path: Path) -> None:
@@ -988,9 +1018,9 @@ def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBri
         if bridge.vlm_classifier is None:
             bridge.vlm_classifier = QwenMaterialClassifier(qwen_judge.model_path)
         qwen_judge.share_backend_with(bridge.vlm_classifier)
-    if args.object_card is not None and isinstance(bridge.vlm_classifier, QwenMaterialClassifier):
+    qwen = bridge.vlm_classifier
+    if args.object_card is not None and getattr(qwen, "judge_id", "qwen25_3b" if isinstance(qwen, QwenMaterialClassifier) else None) == "qwen25_3b":
         # 상태 판정기와 백엔드를 공유한 Qwen을 그대로 감싸 모델을 한 번만 적재한다.
-        qwen = bridge.vlm_classifier
         bridge.vlm_classifier = build_vlm_classifier(args.object_card, qwen.model_path, qwen=qwen)
     vlm_prompt = getattr(args, "vlm_prompt", None)
     if vlm_prompt is not None:
@@ -998,12 +1028,13 @@ def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBri
 
         if bridge.vlm_classifier is None:
             bridge.ensure_vlm_classifier()
-        if isinstance(bridge.vlm_classifier, Qwen3MLXClassifier):
+        classifier = bridge.vlm_classifier
+        if getattr(classifier, "judge_id", "qwen3_mlx_8b" if isinstance(classifier, Qwen3MLXClassifier) else None) == "qwen3_mlx_8b":
             ans_fmt = "json" if vlm_prompt == "OPEN_WORLD_JSON_PROMPT" else "material"
-            new_settings = replace(bridge.vlm_classifier.settings, prompt_name=vlm_prompt)
-            new_profile = replace(bridge.vlm_classifier.profile, prompt=PROMPTS[vlm_prompt], answer_format=ans_fmt)
-            bridge.vlm_classifier.settings = new_settings
-            bridge.vlm_classifier.profile = new_profile
+            new_settings = replace(classifier.settings, prompt_name=vlm_prompt)
+            new_profile = replace(classifier.profile, prompt=PROMPTS[vlm_prompt], answer_format=ans_fmt)
+            classifier.settings = new_settings
+            classifier.profile = new_profile
     return bridge
 
 
@@ -1055,14 +1086,19 @@ def _attach_pick_cache_invalidation(orch: OracleOrchestrator, cache: dict[VLMCac
     orch.execute = wrapped
 
 
-def main() -> int:
+def _run_real_round(decisions: RoundDecisionLog) -> int:
     args = _parse_args()
     _configure_logging()
+    decisions.round_meta.update(
+        n_objects=args.n_objects, max_picks=args.max_picks, backend=args.proposal_backend, profile=args.profile,
+        live_run_state=str(LIVE_RUN_STATE_PATH), after_image=str(args.after_image),
+    )
 
     if not args.approved:
         raise SystemExit("오류: 실기 팔 구동을 위해서는 --approved 플래그가 필요합니다.")
 
     st = load_orchestrator_settings(profile=args.profile, n_objects=args.n_objects)
+    decisions.round_meta["time_limit_s"] = st.time_limit_s
     print(json.dumps({"n_objects": args.n_objects, "time_limit_s": st.time_limit_s, "max_picks": args.max_picks},
                      ensure_ascii=False), flush=True)
 
@@ -1076,14 +1112,31 @@ def main() -> int:
 
     uses_vlm = args.enable_active_peek or args.object_card is not None or args.test2 or args.proposal_backend in ("open_world", "hybrid")
     bridge = _build_bridge(args, qwen_judge)
+    vlm_backend = None
     if uses_vlm:
         # 팔을 움직이기 전에 Qwen 콜드 로드(약 3.6s)와 가중치·MPS 오류를 드러낸다.
         t_load = time.perf_counter()
         bridge.ensure_vlm_classifier().load()  # type: ignore[attr-defined]
+        vlm_backend = load_json_config("vision.json")["vlm_backend"]
         print(json.dumps({"vlm_policy": bridge.vlm_policy,
-                          "vlm_backend": load_json_config("vision.json")["vlm_backend"],
+                          "vlm_backend": vlm_backend,
                           "vlm_preload_ms": round((time.perf_counter() - t_load) * 1000, 1)},
                          ensure_ascii=False), flush=True)
+    classifier = bridge.vlm_classifier if uses_vlm else None
+    decisions.round_meta["policy_settings"] = {
+        "vlm_policy": bridge.vlm_policy if uses_vlm else None,
+        "vlm_backend": vlm_backend,
+        "judge_id": getattr(classifier, "judge_id", None),
+        "supports_token_scores": bool(getattr(classifier, "supports_token_scores", False)),
+        "vlm_other_policy": args.vlm_other_policy,
+        "test2_policy": args.test2_policy,
+        "active_peek_requested": bool(args.enable_active_peek),
+        "allow_reposition": bool(args.allow_reposition),
+        "allow_rim_pinch": bool(args.allow_rim_pinch),
+        "profile_fallbacks": list(st.profile_fallbacks),
+        "regrasp_max_attempts": st.regrasp_max_attempts,
+        "regrasp_object_time_budget_s": st.regrasp_object_time_budget_s,
+    }
 
     def _build_qwen_sheet_filter():
         """사전 로드된 Qwen 상태 판정기 콜백을 생성한다(미지정 시 지연 콜드로드 방지 위해 비활성)."""
@@ -1101,6 +1154,9 @@ def main() -> int:
     latent_info["configured_latent_mode"] = args.latent
     latent_info["effective_latent_mode"] = effective_latent_mode
     latent_info["latent_connected"] = latent_clf is not None and effective_latent_mode != "off"
+    decisions.round_meta.update(latent_mode=effective_latent_mode, latent_connected=latent_info["latent_connected"])
+    decisions.policy(LATENT, effective_latent_mode, configured_mode=args.latent, connected=latent_info["latent_connected"])
+    decisions.policy(BACKEND, args.proposal_backend, fast_requested=bool(args.open_world_fast))
     if effective_latent_mode != args.latent:
         latent_info["latent_mode_warning"] = "hybrid/open_world 기본 동작으로 shadow → assist 승격. --respect-vision-latent로 설정 유지 가능"
     print(json.dumps(latent_info, ensure_ascii=False), flush=True)
@@ -1131,6 +1187,7 @@ def main() -> int:
         max_picks=args.max_picks,
         use_depth=bool(args.use_depth),
     )
+    vision_session.decision_log = decisions
     drift_mode = args.camera_drift or load_json_config("camera_drift.json")["mode"]
     if drift_mode != "off":
         vision_session.camera_drift = DetectorDriftSession(detector, args.cam_url, mode=drift_mode)
@@ -1171,11 +1228,15 @@ def main() -> int:
         try:
             pre_park_res = _safe_return_to_park(args.robot_url, st)
             if not pre_park_res.get("ok"):
+                decisions.round_meta.update(stop_reason="park_failed", status="aborted")
+                decisions.failure(RECOVERY, str(pre_park_res.get("reason") or "park_failed"))
                 print(json.dumps({"stop_reason": "park_failed", "park_status": pre_park_res}, ensure_ascii=False), flush=True)
                 return 2
             pre_park_ok = True
             drift_error = vision_session.check_park_camera()
             if drift_error:
+                decisions.round_meta.update(stop_reason=drift_error, status="aborted")
+                decisions.failure(BACKEND, drift_error)
                 print(json.dumps({"stop_reason": drift_error, "camera_drift": vision_session.camera_drift_log},
                                  ensure_ascii=False), flush=True)
                 return 2
@@ -1203,6 +1264,11 @@ def main() -> int:
                 recorder=recorder,
                 settings=_orchestrator_settings(args, st),
             )
+            orch.decision_log = decisions
+            policies = decisions.round_meta["policy_settings"]
+            if isinstance(policies, dict):
+                policies.update(endgame_min_remaining_s=orch.endgame_min_remaining_s,
+                                vlm_conf_threshold=orch.settings.vlm_conf_threshold)
 
             def _on_stop_sig(_signum: int, _frame: Any) -> None:
                 orch.stop_event.set()
@@ -1227,7 +1293,8 @@ def main() -> int:
             orch.vlm_cache = vision_session.vlm_cache
             _attach_pick_cache_invalidation(orch, vision_session.vlm_cache)
             if args.enable_active_peek:
-                if isinstance(bridge.vlm_classifier, TwoStageMaterialClassifier):
+                if getattr(bridge.vlm_classifier, "supports_wrist_views",
+                           isinstance(bridge.vlm_classifier, TwoStageMaterialClassifier)):
                     camera = HardwareClient(cam_base_url=args.cam_url, dry_run=False, timeout_s=0.8)
                     _connect_peek(orch, vision_session, camera)
                 else:
@@ -1264,6 +1331,8 @@ def main() -> int:
                 post_park_res = _safe_return_to_park(args.robot_url, st, obstacles=cur_obs)
                 if post_park_res.get("status") == "parked":
                     vision_session.check_park_camera()
+                if not post_park_res.get("ok"):
+                    decisions.failure(RECOVERY, str(post_park_res.get("reason") or "park_failed"))
             # MLX 작업자(8B)처럼 별도 프로세스를 띄운 판정기는 여기서 정리한다(close가 없는 3B는 해당 없음).
             _close_vlm = getattr(bridge.vlm_classifier, "close", None)
             if callable(_close_vlm):
@@ -1319,7 +1388,35 @@ def main() -> int:
         "post_park_status": post_park_res,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    decisions.round_meta.update(status="done", post_park_status=post_park_res.get("status"))
     return 2 if not post_park_res.get("ok") or result.stop_reason.startswith("camera_drift:") else 0
+
+
+def main() -> int:
+    decisions = RoundDecisionLog()
+    save = True
+    try:
+        code = _run_real_round(decisions)
+        decisions.round_meta["exit_code"] = code
+        return code
+    except SystemExit as exc:
+        save = exc.code not in (None, 0)
+        if save:
+            reason = str(exc.code)
+            decisions.round_meta.update(status="aborted", stop_reason=reason)
+            decisions.failure(None, reason)
+        raise
+    except KeyboardInterrupt:
+        decisions.round_meta.update(status="aborted", stop_reason="외부 중단")
+        raise
+    except Exception as exc:  # noqa: BROAD_EXCEPT_OK 기존 예외를 가리지 않고 마감 자료만 남긴다.
+        reason = f"{type(exc).__name__}: {exc}"
+        decisions.round_meta.update(status="aborted", stop_reason=reason)
+        decisions.failure(None, reason)
+        raise
+    finally:
+        if save:
+            decisions.write(ROUND_DECISIONS_PATH)
 
 
 if __name__ == "__main__":

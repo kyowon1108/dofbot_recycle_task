@@ -57,6 +57,7 @@ from .non_prehensile import (
     plan_reposition,
 )
 from .orch_settings import OrchestratorSettings, Servo
+from .pipeline.stages import PIPELINE
 from .plan_types import (
     MoveStep,
     PickPlan,
@@ -221,14 +222,14 @@ def _plan_with_spec(
     ik_pairs.sort(key=lambda item: item[0])
 
     try:
-        chosen = _choose_candidate(
+        chosen = PIPELINE.placement.run(lambda: _choose_candidate(
             search,
             ik_pairs,
             start_servo,
             target_obs,
             object_obstacle_fn=object_obstacle,
             check_fn=_check,
-        )
+        ))
     except PlanError:
         if float(getattr(settings, "close_tilt_co_solve_max_delta_deg", 6.0)) < 0.0:
             raise
@@ -244,14 +245,14 @@ def _plan_with_spec(
             early_stop_fn=_later_tiers_cannot_rank,
         )
         cs_pairs.sort(key=lambda item: item[0])
-        chosen = _choose_candidate(
+        chosen = PIPELINE.placement.run(lambda: _choose_candidate(
             search_cs,
             cs_pairs,
             start_servo,
             target_obs,
             object_obstacle_fn=object_obstacle,
             check_fn=_check,
-        )
+        ))
     tip_z0, grasp, pregrasp, _, drop, _, _, _, pad_z_used = chosen
     return PickPlan(
         target=target,
