@@ -289,6 +289,6 @@ def test_latent_mode_respects_explicit_and_config_flags(live_script):
     args = ("--proposal-backend", "hybrid")
 
     assert live_script._effective_latent_mode(parse([*args])) == "assist"
-    assert live_script._effective_latent_mode(parse([*args, "--respect-vision-latent"])) == "shadow"
+    assert live_script._effective_latent_mode(parse([*args, "--respect-vision-latent"])) == "assist"
     assert live_script._effective_latent_mode(parse([*args, "--latent", "shadow"])) == "shadow"
     assert not parse([*args]).enable_active_peek

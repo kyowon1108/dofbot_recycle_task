@@ -141,11 +141,12 @@ class _FakeSceneDetector(SceneDetector):
 
 
 def test_detector_factory_resolve_backend_and_validation() -> None:
-    assert load_json_config("vision.json")["proposal_backend"] == "hybrid"
-    assert DetectorFactory.resolve_backend() == "hybrid"
+    assert load_json_config("vision.json")["proposal_backend"] == "yolo"
+    assert DetectorFactory.resolve_backend() == "yolo"
     assert DetectorFactory.resolve_backend("open_world") == "open_world"
     assert DetectorFactory.resolve_backend("yolo") == "yolo"
-    assert DetectorFactory.resolve_backend(None, {"proposal_backend": "yolo"}) == "yolo"
+    assert DetectorFactory.resolve_backend("yolo_clip") == "yolo_clip"
+    assert DetectorFactory.resolve_backend(None, {"proposal_backend": "hybrid"}) == "hybrid"
     with pytest.raises(ValueError, match="알 수 없는 제안 백엔드"):
         DetectorFactory.resolve_backend("invalid_backend")
 
@@ -259,10 +260,10 @@ def test_live_vision_session_oop_delegation(monkeypatch) -> None:
     assert fake_det.detect_calls[-1] == ({"plastic"}, False, True)
 
 
-def test_scatter_scene_defaults_to_hybrid_and_allows_yolo_override() -> None:
+def test_scatter_scene_defaults_to_vision_cfg_and_allows_override() -> None:
     ss = _load_script_module("scripts/scatter_scene.py", "scatter_oop_test")
-    assert ss._parse_args(["--approved"]).proposal_backend == "hybrid"
-    assert ss._parse_args(["--approved", "--proposal-backend", "yolo"]).proposal_backend == "yolo"
+    assert ss._parse_args(["--approved"]).proposal_backend == "yolo"
+    assert ss._parse_args(["--approved", "--proposal-backend", "hybrid"]).proposal_backend == "hybrid"
 
 
 def test_merge_touching_vinyl_proposals_merges_vinyl_but_preserves_distinct_materials() -> None:

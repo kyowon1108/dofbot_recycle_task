@@ -162,7 +162,9 @@ class _GraspSearch:
     @property
     def outer_paper(self) -> bool:
         return (
-            self.target.material == "paper" and self.spec.grasp_primitive == "center_enclose"
+            self.is_soft
+            and self.target.material == "paper"
+            and self.spec.grasp_primitive == "center_enclose"
             and math.hypot(self.tx, self.ty) > _OUTER_PAPER_R_CM
         )
 
@@ -248,7 +250,10 @@ def _make_search(
         split_idx = max(1, min(len(j5_all), int(spec.n_aligned_j5))) if spec.n_aligned_j5 > 0 else len(j5_all)
         j5_groups = [j5_all[:split_idx]] + ([j5_all[split_idx:]] if split_idx < len(j5_all) else [])
 
-    is_soft = mat in COMPRESSIBLE_MATERIALS
+    is_soft = (mat in COMPRESSIBLE_MATERIALS) and not (
+        str(getattr(target, "known_object", "")) == "paper_pack"
+        and str(getattr(target, "posture", "")) in ("standing", "upright")
+    )
     soft_j5_groups = [j5_all] if is_soft else j5_groups
     pad_tiers = (
         (PAD_OFFSET_PRIMARY_CM, PAD_OFFSET_FALLBACK_CM)

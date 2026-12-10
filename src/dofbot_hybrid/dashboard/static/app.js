@@ -207,8 +207,9 @@ function renderRibbonOverlay() {
         parts.push(`<circle cx="${ox}" cy="${oy}" r="7" fill="#facc15" stroke="#0b1120" stroke-width="2" />`);
       }
       const confPct = Math.round(Number(o.confidence || 0) * 100);
+      const knownTag = o.known_object_ko ? `[${o.known_object_ko}] ` : "";
       const hTxt = o.height_cm != null ? ` h=${Number(o.height_cm).toFixed(1)}` : "";
-      const lbl = `#${o.track_id} ${matKo[o.material] || o.material} ${confPct}%${hTxt}`;
+      const lbl = `#${o.track_id} ${knownTag}${matKo[o.material] || o.material} ${confPct}%${hTxt}`;
       parts.push(
         `<text x="${lblX}" y="${lblY}" font-size="20" font-weight="700" fill="${isTarget ? "#facc15" : col}" stroke="#0b1120" stroke-width="4" paint-order="stroke">${escapeHtml(lbl)}</text>`
       );
@@ -224,6 +225,7 @@ function renderVision(data) {
   const list = document.getElementById("live-objects-list");
   const showObjects = document.getElementById("ov-objects")?.checked ?? true;
   if (!badge || !decBox || !list) return;
+  syncVisionModeControls(data?.vision_mode, data?.clip_model);
 
   if (!data?.live) {
     setBadge(badge, "warn", "미연결");
@@ -238,11 +240,15 @@ function renderVision(data) {
   const objs = data.objects || [];
   const dec = data.decision;
   const run = data.run_state;
-  setBadge(badge, objs.length ? "ok" : "info", `${objs.length}개 검출`);
+  const latTxt = data.detect_ms != null ? ` · ${Math.round(Number(data.detect_ms))}ms` : "";
+  setBadge(badge, objs.length ? "ok" : "info", `${objs.length}개 검출${latTxt}`);
 
   const runTxt = run?.phase ? `실행상태: ${run.phase} (${run.updated_at || "-"}) · ` : "";
   // 팔 이동 중(arm_busy)이면 팔 마스크로 가려진 영역이 있어 검출이 일시적으로 줄 수 있음을 알린다.
   const armTxt = data.arm_busy ? "팔 이동 중(팔 영역 마스킹) · " : "";
+  const modeTxt = data.vision_mode === "task2_yolo_clip"
+    ? `[Task2 yolo_clip + ${data.clip_model || "siglip2"}] `
+    : `[Task1 ${data.proposal_backend || "yolo"} + v3.1] `;
   const occTxt = Array.isArray(data.occupied_sheets_used) && data.occupied_sheets_used.length
     ? `점유 색종이 ${data.occupied_sheets_used.join(",")} · `
     : "";
@@ -250,14 +256,31 @@ function renderVision(data) {
     decBox.className = dec.ik_ok ? "vision-decision num" : "vision-decision is-warn num";
     decBox.innerHTML =
       `<strong>다음 목표: #${escapeHtml(dec.next_track_id)} ${escapeHtml(dec.material)}</strong><br>` +
-      `${escapeHtml(armTxt)}${escapeHtml(runTxt)}${escapeHtml(occTxt)}${escapeHtml(dec.reason || "")}`;
+      `${escapeHtml(modeTxt)}${escapeHtml(armTxt)}${escapeHtml(runTxt)}${escapeHtml(occTxt)}${escapeHtml(dec.reason || "")}`;
   } else {
     decBox.className = "vision-decision is-warn num";
-    decBox.textContent = armTxt + runTxt + occTxt + (dec?.reason || "대기 중");
+    decBox.textContent = modeTxt + armTxt + runTxt + occTxt + (dec?.reason || "대기 중");
   }
 
   const matKo = { paper: "종이", vinyl: "비닐", plastic: "플라스틱", other: "기타" };
-  const postureKo = { standing: "서있음", lying: "눕힘", mound: "뭉침", flat: "납작", unknown: "미상" };
+  const postureKo = {
+    standing: "서있음",
+    upright: "정립",
+    inverted: "뒤집힘",
+    lying: "눕힘",
+    mound: "뭉침",
+    flat: "납작",
+    flat_pouch: "납작봉지",
+    unknown: "미상",
+  };
+  const primMap = {
+    rim_pinch: "림 집기",
+    taper_body_enclose: "몸통 집기",
+    inverted_body_enclose: "뒤집힌 몸통",
+    edge_pinch: "모서리 집기",
+    reposition: "사전 재배치",
+    center_enclose: "중앙",
+  };
   list.innerHTML = objs
     .map((o) => {
       const isTarget = dec?.next_track_id === o.track_id;
@@ -269,9 +292,13 @@ function renderVision(data) {
         ? ` · 근접 ${Number(o.min_clearance_cm).toFixed(1)}cm`
         : "";
       const isRim = o.grasp_primitive === "rim_pinch";
-      const isTaper = o.grasp_primitive === "taper_body_enclose";
+      const isTaper = o.grasp_primitive === "taper_body_enclose" || o.grasp_primitive === "inverted_body_enclose";
       const j5Txt = o.recommended_j5_deg != null ? ` J5=${Math.round(Number(o.recommended_j5_deg))}°` : "";
-      const primTxt = isRim ? "림 집기" : isTaper ? "몸통 집기" : "중앙";
+      const primTxt = primMap[o.grasp_primitive] || "중앙";
+      const knownChip = o.known_object_ko ? ` <span class="vision-chip">${escapeHtml(o.known_object_ko)}</span>` : "";
+      const clipTxt = o.clip_decision && o.clip_decision.label
+        ? ` · CLIP(${o.clip_decision.model})→${o.clip_decision.label}${o.clip_decision.lse_score != null ? ` LSE=${Number(o.clip_decision.lse_score).toFixed(2)}` : ""}`
+        : "";
       const ikTxt = o.on_target_sheet
         ? "목표 색종이 위"
         : o.width_ok === false
@@ -284,8 +311,8 @@ function renderVision(data) {
       const pTxt = postureKo[o.posture] || o.posture || "";
       return `<li><button type="button" class="vision-row${isTarget ? " is-target" : ""}" data-track-id="${o.track_id}">
         <span class="vision-row-main">
-          <span class="vision-row-title"><span class="mat-dot is-${escapeHtml(o.material)}"></span>#${o.track_id} ${escapeHtml(matKo[o.material] || o.material)}(${escapeHtml(pTxt)}) · ${confPct}%</span>
-          <span class="vision-row-sub num">h=${Number(o.height_cm).toFixed(1)} · w=${Number(o.width_cm).toFixed(1)} · (${Number(o.x_cm).toFixed(1)}, ${Number(o.y_cm).toFixed(1)})cm · ${escapeHtml(ikTxt)}${escapeHtml(crowdTxt)}</span>
+          <span class="vision-row-title"><span class="mat-dot is-${escapeHtml(o.material)}"></span>#${o.track_id} ${escapeHtml(matKo[o.material] || o.material)}(${escapeHtml(pTxt)})${knownChip} · ${confPct}%</span>
+          <span class="vision-row-sub num">h=${Number(o.height_cm).toFixed(1)} · w=${Number(o.width_cm).toFixed(1)} · (${Number(o.x_cm).toFixed(1)}, ${Number(o.y_cm).toFixed(1)})cm · ${escapeHtml(ikTxt)}${escapeHtml(crowdTxt)}${escapeHtml(clipTxt)}</span>
         </span>
         <span class="badge badge-${ikBadge}">${badgeLbl}</span>
       </button></li>`;
@@ -294,6 +321,45 @@ function renderVision(data) {
 
   window.DOFBOT_TWIN?.updateObjects(objs, dec, showObjects);
   renderRibbonOverlay();
+}
+
+function syncVisionModeControls(mode, clipModel) {
+  const b1 = document.getElementById("btn-mode-task1");
+  const b2 = document.getElementById("btn-mode-task2");
+  const sel = document.getElementById("clip-model-select");
+  if (mode && b1 && b2) {
+    const isT2 = mode === "task2_yolo_clip";
+    b1.setAttribute("aria-pressed", String(!isT2));
+    b2.setAttribute("aria-pressed", String(isT2));
+    if (sel) sel.disabled = !isT2;
+  }
+  if (clipModel && sel) sel.value = clipModel;
+}
+
+async function setVisionMode(visionMode, clipModel) {
+  try {
+    const resp = await fetch("/api/twin/vision_mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vision_mode: visionMode, clip_model: clipModel }),
+    });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const res = await resp.json();
+    syncVisionModeControls(res.vision_mode, res.clip_model);
+    await refreshVision(true);
+    announce(`비전 모드 전환: ${res.vision_mode} (${res.clip_model})`);
+  } catch (err) {
+    announce(`비전 모드 전환 실패: ${err.message}`);
+  }
+}
+
+async function loadVisionMode() {
+  try {
+    const resp = await fetch("/api/twin/vision_mode", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    syncVisionModeControls(data.vision_mode, data.clip_model);
+  } catch (_) {}
 }
 
 async function refreshVision(force = false) {
@@ -541,7 +607,7 @@ function setAutoUpdate(enabled) {
   }
   if (enabled) {
     STATE.timerId = setInterval(refreshStatus, 2500);
-    STATE.visionTimerId = setInterval(() => refreshVision(false), 1800);
+    STATE.visionTimerId = setInterval(() => refreshVision(false), 500);
   }
   refreshStatus();
   refreshVision(false);
@@ -585,6 +651,18 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   document.getElementById("btn-vision-refresh")?.addEventListener("click", () => refreshVision(true));
+  document.getElementById("btn-mode-task1")?.addEventListener("click", () => {
+    const clip = document.getElementById("clip-model-select")?.value || "siglip2";
+    setVisionMode("task1_yolo", clip);
+  });
+  document.getElementById("btn-mode-task2")?.addEventListener("click", () => {
+    const clip = document.getElementById("clip-model-select")?.value || "siglip2";
+    setVisionMode("task2_yolo_clip", clip);
+  });
+  document.getElementById("clip-model-select")?.addEventListener("change", (ev) => {
+    setVisionMode("task2_yolo_clip", ev.currentTarget.value);
+  });
+  loadVisionMode();
   document.getElementById("live-objects-list")?.addEventListener("click", (ev) => {
     const btn = ev.target.closest(".vision-row");
     if (!btn) return;
@@ -598,7 +676,7 @@ document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("ik-z").value = obj.pick_z_cm ?? 3.5;
     document.getElementById("ik-profile").value = "conservative";
     document.getElementById("ik-mode").value = "auto";
-    if (obj.ik_preview) {
+    if (obj.ik_preview && !obj.ik_preview.fast_preview) {
       const box = document.getElementById("ik-result");
       const res = obj.ik_preview;
       if (!res.path_ok) {

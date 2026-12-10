@@ -221,22 +221,29 @@ def register_material_judge(name: str, factory: MaterialJudgeFactory) -> None:
     MATERIAL_JUDGE_FACTORIES[key] = factory
 
 
-def _build_siglip2_cascade(model_path: Path) -> MaterialJudge:
+def _build_siglip2_cascade(model_path: Path, *, model: str | None = None) -> MaterialJudge:
     from .siglip2_judge import build_siglip2_material_judge
 
-    return build_siglip2_material_judge(model_path)
+    return build_siglip2_material_judge(model_path, model=model)
 
 
 register_material_judge("siglip2_cascade", _build_siglip2_cascade)
 
 
-def build_base_classifier(model_path: Path, backend: str | None = None) -> MaterialJudge:
+def build_base_classifier(
+    model_path: Path,
+    backend: str | None = None,
+    *,
+    clip_model: str | None = None,
+) -> MaterialJudge:
     """생성 백엔드를 만든다. 미지정이면 `configs/vision.json`의 `vlm_backend`. 가중치·작업자는 아직 띄우지 않는다.
 
     `model_path`는 qwen25_3b의 safetensors 폴더다. qwen3_mlx_8b는 `qwen3_mlx` 설정의 폴더·파이썬을 쓴다.
     """
     if backend is None:
-        backend = str(load_json_config("vision.json").get("vlm_backend", "qwen25_3b"))
+        backend = str(load_json_config("vision.json").get("vlm_backend", "siglip2_cascade"))
+    if backend == "siglip2_cascade" and clip_model is not None:
+        return _build_siglip2_cascade(model_path, model=clip_model)
     factory = MATERIAL_JUDGE_FACTORIES.get(backend)
     if factory is None:
         raise ValueError(f"알 수 없는 VLM 백엔드: {backend!r} (가능: {list(MATERIAL_JUDGE_FACTORIES)})")
@@ -250,6 +257,7 @@ def build_vlm_classifier(
     qwen: MaterialJudge | None = None,
     config: ObjectCardConfig | None = None,
     backend: str | None = None,
+    clip_model: str | None = None,
 ) -> MaterialJudge:
     """정책별 판정기를 만든다. 모든 정책이 같은 생성 백엔드 인스턴스(모델 1개)를 쓴다. 아직 로드하지 않는다.
 
@@ -257,7 +265,7 @@ def build_vlm_classifier(
     """
     if policy not in VLM_POLICIES:
         raise ValueError(f"알 수 없는 결합 정책: {policy!r} (가능: {list(VLM_POLICIES)})")
-    qwen = qwen if qwen is not None else build_base_classifier(model_path, backend)
+    qwen = qwen if qwen is not None else build_base_classifier(model_path, backend, clip_model=clip_model)
     if policy == "legacy":
         return qwen
     if policy == "open_world_logit":

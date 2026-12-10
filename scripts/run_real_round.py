@@ -431,6 +431,8 @@ def _build_parser() -> argparse.ArgumentParser:
                          "VLM 답을 따름, VLM 보류면 YOLO 라벨 유지). 실측상 force는 손해(실기 33크롭 YOLO 32/33 vs VLM 14/33)")
     ap.add_argument("--test2-siglip2", action="store_true",
                     help="--test2와 함께만 쓴다. 2단계 재질 판정 입구에 SigLIP2 NegLabel 2단 캐스케이드(siglip2_cascade)를 연결한다")
+    ap.add_argument("--clip-model", choices=("siglip2", "openai_clip"), default=None,
+                    help="--test2와 함께 쓰는 순수 CLIP 모델 선택(siglip2 | openai_clip, 미지정 시 configs/vision.json siglip2_judge.model)")
     ap.add_argument("--stage-policy", default="off", choices=("off", "risk", "keep"),
                     help="복귀/대이동 버벅임 해소를 위한 Pi /speed_config stage_policy")
     ap.add_argument("--allow-rim-pinch", action=argparse.BooleanOptionalAction, default=True,
@@ -503,6 +505,8 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ap.error("--test2-policy는 --test2와 함께 써야 합니다")
     if args.test2_siglip2 and not args.test2:
         ap.error("--test2-siglip2는 --test2와 함께 써야 합니다")
+    if args.clip_model is not None and not args.test2:
+        ap.error("--clip-model은 --test2와 함께 써야 합니다")
     if args.test2 and args.test2_policy is None:
         args.test2_policy = TEST2_POLICIES[0]
     vision_cfg = load_json_config("vision.json")
@@ -511,7 +515,10 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     if args.latent not in LATENT_MODES:
         ap.error(f"configs/vision.json latent.mode는 {list(LATENT_MODES)} 중 하나여야 합니다: {args.latent!r}")
     try:
-        args.proposal_backend = DetectorFactory.resolve_backend(args.proposal_backend, vision_cfg)
+        backend_req = args.proposal_backend
+        if backend_req is None and args.test2 and vision_cfg.get("test2_proposal_backend"):
+            backend_req = str(vision_cfg["test2_proposal_backend"])
+        args.proposal_backend = DetectorFactory.resolve_backend(backend_req, vision_cfg)
     except ValueError as exc:
         ap.error(str(exc))
     return args
@@ -1021,6 +1028,7 @@ def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBri
         vlm_conf_threshold=TEST2_FORCE_VLM_THRESHOLD if _test2_force(args) else None,
         vlm_policy=args.object_card,
         vlm_backend="siglip2_cascade" if use_siglip2 else None,
+        clip_model=getattr(args, "clip_model", None) if use_siglip2 else None,
     )
     # 상태 판정기(3B)와 가중치 공유는 재질 백엔드도 3B일 때만 한다. 8B는 별도 MLX 작업자 프로세스라 공유할 것이 없다.
     shares_3b = (not use_siglip2) and vision_cfg["vlm_backend"] == "qwen25_3b"
@@ -1120,7 +1128,7 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
             qwen_judge = get_state_judge(DEFAULT_MODEL_DIR)
             qwen_judge.load()
 
-    uses_vlm = args.enable_active_peek or args.object_card is not None or args.test2 or args.proposal_backend in ("open_world", "hybrid", "yolo_clip")
+    uses_vlm = bool(args.enable_active_peek or args.object_card is not None or args.test2)
     bridge = _build_bridge(args, qwen_judge)
     vlm_backend = None
     if uses_vlm:

@@ -83,6 +83,27 @@ class TestDashboard(unittest.TestCase):
                 self.assertIn('lang="ko"', html)
                 self.assertIn("skip-link", html)
 
+            with _NO_PROXY.open(f"http://127.0.0.1:{port}/api/twin/vision_mode", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                vm = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(vm["vision_mode"], "task1_yolo")
+            self.assertEqual(vm["clip_model"], "siglip2")
+
+            from urllib.request import Request
+
+            req = Request(
+                f"http://127.0.0.1:{port}/api/twin/vision_mode",
+                data=json.dumps({"vision_mode": "task2_yolo_clip", "clip_model": "openai_clip"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _NO_PROXY.open(req, timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                vm2 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(vm2["vision_mode"], "task2_yolo_clip")
+            self.assertEqual(vm2["proposal_backend"], "yolo_clip")
+            self.assertEqual(vm2["clip_model"], "openai_clip")
+
             with _NO_PROXY.open(f"http://127.0.0.1:{port}/favicon.ico", timeout=3.0) as resp:
                 self.assertEqual(resp.status, 204)
         finally:

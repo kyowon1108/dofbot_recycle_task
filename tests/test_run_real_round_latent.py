@@ -38,7 +38,7 @@ def test_latent_default_comes_from_vision_config(rrr) -> None:
 
 
 def test_latent_config_default_is_shadow() -> None:
-    assert load_json_config("vision.json")["latent"]["mode"] == "shadow"
+    assert load_json_config("vision.json")["latent"]["mode"] == "assist"
 
 
 @pytest.mark.parametrize("mode", LATENT_MODES)

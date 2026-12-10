@@ -1185,8 +1185,10 @@ def select_grasp_strategy(
             and (cup_obs is None or not cup_obs.is_cup_like)
         )
         is_elongated = (major > float(open_gap_cm) - ELONGATED_STRICT_J5_MARGIN_CM) and (aspect >= ISOTROPIC_ASPECT_MAX)
+        standing_pack = known_name == "paper_pack" and str(getattr(obj, "posture", "")) in ("standing", "upright")
         # 비닐·연질 구긴 종이처럼 변형되는 물체는 정렬 J5 우선 후 한계 시 중립 J5(90°) 폴백을 허용해 깊은 바닥 파지를 유지한다.
-        use_strict_j5 = is_elongated and (mat_l != "vinyl") and (not (is_soft_paper and major <= 7.0))
+        # 반면 서 있는 보라 종이팩(3.5x5.0x12cm)은 대각선 폭(6.1cm > 열린 간격)을 피하기 위해 짧은 변 정렬(strict_j5)을 강제한다.
+        use_strict_j5 = standing_pack or (is_elongated and (mat_l != "vinyl") and (not (is_soft_paper and major <= 7.0)))
         if is_standing_cyl:
             j5_lo, j5_hi = _j5_limits(profile)
             fixed_servo = fixed_cyl_j5 - float(OFFSETS_DEG[4])
@@ -1203,7 +1205,13 @@ def select_grasp_strategy(
                 tx, ty, yaw_deg, profile=profile, default_j5_deg=default_j5_deg, strict=use_strict_j5
             )
             # 등방성 작은 물체(종이 공 등)는 minAreaRect 90° 각도 튐 영향을 줄이기 위해 중립 J5를 우선 후보로 둔다.
-            if (not is_elongated) and aspect < ISOTROPIC_ASPECT_MAX and major <= float(open_gap_cm) - ISOTROPIC_GAP_MARGIN_CM:
+            # 단, 서 있는 보라 종이팩(paper_pack)은 짧은 3.5cm 변 정렬을 유지해야 하므로 중립 J5 우선 덮어쓰기를 건너뛴다.
+            if (
+                not standing_pack
+                and (not is_elongated)
+                and aspect < ISOTROPIC_ASPECT_MAX
+                and major <= float(open_gap_cm) - ISOTROPIC_GAP_MARGIN_CM
+            ):
                 j5_lo, j5_hi = _j5_limits(profile)
                 def_servo = float(default_j5_deg) - float(OFFSETS_DEG[4])
                 if j5_lo <= def_servo <= j5_hi:
@@ -1230,7 +1238,7 @@ def select_grasp_strategy(
             # 기울어진 접근은 손바닥이 더 낮아지므로 계획기가 실제 IK 자세의 몸체 점으로 다시 검사한다.
             top_kw = dict(
                 top_clear_xy_cm=(round(tx, 2), round(ty, 2)),
-                top_clear_radius_cm=round(0.5 * narrow, 3),
+                top_clear_radius_cm=round(0.5 * (math.hypot(narrow, major) if standing_pack else narrow), 3),
                 top_clear_min_z_cm=round(top_eff + palm_clear, 3),
             )
         return GraspTargetSpec(
@@ -1244,7 +1252,7 @@ def select_grasp_strategy(
             reason=f"중앙 정렬 파지 (폭 {close_w:.1f}cm, {'strict_' if use_strict_j5 else ''}J5={j5s[0]:.0f}°{top_note})",
             n_aligned_j5=n_aligned,
             strict_j5=use_strict_j5,
-            allow_inward_pull=allow_reposition and mat_l == "paper",
+            allow_inward_pull=allow_reposition and mat_l == "paper" and (not standing_pack),
             **top_kw,
         )
 

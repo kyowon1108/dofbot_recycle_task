@@ -783,3 +783,64 @@ dialog.exp-dialog::backdrop {
     transition: background-color 150ms ease-out, color 150ms ease-out;
   }
 }
+
+.vision-mode-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.mode-seg {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  background: var(--color-bg-subtle);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-subtle);
+  flex: 1 1 auto;
+}
+
+.mode-btn {
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 5px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.mode-btn[aria-pressed="true"] {
+  background: var(--color-accent-solid);
+  color: var(--color-text-on-accent);
+}
+
+.clip-select {
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 5px 8px;
+}
+
+.clip-select:disabled {
+  opacity: 0.55;
+}
+
+.vision-chip {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--color-accent-tint);
+  color: var(--color-accent-text);
+  font-size: 0.68rem;
+  font-weight: 700;
+}

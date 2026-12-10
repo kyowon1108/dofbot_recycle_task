@@ -1,5 +1,5 @@
 {
-  "backend": "hybrid",
+  "backend": "yolo",
   "frames": [
     {
       "episode": "20261207_184314_paper",
@@ -195,7 +195,7 @@
       "index": 0,
       "objects": [
         {
-          "confidence": 0.54,
+          "confidence": 0.968,
           "grasp_yaw_deg": -41.47,
           "height_cm": 4.28,
           "known_object": "",
@@ -321,7 +321,7 @@
           "y_cm": 17.82
         },
         {
-          "confidence": 0.54,
+          "confidence": 0.968,
           "grasp_yaw_deg": -41.72,
           "height_cm": 4.24,
           "known_object": "",
@@ -571,20 +571,6 @@
           "width_cm": 4.98,
           "x_cm": 7.21,
           "y_cm": 22.92
-        },
-        {
-          "confidence": 0.4,
-          "grasp_yaw_deg": -35.42,
-          "height_cm": 2.04,
-          "known_object": "",
-          "length_cm": 4.06,
-          "material": "paper",
-          "posture": "mound",
-          "source": "open_world",
-          "track_id": 5,
-          "width_cm": 2.4,
-          "x_cm": -8.07,
-          "y_cm": 23.41
         }
       ],
       "sha256": "464fea83ccb2f3e35f612e3152b1cf1315dbbd46ab7df6cffd070503ee41f7af"

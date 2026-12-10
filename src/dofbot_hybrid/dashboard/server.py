@@ -9,7 +9,8 @@
   - /api/status                    카메라·보정·로봇·현황Task·모델·실험 통합 JSON
   - /api/twin/scene                3D 씬 구성 + 12-07 리본 SVG 오버레이 투영 JSON
   - /api/twin/pose                 실시간(또는 대기 자세 폴백) 3D 로봇 링크/그리퍼 기하 JSON
-  - /api/twin/vision               실시간 YOLO 검출 · 3D 좌표 · 모델 판단 미리보기 JSON
+  - /api/twin/vision               실시간 YOLO/CLIP 검출 · 3D 좌표 · 모델 판단 미리보기 JSON
+  - /api/twin/vision_mode          GET/POST 무구동 Task 1(yolo) ↔ Task 2(yolo_clip+CLIP) 전환 JSON
   - /api/twin/preview              무구동 연속-피치 IK 경로 미리보기 JSON
   - /api/experiment/<name>         실험 README.md 원문 JSON
   - /api/calib/overlay.jpg         리본 카메라 재보정 검증 오버레이 JPEG
@@ -38,8 +39,8 @@ from ..config import PACKAGE_ROOT, load_arm_limits, load_json_config, load_sheet
 from ..grasp_strategy import select_grasp_strategy
 from ..kinematics import base_angle as _base_angle, servo_to_real, tip_state
 from ..latent_classifier import build_latent_classifier, resolve_latent_mode
+from ..live_detector import estimate_height_and_posture
 from ..orchestrator import (
-    ADJACENT_PLACED_SKIP_RADIUS_CM,
     PlanError,
     RepositionRequired,
     finger_gap_cm,
@@ -51,6 +52,8 @@ from ..perception import DetectorFactory, SceneDetector
 from ..perception.camera_checkpoint import DetectorDriftSession
 from ..perception.ghost_filter import RunStateTrustPolicy
 from ..perception.tuning import dataclass_from_mapping, section as _tuning_section
+from ..siglip2_judge import build_siglip2_material_judge
+from ..vision_bridge import DetectedObject
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
 from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
 from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
@@ -60,13 +63,19 @@ _BODY_RE = re.compile(r"^body_(base_link|link[1-5])_(black|brass|dark|green|silv
 _GRIPPER_RE = re.compile(r"^(arm_link5|[lr]link[1-3])\.STL$")
 
 # 대시보드 비전 오버레이·전략 미리보기 전역 상수
-DASHBOARD_VISION_TTL_S: float = 1.2  # 비전 추론 결과 캐시 유지 시간(s)
-DASHBOARD_ADJACENT_SKIP_RADIUS_CM: float = 9.2  # 이미 정렬 완료된 색종이 인접 물체 제외 반경(cm)
+DASHBOARD_VISION_TTL_S: float = 0.35  # 비전 추론 결과 캐시 유지 시간(s)
 JAW_HALF_SPAN_PREVIEW_CM: float = 2.2  # 오버레이 파지 축 양끝 점 표시 반경(cm)
+VISION_MODES = ("task1_yolo", "task2_yolo_clip")
+CLIP_MODELS = ("siglip2", "openai_clip")
+KNOWN_OBJECT_KO: Dict[str, str] = {
+    "paper_pack": "보라 종이팩",
+    "chocopie": "초코파이",
+}
 PRIMITIVE_KO_LABELS: Dict[str, str] = {
     "rim_pinch": "림 집기",
     "taper_body_enclose": "몸통 집기",
-    "inverted_body_enclose": "뒤집힌 컵 몸통",
+    "inverted_body_enclose": "뒤집힌 몸통",
+    "edge_pinch": "모서리 집기",
     "reposition": "사전 재배치",
     "center_enclose": "중앙",
 }  # 파지 전략 한글 표시 매핑
@@ -100,16 +109,32 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._vision_cache: Optional[Dict[str, Any]] = None
         self._vision_ts: float = 0.0
         self._detector: Optional[SceneDetector] = None
+        self._detectors: Dict[str, SceneDetector] = {}
+        self._latent_clf: Any = None
+        self._clip_judges: Dict[str, Any] = {}
+        self._ik_cache: Dict[Any, Dict[str, Any]] = {}
+        vision_cfg = load_json_config("vision.json")
+        default_backend = DetectorFactory.resolve_backend(proposal_backend, vision_cfg)
+        self.vision_mode: str = "task2_yolo_clip" if default_backend == "yolo_clip" else "task1_yolo"
+        default_clip = str((vision_cfg.get("siglip2_judge") or {}).get("model", "siglip2"))
+        self.clip_model: str = default_clip if default_clip in CLIP_MODELS else "siglip2"
         self._camera_drift: Optional[DetectorDriftSession] = None
         self.vision_ttl_s: float = DASHBOARD_VISION_TTL_S
         super().__init__(server_address, DashboardHandler)
 
     def server_close(self) -> None:
         super().server_close()
-        det = getattr(self, "_detector", None)
-        if det is not None:
+        closed: set[int] = set()
+        for det in [getattr(self, "_detector", None), *getattr(self, "_detectors", {}).values()]:
+            if det is not None and id(det) not in closed:
+                closed.add(id(det))
+                try:
+                    det.close()
+                except Exception:
+                    pass
+        for judge in getattr(self, "_clip_judges", {}).values():
             try:
-                det.close()
+                judge.close()
             except Exception:
                 pass
 
@@ -286,11 +311,44 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     }
 
                 try:
-                    if srv._detector is None:
-                        # 실기(run_real_round.py)와 같은 팩토리·설정(configs/vision.json)으로 통합 검출기를 생성한다.
+                    vision_mode = str(getattr(srv, "vision_mode", "task1_yolo"))
+                    clip_model = str(getattr(srv, "clip_model", "siglip2"))
+                    detectors_map = getattr(srv, "_detectors", None)
+                    if isinstance(detectors_map, dict):
+                        target_backend = (
+                            "yolo_clip"
+                            if vision_mode == "task2_yolo_clip"
+                            else DetectorFactory.resolve_backend(getattr(srv, "proposal_backend", None))
+                        )
+                        if target_backend not in detectors_map:
+                            latent_mode = resolve_latent_mode()
+                            eff_latent_mode = (
+                                "assist"
+                                if (target_backend in ("open_world", "hybrid", "yolo_clip") and latent_mode == "shadow")
+                                else latent_mode
+                            )
+                            latent_clf = getattr(srv, "_latent_clf", None)
+                            if latent_clf is None and eff_latent_mode != "off":
+                                latent_clf = build_latent_classifier(mode=eff_latent_mode)
+                                if latent_clf is not None:
+                                    latent_clf.warmup()
+                                srv._latent_clf = latent_clf
+                            detectors_map[target_backend] = DetectorFactory.create(
+                                target_backend,
+                                latent_classifier=latent_clf,
+                                latent_mode=eff_latent_mode,
+                                fast_only=fast_only_flag,
+                            )
+                        srv._detector = detectors_map[target_backend]
+                    elif srv._detector is None:
+                        # 호환 폴백: 실기와 같은 팩토리·설정(configs/vision.json)으로 통합 검출기 생성
                         latent_mode = resolve_latent_mode()
                         backend_name = DetectorFactory.resolve_backend(getattr(srv, "proposal_backend", None))
-                        eff_latent_mode = "assist" if (backend_name in ("open_world", "hybrid") and latent_mode == "shadow") else latent_mode
+                        eff_latent_mode = (
+                            "assist"
+                            if (backend_name in ("open_world", "hybrid", "yolo_clip") and latent_mode == "shadow")
+                            else latent_mode
+                        )
                         latent_clf = build_latent_classifier(mode=eff_latent_mode)
                         if latent_clf is not None:
                             latent_clf.warmup()
@@ -320,6 +378,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             not occ_trusted and arm_state["online"] and not arm_state["arm_busy"]
                         )))
                     frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
+                    t_det0 = time.perf_counter()
                     if isinstance(srv._detector, SceneDetector):
                         det_kwargs: Dict[str, Any] = dict(occupied_sheets=occ_sheets, fast_only=fast_only_flag)
                         if getattr(srv._detector, "supports_arm_mask", False):
@@ -328,14 +387,89 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         batch = srv._detector.detect(frame, **det_kwargs)
                     else:
                         batch = srv._detector.detect_frame(frame)
+                    detect_ms = round((time.perf_counter() - t_det0) * 1000.0, 1)
                     bins = load_sheets_5cm().get("bins", {})
                     orch_settings = load_orchestrator_settings("conservative")
                     orch_materials = orch_settings.materials
                     open_gap_cm = round(float(finger_gap_cm(40.0)), 2)
                     start_q = list(orch_settings.park_pose_deg)
 
-                    objects_out: List[Dict[str, Any]] = []
+                    # Task 2(yolo_clip)일 때 other 또는 latent 이견 강등 물체에 순수 CLIP 판정기 실행
+                    clip_judge = None
+                    clip_total_ms = 0.0
+                    demoted_ids = set(getattr(batch, "latent_demoted_ids", ()) or ())
+                    if vision_mode == "task2_yolo_clip":
+                        judges_map = getattr(srv, "_clip_judges", None)
+                        if isinstance(judges_map, dict):
+                            if clip_model not in judges_map:
+                                judges_map[clip_model] = build_siglip2_material_judge(PACKAGE_ROOT / "models", model=clip_model)
+                            clip_judge = judges_map[clip_model]
+
+                    resolved_preview_objs: List[DetectedObject] = []
+                    pre_items: List[Dict[str, Any]] = []
                     for obj in batch.objects:
+                        clip_info: Optional[Dict[str, Any]] = None
+                        eff_obj = obj
+                        if clip_judge is not None and (obj.material == "other" or obj.track_id in demoted_ids):
+                            crop_bgr = (getattr(batch, "crops_bgr", {}) or {}).get(obj.track_id)
+                            if crop_bgr is not None:
+                                try:
+                                    c_res, c_score = clip_judge.classify_with_score(crop_bgr)
+                                    clip_total_ms += float(c_res.latency_ms)
+                                    clip_info = {
+                                        "model": clip_model,
+                                        "label": c_res.label,
+                                        "raw_response": c_res.raw_response,
+                                        "lse_score": round(float(c_score.lse_score), 4) if c_score is not None else None,
+                                        "material_margin": round(float(c_score.material_margin), 4) if c_score is not None else None,
+                                        "top_id_bucket": c_score.top_id_bucket if c_score is not None else None,
+                                        "top_ood_bucket": c_score.top_ood_bucket if c_score is not None else None,
+                                        "latency_ms": round(float(c_res.latency_ms), 1),
+                                        "reason": c_res.reason,
+                                    }
+                                    if c_res.label in ("paper", "vinyl", "plastic") and c_res.label != obj.material:
+                                        if not (obj.material == "plastic" and c_res.label in ("paper", "vinyl")):
+                                            new_pos, new_h = estimate_height_and_posture(
+                                                c_res.label,
+                                                obj.x_cm,
+                                                obj.y_cm,
+                                                obj.width_cm,
+                                                obj.length_cm,
+                                                (math.cos(math.radians(obj.grasp_yaw_deg)), math.sin(math.radians(obj.grasp_yaw_deg))),
+                                            )
+                                            eff_obj = DetectedObject(
+                                                track_id=obj.track_id,
+                                                material=c_res.label,
+                                                confidence=obj.confidence,
+                                                x_cm=obj.x_cm,
+                                                y_cm=obj.y_cm,
+                                                width_cm=obj.width_cm,
+                                                length_cm=obj.length_cm,
+                                                height_cm=new_h if obj.material == "other" else obj.height_cm,
+                                                source="local_vlm",
+                                                posture=new_pos if obj.material == "other" else obj.posture,
+                                                grasp_yaw_deg=obj.grasp_yaw_deg,
+                                                known_object=getattr(obj, "known_object", ""),
+                                            )
+                                    elif c_res.label == "other":
+                                        eff_obj = DetectedObject(
+                                            track_id=obj.track_id,
+                                            material="other",
+                                            confidence=obj.confidence,
+                                            x_cm=obj.x_cm,
+                                            y_cm=obj.y_cm,
+                                            width_cm=obj.width_cm,
+                                            length_cm=obj.length_cm,
+                                            height_cm=obj.height_cm,
+                                            source="local_vlm",
+                                            posture=obj.posture,
+                                            grasp_yaw_deg=obj.grasp_yaw_deg,
+                                            known_object=getattr(obj, "known_object", ""),
+                                        )
+                                except Exception as clip_exc:
+                                    clip_info = {"model": clip_model, "error": str(clip_exc)}
+                        resolved_preview_objs.append(eff_obj)
+                        obj = eff_obj
                         box = batch.boxes_px.get(obj.track_id)
                         box_list = [int(v) for v in box] if box is not None else []
                         poly_px = batch.masks_px.get(obj.track_id, [])
@@ -387,6 +521,93 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             allow_rim_pinch=True,
                             cup_obs=cup_obs,
                         )
+                        pre_items.append(
+                            {
+                                "obj": obj,
+                                "clip_info": clip_info,
+                                "box_list": box_list,
+                                "poly_px": poly_px,
+                                "footprint_cm": footprint_cm,
+                                "grasp_axis_px": grasp_axis_px,
+                                "obj_overlaps": obj_overlaps,
+                                "center_px": center_px,
+                                "sheet_center": sheet_center,
+                                "dist_sheet": dist_sheet,
+                                "on_target_sheet": on_target_sheet,
+                                "on_wrong_sheet": on_wrong_sheet,
+                                "cup_obs": cup_obs,
+                                "spec": spec,
+                            }
+                        )
+
+                    ordered_objs = _select_candidates(
+                        resolved_preview_objs,
+                        orch_settings,
+                        footprint_fn=lambda o: batch.footprints_cm.get(o.track_id),
+                    )
+                    ordered_ids = {o.track_id: idx for idx, o in enumerate(ordered_objs)}
+                    ik_cache = getattr(srv, "_ik_cache", None)
+                    scene_sig = tuple(
+                        sorted(
+                            (
+                                o.material,
+                                round(float(o.x_cm) / 2.0),
+                                round(float(o.y_cm) / 2.0),
+                                str(getattr(o, "posture", "")),
+                            )
+                            for o in resolved_preview_objs
+                        )
+                    )
+
+                    def _ik_cache_key(o: DetectedObject, cup_obs_o: Any = None):
+                        return (
+                            o.material,
+                            round(float(o.x_cm) * 2.0),
+                            round(float(o.y_cm) * 2.0),
+                            str(getattr(o, "posture", "")),
+                            str(getattr(o, "known_object", "")),
+                            round(float(o.width_cm) * 2.0),
+                            round(float(o.length_cm) * 2.0),
+                            round(float(o.height_cm) * 2.0),
+                            round(float(getattr(o, "grasp_yaw_deg", 0.0)) / 5.0),
+                            getattr(cup_obs_o, "posture", None) if cup_obs_o is not None else None,
+                            bool(getattr(cup_obs_o, "shape_untrusted", False)) if cup_obs_o is not None else False,
+                            scene_sig,
+                        )
+
+                    pre_by_tid = {it["obj"].track_id: it for it in pre_items}
+                    # 캐시에 없는 물체 중 가장 우선순위가 높은 1개만 동기 IK를 계산해 실시간 지연을 막는다.
+                    first_uncached_tid: Optional[int] = None
+                    for cand_o in ordered_objs:
+                        c_cup = (pre_by_tid.get(cand_o.track_id) or {}).get("cup_obs")
+                        ck = _ik_cache_key(cand_o, c_cup)
+                        if ik_cache is None or ck not in ik_cache:
+                            first_uncached_tid = cand_o.track_id
+                            break
+                    if first_uncached_tid is None:
+                        for item in pre_items:
+                            ck = _ik_cache_key(item["obj"], item["cup_obs"])
+                            if ik_cache is None or ck not in ik_cache:
+                                first_uncached_tid = item["obj"].track_id
+                                break
+
+                    objects_out: List[Dict[str, Any]] = []
+                    for item in pre_items:
+                        obj = item["obj"]
+                        clip_info = item["clip_info"]
+                        box_list = item["box_list"]
+                        poly_px = item["poly_px"]
+                        footprint_cm = item["footprint_cm"]
+                        grasp_axis_px = item["grasp_axis_px"]
+                        obj_overlaps = item["obj_overlaps"]
+                        center_px = item["center_px"]
+                        sheet_center = item["sheet_center"]
+                        dist_sheet = item["dist_sheet"]
+                        on_target_sheet = item["on_target_sheet"]
+                        on_wrong_sheet = item["on_wrong_sheet"]
+                        cup_obs = item["cup_obs"]
+                        spec = item["spec"]
+
                         width_ok = spec is not None
                         grasp_primitive = spec.grasp_primitive if spec is not None else "too_wide"
                         gx, gy = spec.target_xy_cm if spec is not None else (obj.x_cm, obj.y_cm)
@@ -400,57 +621,90 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         shoulder_load: Optional[float] = None
                         pick_z_cm = round(float(spec.pad_z_cm), 2) if spec is not None else round(max(1.2, float(obj.height_cm) * 0.42), 2)
 
+                        ik_key = _ik_cache_key(obj, cup_obs)
                         if not width_ok:
                             ik_reason = f"폭 {obj.width_cm:.1f}cm > 열린 집게 {open_gap_cm:.1f}cm"
                         elif obj.material in orch_settings.materials:
-                            try:
-                                rim_hint = (getattr(batch, "rim_hints_cm", None) or {}).get(obj.track_id)
-                                plan = plan_pick_with_fallback(
-                                    obj,
-                                    batch.objects,
-                                    start_q,
-                                    orch_settings,
-                                    allow_rim_pinch=True,
-                                    allow_reposition=False,
-                                    footprint_cm=footprint_cm,
-                                    rim_hint_xy_cm=rim_hint,
-                                    cup_obs=cup_obs,
-                                )
-                                grasp_sol = plan.grasp
-                                grasp_primitive = plan.strategy_primitive
-                                gx, gy = float(plan.grasp_tip_cm[0]), float(plan.grasp_tip_cm[1])
-                                rec_j5 = float(grasp_sol.real_deg[4])
-                                # 손끝 기준 z를 넣어 /api/twin/preview 및 3D 유령 팔과 정합시킨다.
-                                pick_z_cm = round(float(grasp_sol.tip_cm[2]), 2)
-                                proj_z = round(float(plan.grasp_pad_z_cm), 2)
-                                ik_ok = True
-                                ik_mode = grasp_sol.approach_class
-                                shoulder_load = grasp_sol.shoulder_load
-                                goal_q = list(grasp_sol.servo_deg)
-                                path_cm: List[List[float]] = []
-                                for alpha in np.linspace(0.0, 1.0, 25):
-                                    q_interp = [s_v + float(alpha) * (g_v - s_v) for s_v, g_v in zip(start_q, goal_q)]
-                                    tip_m, _, _ = tip_state(servo_to_real(q_interp))
-                                    path_cm.append([round(float(v) * 100.0, 2) for v in tip_m])
-                                ik_preview_obj = {
-                                    "path_ok": True,
-                                    "profile": plan.profile or grasp_sol.profile,
-                                    "approach_class": grasp_sol.approach_class,
-                                    "tilt_from_vertical_deg": grasp_sol.tilt_from_vertical_deg,
-                                    "shoulder_load": grasp_sol.shoulder_load,
-                                    "body_low_cm": grasp_sol.body_low_cm,
-                                    "pad_low_cm": grasp_sol.pad_low_cm,
-                                    "tip_cm": list(grasp_sol.tip_cm),
-                                    "servo_deg": goal_q,
-                                    "geometry": compute_robot_geometry(goal_q),
-                                    "path_cm": path_cm,
-                                }
-                            except (PlanError, RepositionRequired) as plan_exc:
+                            if ik_cache is not None and ik_key in ik_cache:
+                                cached_ik = ik_cache[ik_key]
+                                grasp_primitive = cached_ik["grasp_primitive"]
+                                gx, gy = cached_ik["gx"], cached_ik["gy"]
+                                rec_j5 = cached_ik["rec_j5"]
+                                pick_z_cm = cached_ik["pick_z_cm"]
+                                proj_z = cached_ik["proj_z"]
+                                ik_ok = cached_ik["ik_ok"]
+                                ik_mode = cached_ik["ik_mode"]
+                                shoulder_load = cached_ik["shoulder_load"]
+                                ik_reason = cached_ik["ik_reason"]
+                                ik_preview_obj = cached_ik["ik_preview"]
+                            elif obj.track_id == first_uncached_tid:
+                                try:
+                                    rim_hint = (getattr(batch, "rim_hints_cm", None) or {}).get(obj.track_id)
+                                    plan = plan_pick_with_fallback(
+                                        obj,
+                                        resolved_preview_objs,
+                                        start_q,
+                                        orch_settings,
+                                        allow_rim_pinch=True,
+                                        allow_reposition=False,
+                                        footprint_cm=footprint_cm,
+                                        rim_hint_xy_cm=rim_hint,
+                                        cup_obs=cup_obs,
+                                    )
+                                    grasp_sol = plan.grasp
+                                    grasp_primitive = plan.strategy_primitive
+                                    gx, gy = float(plan.grasp_tip_cm[0]), float(plan.grasp_tip_cm[1])
+                                    rec_j5 = float(grasp_sol.real_deg[4])
+                                    # 손끝 기준 z를 넣어 /api/twin/preview 및 3D 유령 팔과 정합시킨다.
+                                    pick_z_cm = round(float(grasp_sol.tip_cm[2]), 2)
+                                    proj_z = round(float(plan.grasp_pad_z_cm), 2)
+                                    ik_ok = True
+                                    ik_mode = grasp_sol.approach_class
+                                    shoulder_load = grasp_sol.shoulder_load
+                                    goal_q = list(grasp_sol.servo_deg)
+                                    path_cm: List[List[float]] = []
+                                    for alpha in np.linspace(0.0, 1.0, 25):
+                                        q_interp = [s_v + float(alpha) * (g_v - s_v) for s_v, g_v in zip(start_q, goal_q)]
+                                        tip_m, _, _ = tip_state(servo_to_real(q_interp))
+                                        path_cm.append([round(float(v) * 100.0, 2) for v in tip_m])
+                                    ik_preview_obj = {
+                                        "path_ok": True,
+                                        "profile": plan.profile or grasp_sol.profile,
+                                        "approach_class": grasp_sol.approach_class,
+                                        "tilt_from_vertical_deg": grasp_sol.tilt_from_vertical_deg,
+                                        "shoulder_load": grasp_sol.shoulder_load,
+                                        "body_low_cm": grasp_sol.body_low_cm,
+                                        "pad_low_cm": grasp_sol.pad_low_cm,
+                                        "tip_cm": list(grasp_sol.tip_cm),
+                                        "servo_deg": goal_q,
+                                        "geometry": compute_robot_geometry(goal_q),
+                                        "path_cm": path_cm,
+                                    }
+                                except (PlanError, RepositionRequired) as plan_exc:
+                                    ik_ok = False
+                                    ik_reason = str(plan_exc)
+                                    ik_preview_obj = {"path_ok": False, "reason": ik_reason}
+                                if ik_cache is not None:
+                                    if len(ik_cache) >= 64:
+                                        ik_cache.pop(next(iter(ik_cache)))
+                                    ik_cache[ik_key] = {
+                                        "grasp_primitive": grasp_primitive,
+                                        "gx": gx,
+                                        "gy": gy,
+                                        "rec_j5": rec_j5,
+                                        "pick_z_cm": pick_z_cm,
+                                        "proj_z": proj_z,
+                                        "ik_ok": ik_ok,
+                                        "ik_mode": ik_mode,
+                                        "shoulder_load": shoulder_load,
+                                        "ik_reason": ik_reason,
+                                        "ik_preview": ik_preview_obj,
+                                    }
+                            else:
                                 ik_ok = False
-                                ik_reason = str(plan_exc)
-                                ik_preview_obj = {"path_ok": False, "reason": ik_reason}
-                        else:
-                            ik_reason = f"분류 외 재질: {obj.material}"
+                                ik_mode = "fast_preview"
+                                ik_reason = "대기 중 (IK 순차 계산)"
+                                ik_preview_obj = None
 
                         grasp_pt_px = srv._detector.robot_to_pixel_3d(
                             np.array([[float(gx), float(gy), proj_z]], dtype=float)
@@ -486,10 +740,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             if latent_res is not None
                             else None
                         )
+                        known_obj = str(getattr(obj, "known_object", "") or "")
                         objects_out.append(
                             {
                                 "track_id": obj.track_id,
                                 "material": obj.material,
+                                "known_object": known_obj,
+                                "known_object_ko": KNOWN_OBJECT_KO.get(known_obj, ""),
                                 "posture": eff_posture,
                                 "grasp_yaw_deg": eff_yaw_deg,
                                 "grasp_primitive": grasp_primitive,
@@ -524,25 +781,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 "ik_reason": ik_reason,
                                 "ik_preview": ik_preview_obj,
                                 "latent": latent_out,
+                                "clip_decision": clip_info,
                             }
                         )
 
-                    ordered_objs = _select_candidates(
-                        batch.objects,
-                        orch_settings,
-                        footprint_fn=lambda o: batch.footprints_cm.get(o.track_id),
-                    )
                     ordered_ids = {o.track_id: idx for idx, o in enumerate(ordered_objs)}
-                    occupied_own = {o["material"] for o in objects_out if o["on_target_sheet"]}
-                    for o in objects_out:
-                        if (
-                            (not o["on_target_sheet"])
-                            and (o["on_wrong_sheet"] is None)
-                            and o["material"] in occupied_own
-                            and o["dist_to_sheet_cm"] is not None
-                            and float(o["dist_to_sheet_cm"]) <= DASHBOARD_ADJACENT_SKIP_RADIUS_CM
-                        ):
-                            o["on_target_sheet"] = True
 
                     candidates = [
                         o
@@ -606,7 +849,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "cached": False,
                         "updated_at": time.strftime("%H:%M:%S"),
                         "count": len(objects_out),
+                        "vision_mode": vision_mode,
                         "proposal_backend": getattr(srv._detector, "name", "yolo"),
+                        "clip_model": clip_model,
+                        "detect_ms": detect_ms,
+                        "clip_ms": round(clip_total_ms, 1),
                         "vision_fast_only": fast_only_flag,
                         "latent_enabled": bool(
                             getattr(srv._detector, "latent_classifier", None) is not None
@@ -682,6 +929,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/twin/pose":
             self._send_json(self._current_pose_payload(srv))
+            return
+        if path == "/api/twin/vision_mode":
+            self._send_json(
+                {
+                    "ok": True,
+                    "vision_mode": getattr(srv, "vision_mode", "task1_yolo"),
+                    "proposal_backend": (
+                        "yolo_clip"
+                        if getattr(srv, "vision_mode", "task1_yolo") == "task2_yolo_clip"
+                        else DetectorFactory.resolve_backend(getattr(srv, "proposal_backend", None))
+                    ),
+                    "clip_model": getattr(srv, "clip_model", "siglip2"),
+                    "available_modes": list(VISION_MODES),
+                    "available_clip_models": list(CLIP_MODELS),
+                }
+            )
             return
         if path == "/api/twin/vision":
             qs = parse_qs(parsed.query)
@@ -786,6 +1049,53 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         pass
                     return
         self.send_error(HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        srv: DashboardHTTPServer = self.server  # type: ignore[assignment]
+        if parsed.path != "/api/twin/vision_mode":
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self._send_json({"ok": False, "error": "Content-Length 오류"}, status=400)
+            return
+        if length <= 0 or length > 8192:
+            self._send_json({"ok": False, "error": "요청 본문 크기가 올바르지 않습니다."}, status=400)
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json({"ok": False, "error": "JSON 파싱 실패"}, status=400)
+            return
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "error": "JSON 객체가 필요합니다."}, status=400)
+            return
+
+        new_mode = body.get("vision_mode", getattr(srv, "vision_mode", "task1_yolo"))
+        new_clip = body.get("clip_model", getattr(srv, "clip_model", "siglip2"))
+        if new_mode not in VISION_MODES:
+            self._send_json({"ok": False, "error": f"지원하지 않는 vision_mode: {new_mode!r}"}, status=400)
+            return
+        if new_clip not in CLIP_MODELS:
+            self._send_json({"ok": False, "error": f"지원하지 않는 clip_model: {new_clip!r}"}, status=400)
+            return
+
+        with srv._vision_lock:
+            srv.vision_mode = str(new_mode)
+            srv.clip_model = str(new_clip)
+            srv.proposal_backend = "yolo_clip" if srv.vision_mode == "task2_yolo_clip" else "yolo"
+            srv._vision_cache = None
+            srv._vision_ts = 0.0
+        self._send_json(
+            {
+                "ok": True,
+                "vision_mode": srv.vision_mode,
+                "proposal_backend": srv.proposal_backend,
+                "clip_model": srv.clip_model,
+            }
+        )
 
 
 def create_server(

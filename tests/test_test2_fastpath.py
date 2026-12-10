@@ -93,15 +93,17 @@ def rrr():
     return mod
 
 
-def test_registry_and_vision_config_keep_task1_defaults_unchanged() -> None:
+def test_registry_and_vision_config_task12_fastpath_defaults() -> None:
     cfg = load_json_config("vision.json")
-    assert cfg["proposal_backend"] == "hybrid"
+    assert cfg["proposal_backend"] == "yolo"
+    assert cfg["test2_proposal_backend"] == "yolo_clip"
     assert "yolo_clip" in PROPOSAL_BACKENDS
     assert DetectorFactory.resolve_backend("yolo_clip") == "yolo_clip"
     yc_cfg = load_yolo_clip_config(cfg)
-    assert yc_cfg.enabled is False
+    assert yc_cfg.enabled is True
     assert yc_cfg.primary_conf_min == pytest.approx(0.55)
     assert yc_cfg.residual_overlap_max == pytest.approx(0.30)
+    assert yc_cfg.sam3_fallback_min_giant_area_px == 12000
 
 
 def test_yolo_clip_pre_dedup_skips_redundant_latent_and_adds_residual_object() -> None:
@@ -209,12 +211,43 @@ def test_yolo_clip_falls_back_gracefully_when_yoloe_fails(caplog: pytest.LogCapt
     assert any("YOLOE 제안 실패" in rec.message for rec in caplog.records)
 
 
-def test_run_real_round_exposes_yolo_clip_without_changing_default(rrr) -> None:
+def test_run_real_round_exposes_yolo_clip_and_task1_yolo_default(rrr) -> None:
     args_default = rrr._parse_args(["--approved"])
-    assert args_default.proposal_backend == "hybrid"
+    assert args_default.proposal_backend == "yolo"
+
+    args_t2_default = rrr._parse_args(["--approved", "--test2"])
+    assert args_t2_default.proposal_backend == "yolo_clip"
 
     args_yc = rrr._parse_args(["--approved", "--proposal-backend", "yolo_clip", "--test2", "--test2-siglip2"])
     assert args_yc.proposal_backend == "yolo_clip"
     assert rrr._effective_latent_mode(args_yc) == "assist"
     bridge = rrr._build_bridge(args_yc)
     assert bridge.vlm_backend == "siglip2_cascade"
+
+
+def test_yolo_clip_invokes_sam3_fallback_proposer_only_when_empty() -> None:
+    projector = VirtualNadirProjector()
+    px_b = projector.robot_xy_to_nadir_px(np.array([[10.0, 17.0]]), z_cm=0.0)[0]
+    mask_b = np.zeros((NADIR_H, NADIR_W), dtype=bool)
+    mask_b[max(0, int(px_b[1] - 20)) : min(NADIR_H, int(px_b[1] + 20)), max(0, int(px_b[0] - 20)) : min(NADIR_W, int(px_b[0] + 20))] = True
+    nadir_canvas = np.full((NADIR_H, NADIR_W, 3), 30, dtype=np.uint8)
+    nadir_canvas[mask_b] = (230, 230, 230)
+    u_f, v_f = np.meshgrid(np.arange(projector.img_w, dtype=np.float32), np.arange(projector.img_h, dtype=np.float32))
+    coords = projector.fisheye_pts_to_nadir(np.column_stack([u_f.ravel(), v_f.ravel()])).reshape(projector.img_h, projector.img_w, 2)
+    import cv2
+
+    frame_bgr = cv2.remap(nadir_canvas, coords[..., 0].astype(np.float32), coords[..., 1].astype(np.float32), cv2.INTER_LINEAR)
+
+    raw_sam3 = RawYoloeMask(mask_b, 0.85, "object", (px_b[0] - 20, px_b[1] - 20, px_b[0] + 20, px_b[1] + 20), int(mask_b.sum()))
+    sam3_fb = _FakeYoloeProposer([raw_sam3])
+    empty_yolo = DetectionBatch(objects=[], boxes_px={}, crops_bgr={})
+    det = YoloClipSceneDetector(
+        _FakeYoloScene(empty_yolo),
+        projector=projector,
+        yoloe_proposer=_FakeYoloeProposer([]),
+        fallback_proposer=sam3_fb,
+    )
+    out = det.detect(frame_bgr)
+    assert sam3_fb.calls == 1
+    assert len(out.objects) == 1
+    assert out.objects[0].material == "other"

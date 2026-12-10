@@ -1,175 +1,111 @@
 {
-  "updated_at": "01:51",
+  "updated_at": "20:20",
   "tasks": [
     {
-      "id": "bootstrap",
-      "title": "워크스페이스 · 규칙 매핑",
+      "id": "yolo-v12-latent-v31",
+      "title": "YOLO v12 · Latent v3.1 앞단 교체",
       "status": "done",
-      "owner": "Antigravity",
-      "summary": "dofbot_hybrid 8모듈, configs/*.json, YOLO v10 + SmolVLA base 배치 완료",
-      "updated_at": "16:25"
+      "owner": "Codex · Antigravity",
+      "summary": "seg26m_v12_task1_best.pt(보라 종이팩·초코파이 8/8) + latent_distill_v31_task1(OOD 거절 감소, 공구 48/48 유지)",
+      "updated_at": "19:35"
     },
     {
-      "id": "grip-diag",
-      "title": "집게(J6) 4조건 실기 진단",
+      "id": "task1-new-objects",
+      "title": "Task 1 신규 2종 · 6물체 블로커 해결",
       "status": "done",
       "owner": "Antigravity",
-      "summary": "80회 대조: 30° 출발 무반응(3/20) 확정, 40°는 0x16·0x1D 모두 0/20 무반응",
-      "updated_at": "17:06"
+      "summary": "보라 종이팩(12cm standing_top_clear)·초코파이(center 파지), 인접 스킵·뒤집힌 요플레 컵 수정 후 6/6 통과",
+      "updated_at": "20:06"
+    },
+    {
+      "id": "pure-clip-fastpath",
+      "title": "Test 2 순수 CLIP · yolo_clip · SAM 3 훅",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "VLM 완전 제거, yolo_clip(YOLOE 잔여) + 순수 CLIP(SigLIP2/OpenAI CLIP ~19ms) + SAM 3 조건부 훅 연결",
+      "updated_at": "20:15"
+    },
+    {
+      "id": "oop-legacy-split",
+      "title": "7단계 OOP 파이프라인 · 레거시 이관",
+      "status": "done",
+      "owner": "Codex · Antigravity",
+      "summary": "pipeline/stages.py 7단계 객체화 + MoGe-2/SAM2/Qwen VLM을 legacy/ 패키지로 격리(호환 shim 유지)",
+      "updated_at": "20:16"
+    },
+    {
+      "id": "dashboard-task12",
+      "title": "3D 콕핏 Task 1/2 실시간 전환 개편",
+      "status": "done",
+      "owner": "Antigravity",
+      "summary": "Task 1(yolo v12) ↔ Task 2(yolo_clip+순수 CLIP) 실시간 전환, CLIP 점수/신규 2종 시각화 (:8795)",
+      "updated_at": "20:20"
     },
     {
       "id": "cam-recal",
-      "title": "리본 카메라 + 5cm 색종이 재매핑",
+      "title": "리본 카메라 + 5cm 색종이 보정",
       "status": "done",
       "owner": "Antigravity",
-      "summary": "마커 9개 평균 1.45px + 빛 가림 실측 반영: plastic(-13.13, 8.34), vinyl(11.33, 10.94), paper(-0.1, 23.4)",
+      "summary": "plastic(-13.13, 8.34), vinyl(11.33, 10.94), paper(-0.1, 23.4), 집게 열림 40° 확정",
       "updated_at": "17:37"
     },
     {
-      "id": "option3-data",
-      "title": "옵션 3 LeRobot 이중 빌드",
-      "status": "done",
-      "owner": "Claude (t7h)",
-      "summary": "full + grasp_only LeRobot v3.0 빌더 및 19/19 테스트 통과 (set_phase 연결 예정)",
-      "updated_at": "17:19"
-    },
-    {
-      "id": "dashboard",
-      "title": "3D DOFBOT 운영 콕핏",
-      "status": "done",
-      "owner": "Antigravity",
-      "summary": "Three.js 3D CAD + 리본 실시간 SVG 오버레이 + 무구동 IK 미리보기 (:8795)",
-      "updated_at": "17:53"
-    },
-    {
-      "id": "vlm-upgrade",
-      "title": "Test 2 상위 VLM 벤치마크",
-      "status": "done",
-      "owner": "Codex (t7p)",
-      "summary": "Qwen2.5-VL-3B-Instruct 비닐 형태 재확인 도입: 9크롭 4/9 → 9/9 (플라스틱 3/3, ~734~823ms)",
-      "updated_at": "17:53"
-    },
-    {
-      "id": "hybrid-orch",
-      "title": "실기 1판 오케스트레이터",
-      "status": "done",
-      "owner": "Claude (t7w)",
-      "summary": "40/40 테스트 통과, dry-run 67.3초, 10Hz 격리 녹화 + 40° 열림 반영",
-      "updated_at": "17:57"
-    },
-    {
-      "id": "smolvla-mps",
-      "title": "SmolVLA M4 Pro MPS 검증",
-      "status": "done",
-      "owner": "Antigravity Subagent",
-      "summary": "MPS 실측(풀청크 410.7ms / 큐 21.7ms), transformers 5.24.1 호환 패치 2건",
-      "updated_at": "17:56"
-    },
-    {
       "id": "arm-load-test",
-      "title": "토크 ON 어깨 부하 실측",
+      "title": "토크 ON 부하 · 초근거리 실기 검증",
       "status": "done",
       "owner": "Antigravity",
-      "summary": "부하 65.4→76.4 전 구간 통과(|ΔJ2|≤0.94°, Δz -0.81~-0.95cm), extended_verified 승격 + 40° 반영",
-      "updated_at": "17:40"
-    },
-    {
-      "id": "near-load-test",
-      "title": "초근거리 음수 관절 실기 검증",
-      "status": "done",
-      "owner": "Antigravity",
-      "summary": "r=11→9.42cm(J3=-8.4~-16.9°) 전 구간 통과(|ΔJ3|≤0.36°, |Δxy|≤0.32cm)",
+      "summary": "extended_verified 프로필(부하 76.4, 근거리 r=9.42cm J3=-16.9° 전 구간 통과)",
       "updated_at": "18:05"
-    },
-    {
-      "id": "real-round",
-      "title": "실기 1판 Oracle 실행 + 녹화",
-      "status": "done",
-      "owner": "Antigravity",
-      "summary": "OpenWorld 풀 파이프라인 실기 1판 3/3 성공 완료(97.7s) 및 10Hz 녹화 검증",
-      "updated_at": "01:26"
-    },
-    {
-      "id": "latent-p1-v2",
-      "title": "P1 Latent DINOv2 ViT-B/14 승격",
-      "status": "done",
-      "owner": "Antigravity",
-      "summary": "dinov2_vitb14__lora_last2(MPS 31.3ms, Maha AUROC 0.9897) + softmax_maha 게이트 적용",
-      "updated_at": "00:48"
-    },
-    {
-      "id": "openworld-oop",
-      "title": "OpenWorld OOP 패키지 · 기본값 전환",
-      "status": "done",
-      "owner": "Antigravity",
-      "summary": "dofbot_hybrid.perception(SceneDetector/DetectorFactory) 승격 및 대시보드/실기 기본값 통합(441 passed)",
-      "updated_at": "01:51"
     }
   ],
   "models": [
     {
-      "category": "비전 1차 (기본)",
-      "name": "OpenWorld Engine",
-      "model_id": "YOLOE-26m-pf + MoGe-2 + SelfCalDINO + SAM2.1",
-      "role": "조명 불변 오픈월드 제안 · 3D 높이/분할 (29개+ 테스트)",
+      "category": "Task 1 비전 (기본)",
+      "name": "YOLO v12-seg",
+      "model_id": "seg26m_v12_task1_best.pt",
+      "role": "Task 1 1차 세그멘테이션(기존 4종 + 보라 종이팩 + 초코파이)",
       "status": "ready",
-      "metric": "Warm 1.73s / Fast 0.31s"
+      "metric": "mAP50-95 0.911 · ~0.66s"
+    },
+    {
+      "category": "Task 2 잔여 제안",
+      "name": "yolo_clip (YOLOE + SAM 3 훅)",
+      "model_id": "yoloe-26m-seg-pf.pt",
+      "role": "MoGe-2/SAM2 생략 경량 미지 물체 제안 + 조건부 SAM 3 폴백 훅",
+      "status": "ready",
+      "metric": "0.45~0.64s (9× 단축)"
     },
     {
       "category": "잠재 분류/OOD",
-      "name": "DINOv2 ViT-B/14 LoRA",
-      "model_id": "models/latent_distill_v2_vitb14_lora",
-      "role": "재질·자세 보조 분류 + softmax_maha OOD 게이트",
+      "name": "Latent v3.1 (DINOv2 LoRA)",
+      "model_id": "models/latent_distill_v31_task1",
+      "role": "자세·높이 보조 + Mahalanobis OOD 게이트 (공구 48/48 차단)",
       "status": "ready",
-      "metric": "31.3ms / FPR95 0%"
+      "metric": "~31ms · AUROC 0.989"
     },
     {
-      "category": "오픈월드 VLM",
-      "name": "Qwen3-VL-8B MLX",
-      "model_id": "qwen3-vl-8b-instruct-mlx-8bit",
-      "role": "OPEN_WORLD_JSON_PROMPT (OOD/미지 물체 에스컬레이션)",
+      "category": "Task 2 순수 CLIP (무-VLM)",
+      "name": "SigLIP2 / OpenAI CLIP",
+      "model_id": "ViT-B-16-SigLIP2-256 | ViT-B-16",
+      "role": "NegLabel LSE 2단계 재질 확정 · 공구 차단 (VLM 호출 0건)",
       "status": "ready",
-      "metric": "32/33 · Warm ~2.5s"
+      "metric": "~19ms · 공구 48/48"
     },
     {
-      "category": "VLA 정책",
-      "name": "SmolVLA Base",
-      "model_id": "lerobot/smolvla_base",
-      "role": "전구간 · 국소 파지 파인튜닝 베이스 (872.4 MB)",
-      "status": "ready",
-      "metric": "로컬 가중치"
-    },
-    {
-      "category": "비전 1차 (폴백)",
-      "name": "YOLO v10",
-      "model_id": "seg26m_v10_best.pt",
-      "role": "--proposal-backend yolo 전용 레거시 세그멘테이션 (54.5 MB)",
-      "status": "ready",
-      "metric": "SHA-256 검증"
-    },
-    {
-      "category": "메인 에이전트",
-      "name": "Antigravity",
-      "model_id": "Gemini 4 Neon",
-      "role": "전체 조율 · 카메라 보정 · 실기 안전 검증 · 대시보드",
+      "category": "제어 파이프라인",
+      "name": "7단계 OOP + 연속-피치 IK",
+      "model_id": "pipeline/stages.py · kinematics.py",
+      "role": "인식→재질→선택→파지→놓기→실행→확인 + 5cm 중심 놓기",
       "status": "active",
-      "metric": "오케스트레이터"
+      "metric": "6/6 오프라인 통과"
     },
     {
-      "category": "서브챗 (hc)",
-      "name": "Codex",
-      "model_id": "gpt-6.2-sol",
-      "role": "Test 2 VLM 업그레이드 · vision_bridge 벤치마크",
-      "status": "active",
-      "metric": "vlm-upgrade"
-    },
-    {
-      "category": "서브챗 (hc)",
-      "name": "Claude",
-      "model_id": "opus · effort high",
-      "role": "실기 1판 오케스트레이터 · collector set_phase 통합",
-      "status": "active",
-      "metric": "hybrid-orch"
+      "category": "레거시 보관",
+      "name": "OpenWorld · Qwen VLM",
+      "model_id": "src/dofbot_hybrid/legacy/",
+      "role": "MoGe-2/SAM2.1/Qwen3-VL-8B 격리 보관 (shim 롤백 가능)",
+      "status": "ready",
+      "metric": "격리 완료"
     }
   ]
 }

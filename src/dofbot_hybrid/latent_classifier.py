@@ -19,6 +19,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import tarfile
 import tempfile
 import time
@@ -273,10 +274,24 @@ def load_local_moge_dinov2(
         raise ValueError(f"지원하지 않는 DINOv2 변종입니다: {variant!r}")
     spec = BACKBONE_SPECS[bname]
     source = str(spec["source"])
-    cache_dir = cache_root or (Path.home() / ".cache" / "huggingface" / "hub" / source)
-    pts = sorted(p for p in cache_dir.rglob("model.pt") if not p.name.startswith("._")) if cache_dir.is_dir() else []
+    candidates: List[Path] = []
+    if cache_root is not None:
+        candidates.append(Path(cache_root))
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        candidates.append(Path(hf_home) / "hub" / source)
+    candidates.append(MODELS_DIR / "hf_cache" / "hub" / source)
+    candidates.append(Path.home() / ".cache" / "huggingface" / "hub" / source)
+
+    pts: List[Path] = []
+    for cand in candidates:
+        if cand.is_dir():
+            pts = sorted(p for p in cand.rglob("model.pt") if not p.name.startswith("._"))
+            if pts:
+                break
     if not pts:
-        raise FileNotFoundError(f"로컬 MoGe-2 DINOv2 가중치를 찾을 수 없습니다: {cache_dir}")
+        tried = ", ".join(str(c) for c in candidates)
+        raise FileNotFoundError(f"로컬 MoGe-2 DINOv2 가중치를 찾을 수 없습니다: [{tried}]")
     ckpt = torch.load(pts[0], map_location="cpu", weights_only=False)
     sd = {k.replace("encoder.backbone.", ""): v for k, v in ckpt["model"].items() if k.startswith("encoder.backbone.")}
     vit = timm.create_model(str(spec["arch"]), pretrained=False, img_size=224, init_values=1e-5, num_classes=0)

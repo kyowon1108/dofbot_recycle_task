@@ -27,12 +27,17 @@ from dofbot_hybrid.object_card import (
 from dofbot_hybrid.orchestrator import load_orchestrator_settings, select_candidates
 from dofbot_hybrid.qwen3_mlx_classifier import Qwen3MLXClassifier
 from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier
+from dofbot_hybrid.siglip2_judge import SigLIP2MaterialJudge
 from dofbot_hybrid.vision_bridge import DetectedObject, LocalVLMClassifier, VisionBridge, VLMResult
 
 SCRIPT = PACKAGE_ROOT / "scripts" / "run_real_round.py"
 CROP = Image.new("RGB", (64, 64), "gray")
 # vision.json `vlm_backend` 값별 생성 백엔드 클래스(기본값이 바뀌어도 같은 테스트가 맞는 클래스를 기대한다)
-BASE_CLASS = {"qwen25_3b": QwenMaterialClassifier, "qwen3_mlx_8b": Qwen3MLXClassifier}
+BASE_CLASS = {
+    "qwen25_3b": QwenMaterialClassifier,
+    "qwen3_mlx_8b": Qwen3MLXClassifier,
+    "siglip2_cascade": SigLIP2MaterialJudge,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -49,7 +54,10 @@ def _offline(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _pin_backend(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
     """캐시된 vision.json의 `vlm_backend`만 테스트 동안 바꾼다(object_card·run_real_round가 같은 dict를 읽는다)."""
-    monkeypatch.setitem(load_json_config("vision.json"), "vlm_backend", backend)
+    cfg = load_json_config("vision.json")
+    monkeypatch.setitem(cfg, "vlm_backend", backend)
+    if backend != "siglip2_cascade" and isinstance(cfg.get("siglip2_judge"), dict):
+        monkeypatch.setitem(cfg["siglip2_judge"], "enabled", False)
 
 
 @pytest.fixture
@@ -347,8 +355,10 @@ def test_without_flag_test2_with_judge_keeps_shared_plain_qwen(rrr) -> None:
 @pytest.mark.parametrize(("argv", "policy"), [(["--object-card"], None), (["--object-card", "card"], "card"),
                                                (["--object-card", "consensus"], "consensus"),
                                                (["--object-card", "legacy"], "legacy")])
-def test_object_card_flag_selects_policy(rrr, argv: list[str], policy: str | None) -> None:
+def test_object_card_flag_selects_policy(rrr, monkeypatch: pytest.MonkeyPatch, argv: list[str], policy: str | None) -> None:
     expected = policy or load_object_card_config().cli_default_policy
+    if expected != "legacy":
+        _pin_backend(monkeypatch, "qwen3_mlx_8b")
 
     args = rrr._parse_args(["--approved", *argv])
     bridge = rrr._build_bridge(args)

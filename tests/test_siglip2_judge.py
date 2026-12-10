@@ -65,15 +65,17 @@ def rrr():
     return mod
 
 
-def test_vision_config_has_disabled_siglip2_block_with_dev_values() -> None:
+def test_vision_config_has_siglip2_pure_clip_defaults() -> None:
     vision_cfg = load_json_config("vision.json")
     assert vision_cfg["latent_vlm_escalation"]["plastic_enabled"] is False
     cfg = load_siglip2_judge_config(vision_cfg)
-    assert cfg.enabled is False
+    assert cfg.enabled is True
     assert cfg.model_key == "siglip2"
     assert cfg.model_name == "ViT-B-16-SigLIP2-256"
     assert cfg.pretrained == "webli"
     assert cfg.offline_only is True
+    assert cfg.fallback_backend is None
+    assert cfg.ambiguous_policy == "clip_argmax"
     assert cfg.tau_lse == pytest.approx(0.1)
     assert cfg.tau_reject == pytest.approx(0.468591)
     assert cfg.tau_accept == pytest.approx(0.572969)
@@ -175,10 +177,11 @@ def test_three_branch_decision_accept_reject_ambiguous() -> None:
     assert r_rej.reason is not None and r_rej.reason.startswith("siglip2_ood_reject:metal_tool")
     assert fb.calls == []
 
-    # 3) 애매 구간 -> 기존 Qwen3 폴백 위임
-    mid = 0.5 * (cfg.tau_reject + cfg.tau_accept)
+    # 3) 애매 구간(fallback 정책) -> 기존 Qwen3 폴백 위임
+    cfg_fb = replace(cfg, fallback_backend="qwen3_mlx_8b", ambiguous_policy="fallback")
+    mid = 0.5 * (cfg_fb.tau_reject + cfg_fb.tau_accept)
     j_mid = SigLIP2MaterialJudge(
-        config=cfg,
+        config=cfg_fb,
         fallback=fb,
         score_fn=lambda _img: SigLIP2Score("paper", mid, 0.05, "paper_sheet", "metal_tool", {"paper": 0.2, "vinyl": 0.15, "plastic": 0.1}),
     )
@@ -187,8 +190,20 @@ def test_three_branch_decision_accept_reject_ambiguous() -> None:
     assert r_mid.reason == "spy_fallback"
     assert fb.calls == ["h3"]
 
-    # 4) min_material_margin 미달 -> 애매 처리로 폴백 위임
-    cfg_margin = replace(cfg, min_material_margin=0.05)
+    # 3-b) 애매 구간(순수 CLIP clip_argmax 정책) -> VLM 폴백 없이 CLIP argmax 즉시 반환
+    j_pure = SigLIP2MaterialJudge(
+        config=replace(cfg, fallback_backend=None, ambiguous_policy="clip_argmax"),
+        fallback=fb,
+        score_fn=lambda _img: SigLIP2Score("paper", mid, 0.05, "paper_sheet", "metal_tool", {"paper": 0.2, "vinyl": 0.15, "plastic": 0.1}),
+    )
+    r_pure, sc_pure = j_pure.classify_with_score(CROP_BGR, hint="h_pure")
+    assert r_pure.label == "paper"
+    assert r_pure.reason is not None and r_pure.reason.startswith("siglip2_clip_argmax:")
+    assert sc_pure is not None and sc_pure.pred_material == "paper"
+    assert fb.calls == ["h3"]  # 폴백 미호출
+
+    # 4) min_material_margin 미달(fallback 정책) -> 애매 처리로 폴백 위임
+    cfg_margin = replace(cfg_fb, min_material_margin=0.05)
     j_m = SigLIP2MaterialJudge(
         config=cfg_margin,
         fallback=fb,
@@ -283,30 +298,37 @@ def test_stage_select_preserves_hold_demoted_other_and_plastic_veto() -> None:
 
 
 def test_run_real_round_cli_test2_siglip2_is_strictly_test2_only(rrr) -> None:
-    # Task1 기본 경로는 vlm_backend=None (1비트도 불변)
+    # Task1 기본 경로는 vlm_backend=None (무-VLM, CLIP도 로드하지 않음)
     args_t1 = rrr._parse_args(["--approved"])
+    assert args_t1.proposal_backend == "yolo"
     assert args_t1.test2_siglip2 is False
     assert rrr._build_bridge(args_t1).vlm_backend is None
 
-    # --test2만 지정하고 --test2-siglip2 미지정이면 vision.json enabled=false라 기존 경로 유지
+    # --test2 기본은 test2_proposal_backend=yolo_clip + siglip2_cascade (순수 CLIP)
     args_t2 = rrr._parse_args(["--approved", "--test2"])
-    assert args_t2.test2_siglip2 is False
-    assert rrr._build_bridge(args_t2).vlm_backend is None
+    assert args_t2.proposal_backend == "yolo_clip"
+    bridge_t2 = rrr._build_bridge(args_t2)
+    assert bridge_t2.vlm_backend == "siglip2_cascade"
+    assert isinstance(bridge_t2.ensure_vlm_classifier(), SigLIP2MaterialJudge)
 
-    # --test2 없이 --test2-siglip2 단독 사용은 거부
+    # --clip-model openai_clip 지정 시 OpenAI CLIP 프리셋으로 전환
+    args_t2_oa = rrr._parse_args(["--approved", "--test2", "--clip-model", "openai_clip"])
+    bridge_oa = rrr._build_bridge(args_t2_oa)
+    clf_oa = bridge_oa.ensure_vlm_classifier()
+    assert isinstance(clf_oa, SigLIP2MaterialJudge)
+    assert clf_oa.config.model_key == "openai_clip"
+
+    # --test2 없이 --test2-siglip2 / --clip-model 단독 사용은 거부
     with pytest.raises(SystemExit):
         rrr._parse_args(["--approved", "--test2-siglip2"])
+    with pytest.raises(SystemExit):
+        rrr._parse_args(["--approved", "--clip-model", "openai_clip"])
 
-    # --test2 --test2-siglip2 지정 시에만 siglip2_cascade 연결
-    args_t2_sig = rrr._parse_args(["--approved", "--test2", "--test2-siglip2"])
-    assert args_t2_sig.test2_siglip2 is True
-    bridge = rrr._build_bridge(args_t2_sig)
-    assert bridge.vlm_backend == "siglip2_cascade"
-    assert isinstance(bridge.ensure_vlm_classifier(), SigLIP2MaterialJudge)
-
-    # vision.json siglip2_judge.enabled=True라도 Task1(--test2 없음)에서는 절대 켜지지 않음
-    cfg_enabled = dict(load_json_config("vision.json"))
-    cfg_enabled["siglip2_judge"] = {**cfg_enabled["siglip2_judge"], "enabled": True}
-    with patch.object(rrr, "load_json_config", return_value=cfg_enabled):
+    # vision.json siglip2_judge.enabled=False이면 --test2-siglip2 미지정 시 vlm_backend=None
+    cfg_disabled = dict(load_json_config("vision.json"))
+    cfg_disabled["siglip2_judge"] = {**cfg_disabled["siglip2_judge"], "enabled": False}
+    with patch.object(rrr, "load_json_config", return_value=cfg_disabled):
         assert rrr._build_bridge(args_t1).vlm_backend is None
-        assert rrr._build_bridge(args_t2).vlm_backend == "siglip2_cascade"
+        assert rrr._build_bridge(args_t2).vlm_backend is None
+        args_t2_sig = rrr._parse_args(["--approved", "--test2", "--test2-siglip2"])
+        assert rrr._build_bridge(args_t2_sig).vlm_backend == "siglip2_cascade"

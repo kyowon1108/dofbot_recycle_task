@@ -412,9 +412,11 @@ def _rank_by_blocking(
     notes: List[str],
     *,
     placed_materials: Optional[Set[str]] = None,
+    placed_adjacent_spots: Optional[Sequence[Tuple[str, float, float]]] = None,
 ) -> List[Tuple[bool, DetectedObject]]:
-    """2-2: 이미 자기 색종이 위·배치 완료 이탈 히스테리시스·인접 정렬 구역이면 제외하고, 다른 색종이를 점유(중심 또는 외곽선)하면 True로 표시한다."""
+    """2-2: 이미 자기 색종이 위·배치 완료 이탈 히스테리시스·실제 인접 배치 구역이면 제외하고, 다른 색종이를 점유(중심 또는 외곽선)하면 True로 표시한다."""
     placed_set = set(placed_materials or ())
+    adj_spots = list(placed_adjacent_spots or ())
     exit_margin = float(getattr(settings, "on_sheet_exit_margin_cm", 2.2))
     ranked: List[Tuple[bool, DetectedObject]] = []
     for obj in resolved_objects:
@@ -432,11 +434,12 @@ def _rank_by_blocking(
             if _footprint_overlaps_mat(fp, sx, sy, hx, hy):
                 notes.append(f"제외: {obj.material}#{obj.track_id} 이미 배치 완료(자기 색종이 외곽선 겹침)")
                 continue
-        if sheet is None and obj.material in occupied_own_sheets:
-            cx, cy = settings.sheet_centers_cm[obj.material]
-            if math.hypot(obj.x_cm - cx, obj.y_cm - cy) <= ADJACENT_PLACED_SKIP_RADIUS_CM:
-                notes.append(f"제외: {obj.material}#{obj.track_id} 이미 {obj.material} 색종이 인접 구역에 정렬됨")
-                continue
+        if sheet is None and adj_spots and any(
+            amat == obj.material and math.hypot(obj.x_cm - ax, obj.y_cm - ay) <= 3.5
+            for amat, ax, ay in adj_spots
+        ):
+            notes.append(f"제외: {obj.material}#{obj.track_id} 이미 {obj.material} 색종이 인접 구역에 정렬됨")
+            continue
         if sheet is None and fp is not None:
             fp_sheet = _footprint_overlaps_sheet(fp, settings.sheet_centers_cm, settings.sheet_half_cm)
             if fp_sheet is not None and fp_sheet != obj.material:
@@ -593,6 +596,7 @@ def select_candidates(
     vlm_override: Optional[str] = None,
     vlm_other_policy: str = "allow",
     placed_materials: Optional[Set[str]] = None,
+    placed_adjacent_spots: Optional[Sequence[Tuple[str, float, float]]] = None,
     vlm_context_fn: Callable[[DetectedObject], CascadeInputs | None] | None = None,
 ) -> List[DetectedObject]:
     """집을 후보를 고른다: 재질 확정(VLM 보조) 후 자기 색종이 위 물체 제외, 다른 색종이 점유·걸침 물체 최우선 회수.
@@ -625,6 +629,7 @@ def select_candidates(
         footprint_fn,
         notes,
         placed_materials=placed_materials,
+        placed_adjacent_spots=placed_adjacent_spots,
     )
 
     ranked_snapshot = list(ranked)

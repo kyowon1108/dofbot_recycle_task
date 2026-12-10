@@ -74,6 +74,7 @@ class _RoundMemory:
     missed_spots: Set[_SpotKey] = field(default_factory=set)  # 다시 시도하지 않음(놓침·포기 상한 도달)
     repositioned_materials: Set[str] = field(default_factory=set)  # 사전 재배치를 이미 한 재질(컵 1회 제한용)
     placed_materials: Set[str] = field(default_factory=set)  # 이번 판에서 이미 성공 배치한 재질(경계 지터 재집기 방지)
+    placed_adjacent_spots: List[Tuple[str, float, float]] = field(default_factory=list)  # 인접 놓기로 배치 완료한 (재질, x, y) 좌표
     pull_attempts: Dict[_SpotKey, int] = field(default_factory=dict)  # 원거리/대형 끌어오기·근거리 전도 위치별 시도 횟수
     abandoned_spots: Dict[_SpotKey, int] = field(default_factory=dict)  # 위치 키 → 포기 횟수
     profile_fallback_disabled: bool = False  # 서버가 한계 밖으로 폴백 계획을 거부한 뒤 같은 판에서 폴백 끔
@@ -342,6 +343,7 @@ class OracleOrchestrator(PickExecutor):
                 vlm_cache=getattr(self, "vlm_cache", None),
                 vlm_other_policy=getattr(self, "vlm_other_policy", "allow"),
                 placed_materials=mem.placed_materials,
+                placed_adjacent_spots=tuple(mem.placed_adjacent_spots),
                 vlm_context_fn=getattr(self.vision, "vlm_context_for", None),
             )
         )
@@ -484,6 +486,11 @@ class OracleOrchestrator(PickExecutor):
                     mem.missed_spots.add(spot)
         elif res.success:
             mem.placed_materials.add(plan.target.material)
+            if plan.target.material in self.settings.sheet_centers_cm:
+                sx, sy = self.settings.sheet_centers_cm[plan.target.material]
+                dx, dy = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
+                if "adjacent" in str(plan.drop.method) or math.hypot(dx - sx, dy - sy) > 2.6:
+                    mem.placed_adjacent_spots.append((plan.target.material, dx, dy))
             _forget_reposition(mem, plan.target, _repos_cfg(self.settings)[1])
         self._note(f"결과: {res.material}#{res.track_id} motion_ok={res.motion_ok} success={res.success} "
                    f"fail={res.failure_mode or '-'} 포기={res.abandoned} 치명={res.fatal} 경고={len(res.warnings)} "

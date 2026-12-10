@@ -3427,14 +3427,30 @@
       "vlm_calls": []
     },
     "occupied_vinyl_adjacent_skip": {
-      "candidate_order": [],
+      "candidate_order": [
+        {
+          "confidence": 0.9,
+          "grasp_yaw_deg": 0.0,
+          "height_cm": 4.0,
+          "known_object": "",
+          "length_cm": 7.0,
+          "material": "vinyl",
+          "posture": "unknown",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 10.0,
+          "x_cm": 12.0,
+          "y_cm": 19.0
+        }
+      ],
       "plan": null,
-      "planning_notes": [],
+      "planning_notes": [
+        "계획 불가: vinyl#2 (12.0,19.0): 놓기 계획 실패: 놓기 IK 해 없음"
+      ],
       "selection_notes": [
-        "제외: vinyl#2 이미 vinyl 색종이 인접 구역에 정렬됨",
         "제외: vinyl#18 이미 vinyl 색종이 위"
       ],
-      "status": "남은 대상 없음",
+      "status": "계획 가능한 대상 없음",
       "vlm_calls": []
     },
     "opened_choco_alone": {

@@ -60,6 +60,7 @@ class YoloClipConfig:
     max_area_nadir_px: int = 26000
     unocc_sheet_iou_max: float = 0.62
     dedup_iou_max: float = 0.50
+    sam3_fallback_min_giant_area_px: int = 12000
 
 
 def load_yolo_clip_config(vision_cfg: Optional[Mapping[str, Any]] = None) -> YoloClipConfig:
@@ -79,6 +80,7 @@ def load_yolo_clip_config(vision_cfg: Optional[Mapping[str, Any]] = None) -> Yol
         max_area_nadir_px=int(raw.get("max_area_nadir_px", 26000)),
         unocc_sheet_iou_max=float(raw.get("unocc_sheet_iou_max", 0.62)),
         dedup_iou_max=float(raw.get("dedup_iou_max", 0.50)),
+        sam3_fallback_min_giant_area_px=int(raw.get("sam3_fallback_min_giant_area_px", 12000)),
     )
     if not (0.0 < cfg.yoloe_conf <= 1.0):
         raise ValueError(f"yolo_clip_fastpath.yoloe_conf 범위 오류: {cfg.yoloe_conf}")
@@ -103,6 +105,7 @@ class YoloClipSceneDetector(SceneDetector):
         latent_mode: str = "assist",
         vlm_conf_threshold: Optional[float] = None,
         latent_escalation: Optional[Mapping[str, Any]] = None,
+        fallback_proposer: Optional[Any] = None,
     ) -> None:
         self.yolo = yolo
         self.config = config if config is not None else load_yolo_clip_config()
@@ -110,6 +113,7 @@ class YoloClipSceneDetector(SceneDetector):
         self._yoloe_injected = yoloe_proposer is not None
         self._yoloe: Optional[Any] = yoloe_proposer
         self._yoloe_load_failed = False
+        self.fallback_proposer: Optional[Any] = fallback_proposer
         self.latent_classifier = latent_classifier
         self.latent_mode = str(latent_mode or "assist")
         self.vlm_conf_threshold = None if vlm_conf_threshold is None else float(vlm_conf_threshold)
@@ -282,56 +286,77 @@ class YoloClipSceneDetector(SceneDetector):
             LOGGER.warning("yolo_clip YOLOE 제안 실패 → YOLO 단독 유지: %s", exc)
             return [], extra_fields, [f"yolo_clip YOLOE 오류: {exc}"], sheet_notes
 
-        if not raw_masks:
+        if not raw_masks and self.fallback_proposer is None:
             return [], extra_fields, [f"yolo_clip YOLOE 0건 ({yoloe_ms:.1f}ms)"], sheet_notes
 
         yolo_nadir_refs = self._build_yolo_nadir_masks(yolo_batch, kept_yolo)
         raw_sorted = sorted(raw_masks, key=lambda r: float(r.confidence), reverse=True)
         accepted_nadir: List[np.ndarray] = []
         pre_candidates: List[Tuple[RawYoloeMask, np.ndarray]] = []
+        cue_sources: List[str] = []
 
-        for ry in raw_sorted:
-            m = ry.mask_nadir.astype(bool) & clip_mask
-            area = int(m.sum())
-            if area < self.config.min_area_nadir_px or area > self.config.max_area_nadir_px:
-                continue
-
-            # 1) 빈 색종이 차단 (비점유 색종이 IoU > 0.62 또는 겹침 비율 > 0.65)
-            unocc_iou, unocc_ov = self._max_unoccupied_sheet_iou_and_overlap(m, occupied_sheets)
-            if unocc_iou > self.config.unocc_sheet_iou_max or unocc_ov > 0.65:
-                sheet_notes.append(f"yolo_clip 빈 색종이 제외({ry.cls_name}, iou={unocc_iou:.2f}, ov={unocc_ov:.2f})")
-                continue
-
-            # 2) Pre-dedup: 1차 고신뢰 YOLO 물체와 겹치는 제안은 latent 추론 전에 즉시 폐기!
-            overlaps_yolo = False
-            for ynmask, _, _ in yolo_nadir_refs:
-                inter = int((m & ynmask).sum())
-                if inter <= 0:
+        def _accept_raw_masks(items: Sequence[RawYoloeMask], cue_name: str) -> None:
+            for ry in items:
+                m = ry.mask_nadir.astype(bool) & clip_mask
+                area = int(m.sum())
+                if area < self.config.min_area_nadir_px or area > self.config.max_area_nadir_px:
                     continue
-                union = int((m | ynmask).sum())
-                ratio = max(float(inter) / float(max(1, union)), float(inter) / float(max(1, min(area, int(ynmask.sum())))))
-                if ratio >= self.config.residual_overlap_max:
-                    overlaps_yolo = True
-                    break
-            if overlaps_yolo:
-                continue
 
-            # 3) YOLOE 내부 중복 제거
-            dup = False
-            for prev_m in accepted_nadir:
-                inter = int((m & prev_m).sum())
-                if inter <= 0:
+                # 1) 빈 색종이 차단 (비점유 색종이 IoU > 0.62 또는 겹침 비율 > 0.65)
+                unocc_iou, unocc_ov = self._max_unoccupied_sheet_iou_and_overlap(m, occupied_sheets)
+                if unocc_iou > self.config.unocc_sheet_iou_max or unocc_ov > 0.65:
+                    sheet_notes.append(f"yolo_clip 빈 색종이 제외({ry.cls_name}, iou={unocc_iou:.2f}, ov={unocc_ov:.2f})")
                     continue
-                union = int((m | prev_m).sum())
-                small = min(area, int(prev_m.sum()))
-                if (float(inter) / float(max(1, union))) > self.config.dedup_iou_max or (float(inter) / float(max(1, small))) > 0.65:
-                    dup = True
-                    break
-            if dup:
-                continue
 
-            accepted_nadir.append(m)
-            pre_candidates.append((ry, m))
+                # 2) Pre-dedup: 1차 고신뢰 YOLO 물체와 겹치는 제안은 latent 추론 전에 즉시 폐기!
+                overlaps_yolo = False
+                for ynmask, _, _ in yolo_nadir_refs:
+                    inter = int((m & ynmask).sum())
+                    if inter <= 0:
+                        continue
+                    union = int((m | ynmask).sum())
+                    ratio = max(float(inter) / float(max(1, union)), float(inter) / float(max(1, min(area, int(ynmask.sum())))))
+                    if ratio >= self.config.residual_overlap_max:
+                        overlaps_yolo = True
+                        break
+                if overlaps_yolo:
+                    continue
+
+                # 3) 내부 중복 제거
+                dup = False
+                for prev_m in accepted_nadir:
+                    inter = int((m & prev_m).sum())
+                    if inter <= 0:
+                        continue
+                    union = int((m | prev_m).sum())
+                    small = min(area, int(prev_m.sum()))
+                    if (float(inter) / float(max(1, union))) > self.config.dedup_iou_max or (float(inter) / float(max(1, small))) > 0.65:
+                        dup = True
+                        break
+                if dup:
+                    continue
+
+                accepted_nadir.append(m)
+                pre_candidates.append((ry, m))
+                cue_sources.append(cue_name)
+
+        _accept_raw_masks(raw_sorted, "yoloe_pf")
+
+        # 3-b) 조건부 SAM 3 보강 훅: YOLOE 잔여가 없거나 거대 맞닿음 마스크가 있을 때만 선택적으로 호출
+        has_giant = any(int(m.sum()) >= self.config.sam3_fallback_min_giant_area_px for _, m in pre_candidates)
+        if self.fallback_proposer is not None and ((len(kept_yolo) == 0 and not pre_candidates) or not raw_masks or has_giant):
+            try:
+                fb_masks, fb_ms = self.fallback_proposer.propose(
+                    nadir_bgr,
+                    work,
+                    clip_mask=clip_mask,
+                    deadline_monotonic=self._deadline_monotonic,
+                )
+                fb_sorted = sorted(fb_masks, key=lambda r: float(r.confidence), reverse=True)
+                _accept_raw_masks(fb_sorted, "sam3_fallback")
+                lat_notes.append(f"yolo_clip SAM3 보강 {len(fb_masks)}건 ({fb_ms:.1f}ms)")
+            except Exception as exc:
+                LOGGER.warning("yolo_clip fallback_proposer 실패(무시): %s", exc)
 
         if not pre_candidates:
             lat_notes.append(f"yolo_clip YOLOE 잔여=0/{len(raw_masks)} ({yoloe_ms:.1f}ms)")
@@ -342,13 +367,13 @@ class YoloClipSceneDetector(SceneDetector):
             SimpleNamespace(
                 track_id=idx,
                 mask_nadir=m,
-                cue_source="yoloe_pf",
+                cue_source=cue_name,
                 confidence=float(ry.confidence),
                 valid_depth=False,
                 height_p90_cm=None,
                 ry=ry,
             )
-            for idx, (ry, m) in enumerate(pre_candidates, start=1)
+            for idx, ((ry, m), cue_name) in enumerate(zip(pre_candidates, cue_sources), start=1)
         ]
         kept_proxies, gh_notes = self._ghost_filter.filter(nadir_bgr, ghost_proxies)
         sheet_notes.extend(gh_notes)
@@ -462,6 +487,9 @@ class YoloClipSceneDetector(SceneDetector):
         out: List[DetectedObject] = []
         notes: List[str] = []
         for obj in kept_yolo:
+            if getattr(obj, "known_object", ""):
+                out.append(obj)
+                continue
             tid = int(obj.track_id)
             conf = float(obj.confidence)
             dispute_cfg = cfg

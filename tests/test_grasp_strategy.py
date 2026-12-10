@@ -172,7 +172,11 @@ class TestGraspStrategy(unittest.TestCase):
             3, "plastic", 0.95, p_cup.drop.target_xy_cm[0], p_cup.drop.target_xy_cm[1],
             5.78, 6.64, 5.38, "yolo", "lying", -167.0,
         )
-        cands_after = select_candidates((placed_plastic, placed_second, near_paper), settings)
+        cands_after = select_candidates(
+            (placed_plastic, placed_second, near_paper),
+            settings,
+            placed_adjacent_spots=[("plastic", p_cup.drop.target_xy_cm[0], p_cup.drop.target_xy_cm[1])],
+        )
         self.assertEqual([c.track_id for c in cands_after], [4])
 
         p_paper = plan_pick(near_paper, (placed_plastic, placed_second, near_paper), settings.park_pose_deg, settings)

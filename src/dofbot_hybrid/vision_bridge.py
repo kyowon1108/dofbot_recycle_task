@@ -137,6 +137,7 @@ class VisionBridge:
         vlm_conf_threshold: float | None = None,
         vlm_policy: VLMPolicy | None = None,
         vlm_backend: str | None = None,
+        clip_model: str | None = None,
     ):
         self.yolo_weights = Path(yolo_weights or default_yolo_weights())
         self.vlm_classifier: Optional[MaterialJudge] = vlm_classifier
@@ -150,6 +151,7 @@ class VisionBridge:
             raise ValueError(f"알 수 없는 VLM 결합 정책: {vlm_policy!r} (가능: {list(VLM_POLICIES)})")
         self.vlm_policy: VLMPolicy = vlm_policy
         self.vlm_backend: str | None = vlm_backend
+        self.clip_model: str | None = clip_model
         self._model = None
         self._task_spec = load_task_spec()
 
@@ -161,6 +163,7 @@ class VisionBridge:
                 self.vlm_policy,
                 MODELS_DIR / model_directory,
                 backend=self.vlm_backend,
+                clip_model=self.clip_model,
             )
         return self.vlm_classifier
 

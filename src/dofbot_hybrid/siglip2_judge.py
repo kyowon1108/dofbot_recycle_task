@@ -34,6 +34,7 @@ from .material_classifier import (
 
 LOGGER = logging.getLogger(__name__)
 TARGET_MATERIALS: Final[tuple[Literal["paper", "vinyl", "plastic"], ...]] = ("paper", "vinyl", "plastic")
+AMBIGUOUS_POLICIES: Final[tuple[Literal["fallback", "clip_argmax", "other"], ...]] = ("fallback", "clip_argmax", "other")
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +72,7 @@ class SigLIP2JudgeConfig:
     id_bucket_phrases: dict[str, tuple[str, ...]]
     ood_bucket_phrases: dict[str, tuple[str, ...]]
     explicit_other_buckets: frozenset[str]
+    ambiguous_policy: Literal["fallback", "clip_argmax", "other"] = "fallback"
 
 
 def _resolve_model_preset(
@@ -175,6 +177,9 @@ def load_siglip2_judge_config(
 
     fb = merged.get("fallback_backend")
     fallback_backend = None if fb is None or not str(fb).strip() else str(fb).strip()
+    amb_raw = str(merged.get("ambiguous_policy", "fallback")).strip().lower()
+    if amb_raw not in AMBIGUOUS_POLICIES:
+        raise ValueError(f"siglip2_judge.ambiguous_policy 오류: {amb_raw!r} (가능: {AMBIGUOUS_POLICIES})")
 
     return SigLIP2JudgeConfig(
         enabled=bool(merged.get("enabled", False)),
@@ -196,6 +201,7 @@ def load_siglip2_judge_config(
         id_bucket_phrases=id_phrases,
         ood_bucket_phrases=ood_phrases,
         explicit_other_buckets=explicit_other,
+        ambiguous_policy=amb_raw,  # type: ignore[arg-type]
     )
 
 
@@ -467,51 +473,90 @@ class SigLIP2MaterialJudge(LocalVLMClassifier):
             raise RuntimeError("SigLIP2 백엔드 로드에 실패했습니다.")
         return self._backend.score_image(rgb)
 
-    def classify_crop(self, crop_bgr: CropImage, hint: str = "") -> VLMResult:
-        """확실 수용 / 공구·비대상 명시적 other 차단 / 애매 구간 Qwen3 위임 3분기 판정."""
+    def classify_with_score(self, crop_bgr: CropImage, hint: str = "") -> tuple[VLMResult, SigLIP2Score | None]:
+        """확실 수용 / 공구·비대상 명시적 other 차단 / 애매 구간(순수 CLIP 또는 폴백) 판정과 LSE 점수를 함께 반환한다."""
         start = perf_counter()
         rgb = _to_rgb(crop_bgr)
 
         if self._score_fn is None and not self._ensure_loaded():
-            return self._delegate_to_fallback(crop_bgr, hint, start=start, fallback_reason="siglip2_load_failed")
+            return self._delegate_to_fallback(crop_bgr, hint, start=start, fallback_reason="siglip2_load_failed"), None
 
         try:
             score = self._score_fn(rgb) if self._score_fn is not None else self._backend.score_image(rgb)  # type: ignore[union-attr]
         except Exception as exc:
-            LOGGER.warning("SigLIP2 추론 실패 → 기존 판정기로 폴백합니다: %s", exc)
-            return self._delegate_to_fallback(crop_bgr, hint, start=start, fallback_reason="siglip2_infer_failed")
+            LOGGER.warning("SigLIP2 추론 실패 → 폴백으로 위임합니다: %s", exc)
+            return self._delegate_to_fallback(crop_bgr, hint, start=start, fallback_reason="siglip2_infer_failed"), None
 
         latency_ms = (perf_counter() - start) * 1000.0
 
-        # 1) 확실 수용: 재질 즉시 반환 (Qwen3 호출 생략)
+        # 1) 확실 수용: 재질 즉시 반환
         if score.lse_score >= self.config.tau_accept and score.material_margin >= self.config.min_material_margin:
-            return VLMResult(
-                label=score.pred_material,
-                raw_response=score.pred_material,
-                confidence=None,
-                latency_ms=latency_ms,
-                source="local_vlm",
-                reason=f"siglip2_accept:model={self.config.model_key},lse={score.lse_score:.4f},margin={score.material_margin:.4f}",
+            return (
+                VLMResult(
+                    label=score.pred_material,
+                    raw_response=score.pred_material,
+                    confidence=None,
+                    latency_ms=latency_ms,
+                    source="local_vlm",
+                    reason=f"siglip2_accept:model={self.config.model_key},lse={score.lse_score:.4f},margin={score.material_margin:.4f}",
+                ),
+                score,
             )
 
         # 2) 공구·비대상 부정 앵커 승리: 명시적 other 반환 (stage_select hold_demoted_other 호환)
         if score.lse_score <= self.config.tau_reject and score.top_ood_bucket in self.config.explicit_other_buckets:
-            return VLMResult(
-                label="other",
-                raw_response="other",
-                confidence=None,
-                latency_ms=latency_ms,
-                source="local_vlm",
-                reason=f"siglip2_ood_reject:{score.top_ood_bucket}:model={self.config.model_key},lse={score.lse_score:.4f}",
+            return (
+                VLMResult(
+                    label="other",
+                    raw_response="other",
+                    confidence=None,
+                    latency_ms=latency_ms,
+                    source="local_vlm",
+                    reason=f"siglip2_ood_reject:{score.top_ood_bucket}:model={self.config.model_key},lse={score.lse_score:.4f}",
+                ),
+                score,
             )
 
-        # 3) 애매 구간(tau_reject < lse < tau_accept 또는 마진 부족/비명시 부정): 기존 Qwen3 판정기 위임
-        return self._delegate_to_fallback(
-            crop_bgr,
-            hint,
-            start=start,
-            fallback_reason=f"siglip2_ambiguous:model={self.config.model_key},lse={score.lse_score:.4f}",
+        # 3) 애매 구간: 순수 CLIP 종결(clip_argmax / other) 또는 폴백
+        amb_policy = getattr(self.config, "ambiguous_policy", "fallback")
+        if amb_policy == "clip_argmax" or (self.config.fallback_backend is None and self._fallback is None and self._fallback_factory is None and amb_policy != "other"):
+            return (
+                VLMResult(
+                    label=score.pred_material,
+                    raw_response=score.pred_material,
+                    confidence=None,
+                    latency_ms=latency_ms,
+                    source="local_vlm",
+                    reason=f"siglip2_clip_argmax:model={self.config.model_key},lse={score.lse_score:.4f},margin={score.material_margin:.4f}",
+                ),
+                score,
+            )
+        if amb_policy == "other":
+            return (
+                VLMResult(
+                    label="other",
+                    raw_response="other",
+                    confidence=None,
+                    latency_ms=latency_ms,
+                    source="local_vlm",
+                    reason=f"siglip2_ambiguous_other:model={self.config.model_key},lse={score.lse_score:.4f}",
+                ),
+                score,
+            )
+        return (
+            self._delegate_to_fallback(
+                crop_bgr,
+                hint,
+                start=start,
+                fallback_reason=f"siglip2_ambiguous:model={self.config.model_key},lse={score.lse_score:.4f}",
+            ),
+            score,
         )
+
+    def classify_crop(self, crop_bgr: CropImage, hint: str = "") -> VLMResult:
+        """확실 수용 / 공구·비대상 명시적 other 차단 / 애매 구간 판정."""
+        res, _ = self.classify_with_score(crop_bgr, hint)
+        return res
 
 
 def build_siglip2_material_judge(

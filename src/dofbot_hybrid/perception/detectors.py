@@ -483,6 +483,9 @@ class HybridSceneDetector(SceneDetector):
         out: List[Any] = []
         notes: List[str] = []
         for obj in kept_yolo:
+            if getattr(obj, "known_object", ""):
+                out.append(obj)
+                continue
             tid = int(obj.track_id)
             conf = float(obj.confidence)
             # 플라스틱은 기존 종이·비닐 문턱보다 높은 확률에서만 재질 이견으로 취급한다.

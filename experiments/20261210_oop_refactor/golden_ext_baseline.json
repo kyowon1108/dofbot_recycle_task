@@ -9,32 +9,20 @@
           "time_limit_s": 360.0
         },
         {
-          "vlm_backend": "qwen3_mlx_8b",
-          "vlm_policy": "legacy",
-          "vlm_preload_ms": 0.0
-        },
-        {
-          "configured_latent_mode": "shadow",
+          "configured_latent_mode": "assist",
           "effective_latent_mode": "assist",
           "latent_connected": true,
-          "latent_mode": "assist",
-          "latent_mode_warning": "hybrid/open_world 기본 동작으로 shadow → assist 승격. --respect-vision-latent로 설정 유지 가능"
-        },
-        {
-          "open_world_fast": false,
-          "open_world_init_ms": 0.0,
-          "proposal_backend": "hybrid"
+          "latent_mode": "assist"
         },
         {
           "camera_drift": [],
           "elapsed_s": 14.819,
           "grasp_center_shifts": [],
           "latent": {
-            "configured_latent_mode": "shadow",
+            "configured_latent_mode": "assist",
             "effective_latent_mode": "assist",
             "latent_connected": true,
-            "latent_mode": "assist",
-            "latent_mode_warning": "hybrid/open_world 기본 동작으로 shadow → assist 승격. --respect-vision-latent로 설정 유지 가능"
+            "latent_mode": "assist"
           },
           "latent_shadow_log": [],
           "log": [
@@ -61,7 +49,7 @@
             "ok": true,
             "status": "already_parked"
           },
-          "proposal_backend": "hybrid",
+          "proposal_backend": "yolo",
           "stop_reason": "남은 대상 없음"
         }
       ],
@@ -71,14 +59,11 @@
           "reason": "오류: 실기 팔 구동을 위해서는 --approved 플래그가 필요합니다."
         },
         {
-          "kind": "vlm_load"
-        },
-        {
           "kind": "latent_load",
           "mode": "assist"
         },
         {
-          "backend": "hybrid",
+          "backend": "yolo",
           "kind": "detector_create",
           "latent_classifier": "골든 가짜 latent",
           "options": {
@@ -527,9 +512,6 @@
           "kind": "state"
         },
         {
-          "kind": "vlm_close"
-        },
-        {
           "kind": "run_state",
           "payload": {
             "elapsed_s": 14.819,
@@ -592,7 +574,7 @@
         "max_picks": 3,
         "n_objects": 3,
         "profile": "conservative",
-        "proposal_backend": "hybrid",
+        "proposal_backend": "yolo",
         "test2_policy": null,
         "vlm_conf_threshold": 0.55,
         "vlm_other_policy": "allow"
@@ -622,7 +604,7 @@
         "max_picks": 6,
         "n_objects": 6,
         "profile": "conservative",
-        "proposal_backend": "hybrid",
+        "proposal_backend": "yolo_clip",
         "test2_policy": "force",
         "vlm_conf_threshold": 1.01,
         "vlm_other_policy": "allow"

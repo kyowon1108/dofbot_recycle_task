@@ -159,7 +159,7 @@ class TestLatentFactory(unittest.TestCase):
 
     def test_vision_config_latent_block(self) -> None:
         lat = load_json_config("vision.json")["latent"]
-        self.assertEqual(lat["mode"], "shadow")
+        self.assertEqual(lat["mode"], "assist")
         self.assertTrue((Path(__file__).resolve().parents[1] / lat["model_dir"] / "head.pt").is_file())
         self.assertIsInstance(lat["ood_energy_threshold"], float)
 

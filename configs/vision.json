@@ -1,12 +1,15 @@
 {
   "yolo_weights": "models/yolo/seg26m_v12_task1_best.pt",
   "_yolo_weights_basis": "2026-12-10 Task1 신규 2종(보라 종이팩=paper, 초코파이=vinyl) 보강 v12(v11에서 T4 20epoch 미세조정, freeze 10, 탑뷰 52장 x4 + 오려붙이기 240장). 신규 미학습 8장(experiments/20261210_yolo_new_objects/eval_cmp_v10_v11_v12.json, 라벨 오류 3건 육안 확인 후): 종이팩 8/8 평균 0.96·최저 0.94, 초코파이 8/8(v10은 0/8 재질 오답), 기존 3종 전부 정답. 검증 27장 seg mAP50-95 v10 0.774 / v11 0.904 / v12 0.911. 롤백: models/yolo/seg26m_v10_best.pt",
-  "proposal_backend": "hybrid",
+  "proposal_backend": "yolo",
+  "_proposal_backend_basis": "2026-12-10 Task1 기본 초고속 경로 전환: YOLO v12 + Latent v3.1(assist) + task1_known_objects 규격 보정(~0.66s/프레임, VLM/MoGe-2/SAM2 미사용). 롤백: 'hybrid'.",
+  "test2_proposal_backend": "yolo_clip",
+  "_test2_proposal_backend_basis": "2026-12-10 Task2(--test2) 기본 빠른 경로: YOLO v12 1차 + YOLOE-26m-pf 잔여 + Latent v3.1 + 순수 CLIP(무-VLM, ~0.45~0.64s/프레임). 롤백: 'hybrid'.",
   "vlm_yolo_conf_threshold": 0.55,
   "vlm_model_directory": "qwen2.5-vl-3b-instruct",
   "vlm_policy": "legacy",
-  "vlm_backend": "qwen3_mlx_8b",
-  "_vlm_backend_basis": "2026-12-08 연결 경로(Qwen3MLXClassifier→qwen3_mlx_worker.py) 실측: 실기 33크롭 Qwen3-VL-8B(MLX 8bit) 32/33(paper 9/9, vinyl 7/7, plastic 16/16, 빈 색종이 1개만 plastic 오답), 9크롭 9/9. 같은 33크롭에서 qwen25_3b(MATERIAL_LABEL_PROMPT+비닐 형태 재확인) 14/33. 약점: 매트 밖 우리 4종 외 물체 11개 중 10개를 rigid plastic으로 답함(3B는 8/11, 공구 6/6 other) → YOLO other 물체를 VLM에 물을 때 플라스틱으로 넣을 위험. 되돌리기: qwen25_3b. 근거: experiments/20261208_vlm_real_crops/README.md, results_qwen3_mlx_8b.json, results_qwen25_3b_other_objects.json",
+  "vlm_backend": "siglip2_cascade",
+  "_vlm_backend_basis": "2026-12-10 순수 CLIP 전환(무-VLM): Test2 2단계 재질 판정 기본값을 siglip2_cascade(fallback_backend=null, ambiguous_policy='clip_argmax')로 전환해 레거시 Qwen VLM을 사용하지 않는다. 롤백: 'qwen3_mlx_8b' 또는 'qwen25_3b'.",
   "qwen3_mlx": {
     "python": "/Users/kapr/.venvs/dofbot_mlx_vlm/bin/python",
     "model_directory": "qwen3-vl-8b-instruct-mlx-8bit",
@@ -60,7 +63,7 @@
     "demote_margin": 0.01
   },
   "latent": {
-    "mode": "shadow",
+    "mode": "assist",
     "model_dir": "models/latent_distill_v31_task1",
     "_promoted_v31_basis": "2026-12-10 v3.1 승격(experiments/20261210_latent_v31/REPORT.md): v3에 Task1 신규 2종 크롭 추가 재학습(A100) + 공구 방향 투영 보정. Mahalanobis 문턱 -11.44755 등 v3 값 그대로 사용. 신규 미학습 8장 OOD 거절 종이팩 7→3, 초코파이 4→0. real_33 33/33, sheet_fp_267 267/267, tools_r8 48/48 유지(공구 48은 보정에도 사용해 독립 검증 미확인). 롤백: model_dir=models/latent_distill_v3_t4_korean",
     "ood_gate_mode": "mahalanobis",
@@ -72,9 +75,9 @@
     "_basis": "2026-12-08 잠재 분류기 연결(scripts/run_real_round.py --latent, dashboard/server.py 공용 팩토리 build_latent_classifier). mode: off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙. 기본 shadow 근거: .omc/handoffs/solutions-merged-20261208.md 3절 채택안(실기 2판 shadow 로그 확인 후 assist). OOD 정책 is_ood = pred_other OR energy_target < ood_energy_threshold, kNN은 정보용(회전만으로 아는 물체 kNN 0.71~0.73). ood_energy_threshold 1.47321: experiments/20261208_latent_distill/recalibrate_ood.py 실측(recalibrate_ood_result.json) — 번들 도메인 3재질 585크롭 x 회전·반전 8종 LOEO 오거절 ≤2% 동작점(93/4680=1.99%). 같은 조건 기존 thr95_energy 1.95131(ood_stats.npz)은 10.8%, 기존 에너지 AND kNN은 27.3%. 빈 색종이 오검출 2136/2136 차단 유지, 공구 6개 x8 차단은 47/48→12/48로 감소(위험). null이면 ood_stats.npz thr95_energy. is_bg_fp는 이 값과 무관(thr95_energy 기준 유지)."
   },
   "siglip2_judge": {
-    "enabled": false,
+    "enabled": true,
     "model": "siglip2",
-    "_basis": "2026-12-10 오프라인 비교 평가(experiments/20261210_clip_offline_eval/REPORT.md, results_clip_offline.json) 실측 기반 모델 선택형 2단계 MaterialJudge 경량 캐스케이드(Test2 전용, latent v3 is_ood & ~is_bg_fp 승격 크롭만 전달). 기본 enabled=false로 Task1 동작 100% 불변 유지. `model` 키로 `models`의 프리셋(`siglip2` | `openai_clip`) 또는 `model_name:pretrained` 문자열을 선택한다. 각 모델의 tau_lse·tau_reject·tau_accept는 평가 셋과 에피소드·해시가 완전 분리된 stage calibration(438장: ID 330 + other 108)에서만 선정했다. 가중치는 models/hf_cache 오프라인 전용.",
+    "_basis": "2026-12-10 순수 CLIP(무-VLM) Test2 기본 판정기 활성화: latent v3.1 is_ood & ~is_bg_fp 및 YOLOE 잔여 other 크롭만 전달한다. fallback_backend=null + ambiguous_policy='clip_argmax'로 VLM 호출을 완전히 껐다. Task1(--test2 미지정)에서는 로드/호출하지 않는다. `model` 키로 `siglip2` | `openai_clip` 전환.",
     "models": {
       "siglip2": {
         "model_name": "ViT-B-16-SigLIP2-256",
@@ -100,7 +103,8 @@
     "device": "mps",
     "input_size": 256,
     "pad_val": 114,
-    "fallback_backend": "qwen3_mlx_8b",
+    "fallback_backend": null,
+    "ambiguous_policy": "clip_argmax",
     "prompt_templates": [
       "a top-down photo of {}",
       "a close-up photo of {} on a dark workbench",
@@ -201,8 +205,8 @@
     ]
   },
   "yolo_clip_fastpath": {
-    "enabled": false,
-    "_basis": "2026-12-10 Test2 경량 빠른 경로(experiments/20261210_test2_fastpath/REPORT.md): YOLO v12 1차 검출 + YOLOE-26m-pf 잔여 미지 물체 제안만 수행(MoGe-2·SAM2.1·SelfCalDINO 미로드·미실행) + 1차 YOLO 겹침 사전 제거(pre-dedup)로 중복 latent 추론 제거. 기본 enabled=false 및 proposal_backend=hybrid 유지로 Task1 기본 동작 100% 불변. 실기 사용: --proposal-backend yolo_clip --test2 --test2-siglip2.",
+    "enabled": true,
+    "_basis": "2026-12-10 Test2 경량 빠른 경로(experiments/20261210_test2_fastpath/REPORT.md): YOLO v12 1차 검출 + YOLOE-26m-pf 잔여 미지 물체 제안만 수행(MoGe-2·SAM2.1·SelfCalDINO 미로드·미실행) + 1차 YOLO 겹침 사전 제거(pre-dedup) + 조건부 SAM 3 fallback_proposer 훅. Task1 기본은 proposal_backend='yolo', Test2(--test2) 기본은 test2_proposal_backend='yolo_clip'.",
     "primary_conf_min": 0.55,
     "residual_overlap_max": 0.30,
     "yoloe_conf": 0.08,
@@ -211,7 +215,8 @@
     "min_area_nadir_px": 200,
     "max_area_nadir_px": 26000,
     "unocc_sheet_iou_max": 0.62,
-    "dedup_iou_max": 0.50
+    "dedup_iou_max": 0.50,
+    "sam3_fallback_min_giant_area_px": 12000
   },
   "open_world_perception": {
     "_basis": "2026-12-09 experiments/20261209_perception_drop_fix 실측(raw rest 31장 fast/full 264행, live_touching_vinyl_paper_raw, 211 raw 프레임 팔 오버레이). nadir 1px≈0.0743cm(z=0).",
