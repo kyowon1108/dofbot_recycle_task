@@ -1,0 +1,929 @@
+{
+  "objects": {
+    "paper": {
+      "track_id": 1,
+      "material": "paper",
+      "confidence": 0.95,
+      "x_cm": 4.0,
+      "y_cm": 13.0,
+      "width_cm": 5.2,
+      "length_cm": 4.8,
+      "height_cm": 4.5,
+      "source": "yolo_v10",
+      "posture": "unknown",
+      "grasp_yaw_deg": 0.0
+    },
+    "vinyl": {
+      "track_id": 2,
+      "material": "vinyl",
+      "confidence": 0.9,
+      "x_cm": 12.0,
+      "y_cm": 19.0,
+      "width_cm": 10.0,
+      "length_cm": 7.0,
+      "height_cm": 4.0,
+      "source": "yolo_v10",
+      "posture": "unknown",
+      "grasp_yaw_deg": 0.0
+    },
+    "plastic": {
+      "track_id": 3,
+      "material": "plastic",
+      "confidence": 0.85,
+      "x_cm": -12.0,
+      "y_cm": 16.0,
+      "width_cm": 4.2,
+      "length_cm": 4.2,
+      "height_cm": 8.4,
+      "source": "yolo_v10",
+      "posture": "unknown",
+      "grasp_yaw_deg": 0.0
+    },
+    "paper_edge": {
+      "track_id": 4,
+      "material": "paper",
+      "confidence": 0.94,
+      "x_cm": 7.21,
+      "y_cm": 22.91,
+      "width_cm": 4.7,
+      "length_cm": 5.2,
+      "height_cm": 3.5,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": -36.0
+    },
+    "paper_flat": {
+      "track_id": 5,
+      "material": "paper",
+      "confidence": 0.94,
+      "x_cm": -8.07,
+      "y_cm": 23.41,
+      "width_cm": 2.4,
+      "length_cm": 4.06,
+      "height_cm": 2.04,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": 0.0
+    },
+    "paper_far": {
+      "track_id": 4,
+      "material": "paper",
+      "confidence": 0.94,
+      "x_cm": -7.91,
+      "y_cm": 25.34,
+      "width_cm": 5.79,
+      "length_cm": 9.06,
+      "height_cm": 4.36,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": -46.3
+    },
+    "wrap": {
+      "track_id": 3,
+      "material": "vinyl",
+      "confidence": 0.54,
+      "x_cm": -9.23,
+      "y_cm": 16.9,
+      "width_cm": 8.95,
+      "length_cm": 12.62,
+      "height_cm": 1.93,
+      "source": "local_vlm",
+      "posture": "flat_pouch",
+      "grasp_yaw_deg": -67.47
+    },
+    "vinyl_near": {
+      "track_id": 1,
+      "material": "vinyl",
+      "confidence": 0.9485,
+      "x_cm": 2.71,
+      "y_cm": 15.56,
+      "width_cm": 7.1,
+      "length_cm": 13.49,
+      "height_cm": 2.21,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": -48.0
+    },
+    "bottle_lying": {
+      "track_id": 6,
+      "material": "plastic",
+      "confidence": 0.95,
+      "x_cm": 2.69,
+      "y_cm": 14.43,
+      "width_cm": 4.06,
+      "length_cm": 8.98,
+      "height_cm": 3.7,
+      "source": "yolo_v10",
+      "posture": "lying",
+      "grasp_yaw_deg": -92.74
+    },
+    "cup_inverted": {
+      "track_id": 7,
+      "material": "plastic",
+      "confidence": 0.95,
+      "x_cm": 2.0,
+      "y_cm": 17.0,
+      "width_cm": 4.9,
+      "length_cm": 5.0,
+      "height_cm": 6.2,
+      "source": "yolo_v10",
+      "posture": "inverted",
+      "grasp_yaw_deg": 15.0
+    },
+    "cup_lying": {
+      "track_id": 8,
+      "material": "plastic",
+      "confidence": 0.96,
+      "x_cm": -10.5,
+      "y_cm": 13.5,
+      "width_cm": 6.3,
+      "length_cm": 8.2,
+      "height_cm": 5.8,
+      "source": "yolo_v10",
+      "posture": "lying",
+      "grasp_yaw_deg": 20.0
+    },
+    "cup_standing": {
+      "track_id": 9,
+      "material": "plastic",
+      "confidence": 0.95,
+      "x_cm": -8.0,
+      "y_cm": 13.1,
+      "width_cm": 6.1,
+      "length_cm": 6.66,
+      "height_cm": 6.2,
+      "source": "yolo_v10",
+      "posture": "standing",
+      "grasp_yaw_deg": -2.6
+    },
+    "bottle_near": {
+      "track_id": 10,
+      "material": "plastic",
+      "confidence": 0.93,
+      "x_cm": -0.68,
+      "y_cm": 9.32,
+      "width_cm": 3.8,
+      "length_cm": 3.9,
+      "height_cm": 8.4,
+      "source": "yolo_v10",
+      "posture": "standing",
+      "grasp_yaw_deg": 0.0
+    },
+    "bottle_aside": {
+      "track_id": 11,
+      "material": "plastic",
+      "confidence": 0.95,
+      "x_cm": 16.8,
+      "y_cm": 5.4,
+      "width_cm": 4.2,
+      "length_cm": 7.8,
+      "height_cm": 8.4,
+      "source": "yolo_v10",
+      "posture": "standing",
+      "grasp_yaw_deg": 0.0
+    },
+    "outside": {
+      "track_id": 12,
+      "material": "paper",
+      "confidence": 0.99,
+      "x_cm": 35.0,
+      "y_cm": 5.0,
+      "width_cm": 4.6,
+      "length_cm": 5.1,
+      "height_cm": 3.4,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": 25.0
+    },
+    "behind_base": {
+      "track_id": 13,
+      "material": "vinyl",
+      "confidence": 0.9,
+      "x_cm": 0.0,
+      "y_cm": -14.0,
+      "width_cm": 4.0,
+      "length_cm": 7.0,
+      "height_cm": 2.2,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": 0.0
+    },
+    "large_unknown": {
+      "track_id": 14,
+      "material": "other",
+      "confidence": 0.9,
+      "x_cm": -8.0,
+      "y_cm": 14.0,
+      "width_cm": 4.5,
+      "length_cm": 6.0,
+      "height_cm": 3.5,
+      "source": "open_world",
+      "posture": "unknown",
+      "grasp_yaw_deg": 0.0
+    },
+    "small_unknown": {
+      "track_id": 15,
+      "material": "other",
+      "confidence": 0.9,
+      "x_cm": 0.0,
+      "y_cm": 18.0,
+      "width_cm": 1.0,
+      "length_cm": 1.4,
+      "height_cm": 0.6,
+      "source": "open_world",
+      "posture": "unknown",
+      "grasp_yaw_deg": 0.0
+    },
+    "low_paper": {
+      "track_id": 16,
+      "material": "paper",
+      "confidence": 0.3,
+      "x_cm": 0.0,
+      "y_cm": 16.0,
+      "width_cm": 4.5,
+      "length_cm": 4.5,
+      "height_cm": 3.4,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": 0.0
+    },
+    "low_plastic": {
+      "track_id": 17,
+      "material": "plastic",
+      "confidence": 0.35,
+      "x_cm": 2.69,
+      "y_cm": 14.43,
+      "width_cm": 4.06,
+      "length_cm": 8.98,
+      "height_cm": 3.7,
+      "source": "yolo_v10",
+      "posture": "lying",
+      "grasp_yaw_deg": -92.74
+    },
+    "wrap_yolo": {
+      "track_id": 3,
+      "material": "paper",
+      "confidence": 0.9378,
+      "x_cm": -8.95,
+      "y_cm": 16.65,
+      "width_cm": 8.66,
+      "length_cm": 12.23,
+      "height_cm": 4.8,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": 30.0
+    },
+    "placed_vinyl": {
+      "track_id": 18,
+      "material": "vinyl",
+      "confidence": 0.99,
+      "x_cm": 10.22,
+      "y_cm": 10.75,
+      "width_cm": 6.59,
+      "length_cm": 14.42,
+      "height_cm": 2.21,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": -59.0
+    },
+    "six_paper": {
+      "track_id": 19,
+      "material": "paper",
+      "confidence": 0.84,
+      "x_cm": -7.0,
+      "y_cm": 11.0,
+      "width_cm": 4.5,
+      "length_cm": 4.5,
+      "height_cm": 3.4,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": 0.0
+    },
+    "six_vinyl": {
+      "track_id": 20,
+      "material": "vinyl",
+      "confidence": 0.83,
+      "x_cm": 8.2,
+      "y_cm": 21.5,
+      "width_cm": 4.0,
+      "length_cm": 5.3,
+      "height_cm": 2.1,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": 20.0
+    },
+    "six_plastic": {
+      "track_id": 21,
+      "material": "plastic",
+      "confidence": 0.82,
+      "x_cm": -1.0,
+      "y_cm": 18.0,
+      "width_cm": 4.0,
+      "length_cm": 4.1,
+      "height_cm": 8.4,
+      "source": "yolo_v10",
+      "posture": "standing",
+      "grasp_yaw_deg": 0.0
+    },
+    "recorded_20261208_145802_paper": {
+      "track_id": 1,
+      "material": "paper",
+      "confidence": 0.9478,
+      "x_cm": -10.99,
+      "y_cm": 17.27,
+      "width_cm": 5.62,
+      "length_cm": 8.5,
+      "height_cm": 4.23,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": -41.29
+    },
+    "recorded_20261208_145340_vinyl": {
+      "track_id": 5,
+      "material": "vinyl",
+      "confidence": 0.9133,
+      "x_cm": -5.98,
+      "y_cm": 9.77,
+      "width_cm": 7.37,
+      "length_cm": 13.72,
+      "height_cm": 2.21,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": -112.92
+    },
+    "recorded_20261208_145510_plastic": {
+      "track_id": 1,
+      "material": "plastic",
+      "confidence": 0.9539,
+      "x_cm": -1.13,
+      "y_cm": 17.26,
+      "width_cm": 4.17,
+      "length_cm": 8.86,
+      "height_cm": 3.8,
+      "source": "yolo_v10",
+      "posture": "lying",
+      "grasp_yaw_deg": -66.41
+    },
+    "recorded_20261209_010546_paper": {
+      "track_id": 3,
+      "material": "paper",
+      "confidence": 0.8973,
+      "x_cm": 0.71,
+      "y_cm": 21.77,
+      "width_cm": 4.74,
+      "length_cm": 5.04,
+      "height_cm": 3.54,
+      "source": "yolo_v10",
+      "posture": "mound",
+      "grasp_yaw_deg": -2.38
+    },
+    "recorded_20261209_010506_vinyl": {
+      "track_id": 1,
+      "material": "vinyl",
+      "confidence": 0.9609,
+      "x_cm": 10.01,
+      "y_cm": 10.07,
+      "width_cm": 7.88,
+      "length_cm": 13.06,
+      "height_cm": 2.21,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": -34.1
+    },
+    "recorded_20261209_010726_plastic": {
+      "track_id": 1,
+      "material": "plastic",
+      "confidence": 0.559,
+      "x_cm": -15.53,
+      "y_cm": 15.67,
+      "width_cm": 4.09,
+      "length_cm": 7.6,
+      "height_cm": 4.17,
+      "source": "open_world",
+      "posture": "lying",
+      "grasp_yaw_deg": -148.56
+    },
+    "drifted_vinyl": {
+      "track_id": 18,
+      "material": "vinyl",
+      "confidence": 0.99,
+      "x_cm": 7.79,
+      "y_cm": 9.96,
+      "width_cm": 6.59,
+      "length_cm": 14.42,
+      "height_cm": 2.21,
+      "source": "yolo_v10",
+      "posture": "flat",
+      "grasp_yaw_deg": -59.0
+    }
+  },
+  "scenes": {
+    "empty": {
+      "source": "합성 빈 판",
+      "objects": []
+    },
+    "standard_three": {
+      "source": "tests/_orch_helpers.py SCENE",
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic"
+      ]
+    },
+    "paper_alone": {
+      "source": "tests/_orch_helpers.py SCENE",
+      "objects": [
+        "paper"
+      ]
+    },
+    "vinyl_alone": {
+      "source": "tests/_orch_helpers.py SCENE",
+      "objects": [
+        "vinyl"
+      ]
+    },
+    "standing_bottle": {
+      "source": "tests/_orch_helpers.py SCENE",
+      "objects": [
+        "plastic"
+      ]
+    },
+    "edge_paper": {
+      "source": "tests/test_step_c_grasp_drop.py",
+      "objects": [
+        "paper_edge"
+      ]
+    },
+    "edge_flat_paper": {
+      "source": "tests/test_step_c_grasp_drop.py",
+      "objects": [
+        "paper_flat"
+      ]
+    },
+    "far_paper_full_budget": {
+      "source": "tests/test_paper_box_and_pull_rake.py",
+      "objects": [
+        "paper_far"
+      ]
+    },
+    "far_paper_low_budget": {
+      "source": "tests/test_paper_box_and_pull_rake.py",
+      "objects": [
+        "paper_far"
+      ],
+      "remaining_s": 30
+    },
+    "far_paper_no_reposition": {
+      "source": "tests/test_paper_box_and_pull_rake.py",
+      "objects": [
+        "paper_far"
+      ],
+      "reposition": false
+    },
+    "opened_choco_with_neighbor": {
+      "source": "tests/test_step_c_grasp_drop.py",
+      "objects": [
+        "wrap",
+        "vinyl_near"
+      ],
+      "footprints": {
+        "3": [
+          [
+            -4.97,
+            23.1
+          ],
+          [
+            -5.85,
+            23.15
+          ],
+          [
+            -16.54,
+            18.72
+          ],
+          [
+            -16.23,
+            17.3
+          ],
+          [
+            -12.44,
+            11.34
+          ],
+          [
+            -11.27,
+            11.21
+          ],
+          [
+            -3.07,
+            16.51
+          ]
+        ]
+      },
+      "vlm": {
+        "3": "vinyl"
+      }
+    },
+    "opened_choco_alone": {
+      "source": "tests/test_step_c_grasp_drop.py",
+      "objects": [
+        "wrap"
+      ],
+      "footprints": {
+        "3": [
+          [
+            -4.97,
+            23.1
+          ],
+          [
+            -5.85,
+            23.15
+          ],
+          [
+            -16.54,
+            18.72
+          ],
+          [
+            -16.23,
+            17.3
+          ],
+          [
+            -12.44,
+            11.34
+          ],
+          [
+            -11.27,
+            11.21
+          ],
+          [
+            -3.07,
+            16.51
+          ]
+        ]
+      },
+      "vlm": {
+        "3": "vinyl"
+      }
+    },
+    "lying_bottle": {
+      "source": "tests/test_grasp_strategy.py",
+      "objects": [
+        "bottle_lying"
+      ]
+    },
+    "inverted_cup": {
+      "source": "tests/test_grasp_strategy.py",
+      "objects": [
+        "cup_inverted"
+      ]
+    },
+    "lying_cup": {
+      "source": "tests/test_grasp_strategy.py",
+      "objects": [
+        "cup_lying"
+      ]
+    },
+    "standing_wide_cup": {
+      "source": "tests/test_live_detector.py",
+      "objects": [
+        "cup_standing"
+      ]
+    },
+    "near_standing_bottle": {
+      "source": "tests/test_modular_ik_and_round5_fixes.py",
+      "objects": [
+        "bottle_near"
+      ]
+    },
+    "side_standing_bottle": {
+      "source": "tests/test_korean_trash_v3.py",
+      "objects": [
+        "bottle_aside"
+      ]
+    },
+    "workspace_arc_outside": {
+      "source": "파생 합성 장면(기존 테스트 물체의 위치·배치만 변경)",
+      "objects": [
+        "outside"
+      ],
+      "reposition": false
+    },
+    "workspace_behind_base": {
+      "source": "파생 합성 장면(기존 테스트 물체의 위치·배치만 변경)",
+      "objects": [
+        "behind_base"
+      ],
+      "reposition": false
+    },
+    "workspace_outside_then_feasible": {
+      "source": "파생 합성 장면(기존 테스트 물체의 위치·배치만 변경)",
+      "objects": [
+        "outside",
+        "paper"
+      ],
+      "reposition": false
+    },
+    "own_sheets_only": {
+      "source": "파생 합성 장면(기존 테스트 물체의 위치·배치만 변경)",
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic"
+      ],
+      "on_sheets": {
+        "paper": "paper",
+        "vinyl": "vinyl",
+        "plastic": "plastic"
+      }
+    },
+    "wrong_sheet_priority": {
+      "source": "파생 합성 장면(기존 테스트 물체의 위치·배치만 변경)",
+      "objects": [
+        "plastic",
+        "paper",
+        "vinyl"
+      ],
+      "on_sheets": {
+        "plastic": "vinyl"
+      }
+    },
+    "occupied_plastic_destination": {
+      "source": "파생 합성 장면(기존 테스트 물체의 위치·배치만 변경)",
+      "objects": [
+        "cup_inverted",
+        "plastic"
+      ],
+      "on_sheets": {
+        "plastic": "plastic"
+      }
+    },
+    "occupied_sheet_history": {
+      "source": "configs/orchestrator.json on_sheet_exit_margin_basis 실기 관측 위치 재현",
+      "objects": [
+        "drifted_vinyl",
+        "bottle_lying"
+      ],
+      "occupied": [
+        "vinyl"
+      ]
+    },
+    "vlm_unknown_accepted": {
+      "source": "tests/test_vlm_test2.py 및 tests/test_step_b_vlm_hybrid.py의 변형",
+      "objects": [
+        "large_unknown"
+      ],
+      "vlm": {
+        "14": "paper"
+      }
+    },
+    "vlm_unknown_abstained": {
+      "source": "tests/test_vlm_test2.py 및 tests/test_step_b_vlm_hybrid.py의 변형",
+      "objects": [
+        "large_unknown"
+      ],
+      "vlm": {
+        "14": "other"
+      }
+    },
+    "vlm_unknown_policy_skip": {
+      "source": "tests/test_vlm_test2.py 및 tests/test_step_b_vlm_hybrid.py의 변형",
+      "objects": [
+        "large_unknown",
+        "paper"
+      ],
+      "other_policy": "skip"
+    },
+    "vlm_small_noise": {
+      "source": "tests/test_vlm_test2.py 및 tests/test_step_b_vlm_hybrid.py의 변형",
+      "objects": [
+        "small_unknown",
+        "paper"
+      ]
+    },
+    "vlm_low_relabel": {
+      "source": "tests/test_vlm_test2.py 및 tests/test_step_b_vlm_hybrid.py의 변형",
+      "objects": [
+        "low_paper"
+      ],
+      "vlm": {
+        "16": "vinyl"
+      }
+    },
+    "vlm_low_abstain_keeps_yolo": {
+      "source": "tests/test_vlm_test2.py 및 tests/test_step_b_vlm_hybrid.py의 변형",
+      "objects": [
+        "low_paper"
+      ],
+      "vlm": {
+        "16": "other"
+      }
+    },
+    "vlm_plastic_demotion_veto": {
+      "source": "tests/test_vlm_test2.py 및 tests/test_step_b_vlm_hybrid.py의 변형",
+      "objects": [
+        "low_plastic"
+      ],
+      "vlm": {
+        "17": "paper"
+      }
+    },
+    "latent_material_dispute": {
+      "source": "tests/test_korean_trash_v3.py CHOCO 및 가짜 latent 이견",
+      "objects": [
+        "wrap_yolo"
+      ],
+      "footprints": {
+        "3": [
+          [
+            -4.97,
+            23.1
+          ],
+          [
+            -5.85,
+            23.15
+          ],
+          [
+            -16.54,
+            18.72
+          ],
+          [
+            -16.23,
+            17.3
+          ],
+          [
+            -12.44,
+            11.34
+          ],
+          [
+            -11.27,
+            11.21
+          ],
+          [
+            -3.07,
+            16.51
+          ]
+        ]
+      },
+      "latent": {
+        "3": {
+          "material": "vinyl",
+          "probs_mat": {
+            "vinyl": 0.91
+          }
+        }
+      },
+      "vlm": {
+        "3": "vinyl"
+      }
+    },
+    "latent_ood_vlm_abstains": {
+      "source": "tests/test_step_b_vlm_hybrid.py의 OOD 보류 변형",
+      "objects": [
+        "wrap_yolo",
+        "bottle_lying"
+      ],
+      "latent": {
+        "3": {
+          "material": "vinyl",
+          "mahalanobis": -19.0,
+          "is_ood": true,
+          "probs_mat": {
+            "vinyl": 0.91
+          }
+        }
+      },
+      "vlm": {
+        "3": "other"
+      }
+    },
+    "recorded_20261208_145802_paper": {
+      "source": "datasets/real_raw/20261208_145802_paper/meta.json target_obs 단독 재생",
+      "objects": [
+        "recorded_20261208_145802_paper"
+      ]
+    },
+    "recorded_20261208_145340_vinyl": {
+      "source": "datasets/real_raw/20261208_145340_vinyl/meta.json target_obs 단독 재생",
+      "objects": [
+        "recorded_20261208_145340_vinyl"
+      ]
+    },
+    "recorded_20261208_145510_plastic": {
+      "source": "datasets/real_raw/20261208_145510_plastic/meta.json target_obs 단독 재생",
+      "objects": [
+        "recorded_20261208_145510_plastic"
+      ]
+    },
+    "recorded_20261209_010546_paper": {
+      "source": "datasets/real_raw/20261209_010546_paper/meta.json target_obs 단독 재생",
+      "objects": [
+        "recorded_20261209_010546_paper"
+      ]
+    },
+    "recorded_20261209_010506_vinyl": {
+      "source": "datasets/real_raw/20261209_010506_vinyl/meta.json target_obs 단독 재생",
+      "objects": [
+        "recorded_20261209_010506_vinyl"
+      ]
+    },
+    "recorded_20261209_010726_plastic": {
+      "source": "datasets/real_raw/20261209_010726_plastic/meta.json target_obs 단독 재생",
+      "objects": [
+        "recorded_20261209_010726_plastic"
+      ]
+    },
+    "interior_preferred_over_far_paper": {
+      "source": "tests/test_paper_box_and_pull_rake.py",
+      "objects": [
+        "paper_far",
+        "bottle_lying"
+      ],
+      "remaining_s": 30
+    },
+    "occupied_vinyl_adjacent_skip": {
+      "source": "tests/test_live_detector.py의 정렬 물체와 공용 물체 합성",
+      "objects": [
+        "vinyl",
+        "placed_vinyl"
+      ]
+    },
+    "no_occupied_sheet_history": {
+      "source": "configs/orchestrator.json on_sheet_exit_margin_basis 실기 관측 위치 재현",
+      "objects": [
+        "drifted_vinyl",
+        "bottle_lying"
+      ],
+      "occupied": []
+    }
+  },
+  "rounds": {
+    "three_default": {
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic"
+      ],
+      "n_objects": null
+    },
+    "six_explicit": {
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic",
+        "six_paper",
+        "six_vinyl",
+        "six_plastic"
+      ],
+      "n_objects": 6
+    },
+    "three_deadline": {
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic"
+      ],
+      "n_objects": 3,
+      "first_vision_remaining_s": 0
+    },
+    "six_deadline": {
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic",
+        "six_paper",
+        "six_vinyl",
+        "six_plastic"
+      ],
+      "n_objects": 6,
+      "first_vision_remaining_s": 0
+    },
+    "six_endgame": {
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic",
+        "six_paper",
+        "six_vinyl",
+        "six_plastic"
+      ],
+      "n_objects": 6,
+      "first_vision_remaining_s": 5
+    },
+    "three_retry": {
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic"
+      ],
+      "n_objects": 3,
+      "fail_first_verification": true
+    },
+    "three_fatal": {
+      "objects": [
+        "paper",
+        "vinyl",
+        "plastic"
+      ],
+      "n_objects": 3,
+      "disconnected_at": 3
+    }
+  }
+}
