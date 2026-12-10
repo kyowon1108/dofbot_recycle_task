@@ -48,6 +48,8 @@
   "latent_vlm_escalation": {
     "_basis": "2026-12-09 실기 실패(초코파이 과자봉지: YOLO v10 paper 0.9378 ≥ 0.55라 VLM 미상정, latent v2는 paper→vinyl·OOD로 이견이었으나 shadow 기록만 됨) 대응. YOLO 고신뢰여도 latent가 OOD이거나 재질 최댓값이 YOLO와 다르면(확률 ≥ min_latent_material_prob) HybridSceneDetector가 신뢰도를 vlm_yolo_conf_threshold - demote_margin으로 강등하고 stage_select._resolve_materials가 VLM 재판정 대상으로 승격한다(VisionBridge.classify_with_fallback(test2=True)로 고신뢰 우회 해제). 라벨은 VLM만 바꾼다(latent 단독 재라벨 없음). 승격 대상은 yolo_materials(paper·vinyl) + plastic_enabled일 때 plastic(키 미지정 시 실기 경로 DetectorFactory가 true로 채움, 생성자 직접 호출은 yolo_materials 기준 false). 2026-12-09 Step B 갱신: plastic은 OOD 또는 latent 재질 이견 확률 ≥ 0.70(min_latent_material_prob와 0.70 중 큰 값)일 때만 강등해 VLM에 다시 묻는다(미학습 공구·장난감 플라스틱 오탐 대응). 단 고신뢰 YOLO plastic을 VLM이 paper·vinyl로 바꾸는 하향은 stage_select가 차단해 plastic 라벨을 유지한다(재라벨 규칙 높이 ≤4.8cm가 세운 병 8.4cm보다 낮아지는 접근 충돌 위험, 코드 리뷰 M3). hold_demoted_other: 강등된 물체에 VLM이 명시적 other를 주면 YOLO 라벨로 되돌리지 않고 집기 대상에서 빼며 장애물로만 남긴다. 근거: experiments/20261209_t4_korean_trash/CLAUDE_FINAL_REPORT.md, .omc/handoffs/codex_step_b_vlm_hybrid_brief.md B.1·B.3",
     "hold_demoted_other": true,
+    "plastic_enabled": false,
+    "_plastic_enabled_basis": "2026-12-10 사용자 결정: Task1(우리 물체)은 YOLO v10이 자세·위치와 무관하게 plastic을 잘 맞히므로 plastic VLM 재질의를 끈다. 근거: .omc/handoffs/agy_carbon_method_review.md(OPEN_WORLD_JSON_PROMPT가 실기 플라스틱 16개 중 5개를 명시적 other로 오답 → hold_demoted_other와 결합 시 집기 포기). 끄면 plastic은 강등·재질의 대상이 아니며 paper·vinyl 재질의는 그대로. Test2(타 팀 물체)에서 켤지는 별도 결정.",
     "enabled": true,
     "on_ood": true,
     "on_material_disagree": true,
