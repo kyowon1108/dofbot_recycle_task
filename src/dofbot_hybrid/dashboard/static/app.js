@@ -277,6 +277,8 @@ function renderVision(data) {
     rim_pinch: "림 집기",
     taper_body_enclose: "몸통 집기",
     inverted_body_enclose: "뒤집힌 몸통",
+    lying_bottom_enclose: "바닥 감싸기",
+    side_enclose: "측면 수평",
     edge_pinch: "모서리 집기",
     reposition: "사전 재배치",
     center_enclose: "중앙",
@@ -607,7 +609,7 @@ function setAutoUpdate(enabled) {
   }
   if (enabled) {
     STATE.timerId = setInterval(refreshStatus, 2500);
-    STATE.visionTimerId = setInterval(() => refreshVision(false), 500);
+    STATE.visionTimerId = setInterval(() => refreshVision(false), 200);
   }
   refreshStatus();
   refreshVision(false);

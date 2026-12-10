@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from .config import get_arm_profile, load_json_config, load_task_spec
+from .grasp_policies import CupFallbackGuardPolicy, PaperPackPolicy
 from .kinematics import OFFSETS_DEG, base_angle, body_pts_m, pad_mid_offset_cm, tcp_of
 from .live_detector import CupObservation, analyze_cup_observation
 from .placement import gripper_open_deg
@@ -83,6 +84,9 @@ class GraspTargetSpec:
     top_clear_radius_cm: float = 0.0
     top_clear_min_z_cm: Optional[float] = None
     allow_inward_pull: bool = False  # 외곽 종이 파지 실패 시 기존 끌어오기 계획에 위임할 수 있는지
+    # 강체 직육면체 3D 몸체 충돌 검사용 치수 (width, length, height) cm 및 단축 yaw(deg).
+    cuboid_dims_cm: Optional[Tuple[float, float, float]] = None
+    cuboid_yaw_deg: Optional[float] = None
 
 
 def _j5_limits(profile: str) -> Tuple[float, float]:
@@ -898,7 +902,9 @@ def select_grasp_strategy(
         )
 
     # 뒤집힌 컵(막힌 바닥·빨간 원 위): 바닥 플랜지(~6.1cm)가 아닌 상단 좁은 원통 몸통(z>=3.4cm, ~4.75cm)을 대칭 파지한다.
-    if cup_obs is not None and cup_obs.is_cup_like and cup_obs.posture == "inverted" and "inverted_body_enclose" not in excluded:
+    if CupFallbackGuardPolicy.should_abort_excluded_inverted(cup_obs, excluded):
+        return None
+    if cup_obs is not None and cup_obs.is_cup_like and cup_obs.posture == "inverted":
         max_inv_w = float(open_gap_cm) - 2.0 * MIN_BODY_SIDE_CLEARANCE_CM - BODY_POSE_ERROR_CM
         upper_w = (
             float(cup_obs.bottom_width_cm)
@@ -1155,6 +1161,44 @@ def select_grasp_strategy(
                 strict_j5=True,
             )
 
+    # 보라 종이팩(paper_pack, 3.5×5.0×12.0cm) 전용 OOP 정책:
+    # - 누운 상태: ±15° 모서리 충돌·구긴종이 과압착(2.4cm)·부유 상향을 금지하고 강체 짧은 변 정렬 파지
+    # - 서 있는 상태: 1순위 수직 상단 파지(center_enclose) → 불가/얕음 시 2순위 측면 수평 파지(side_enclose)
+    if PaperPackPolicy.is_lying_pack(obj) and cfg_close_w is None:
+        pack_lying = PaperPackPolicy.build_lying_spec(
+            obj,
+            open_gap_cm=open_gap_cm,
+            profile=profile,
+            default_j5_deg=default_j5_deg,
+            aligned_j5_fn=_aligned_j5_with_count,
+            spec_cls=GraspTargetSpec,
+        )
+        if pack_lying is not None:
+            return pack_lying
+    if PaperPackPolicy.is_standing_pack(obj) and cfg_close_w is None:
+        if "center_enclose" not in excluded:
+            pack_top = PaperPackPolicy.build_standing_top_spec(
+                obj,
+                open_gap_cm=open_gap_cm,
+                profile=profile,
+                default_j5_deg=default_j5_deg,
+                material_cfg=material_cfg,
+                aligned_j5_fn=_aligned_j5_with_count,
+                spec_cls=GraspTargetSpec,
+            )
+            if pack_top is not None:
+                return pack_top
+        if "side_enclose" not in excluded:
+            pack_side = PaperPackPolicy.build_standing_side_spec(
+                obj,
+                open_gap_cm=open_gap_cm,
+                profile=profile,
+                spec_cls=GraspTargetSpec,
+            )
+            if pack_side is not None:
+                return pack_side
+        return None
+
     # 일반 물체(야쿠르트·종이·비닐 등): 짧은 변이 열린 집게 간격 안(또는 연질 구긴 종이 다각형 로컬 현<=6.47cm)이면 중앙 파지.
     # 단, 강체 길쭉한 물체는 90° 오정렬 J5 폴백을 엄격히 금지(strict_j5=True)한다.
     mat_l = str(obj.material).lower().strip()
@@ -1238,7 +1282,7 @@ def select_grasp_strategy(
             # 기울어진 접근은 손바닥이 더 낮아지므로 계획기가 실제 IK 자세의 몸체 점으로 다시 검사한다.
             top_kw = dict(
                 top_clear_xy_cm=(round(tx, 2), round(ty, 2)),
-                top_clear_radius_cm=round(0.5 * (math.hypot(narrow, major) if standing_pack else narrow), 3),
+                top_clear_radius_cm=round(0.5 * narrow, 3),
                 top_clear_min_z_cm=round(top_eff + palm_clear, 3),
             )
         return GraspTargetSpec(

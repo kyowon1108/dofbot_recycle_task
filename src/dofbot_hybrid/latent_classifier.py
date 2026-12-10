@@ -587,18 +587,24 @@ class LatentMaterialPostureClassifier:
         self.classify(np.full((96, 96, 3), self.pad_val, dtype=np.uint8))
         return round((time.perf_counter() - t0) * 1000.0, 1)
 
-    def classify(self, crop_bgr: np.ndarray) -> LatentClassification:
-        """단일 BGR 크롭에 대해 재질·자세 및 OOD 판정 결과를 반환한다(kNN은 정보용)."""
+    def classify_batch(self, crops_bgr: Sequence[np.ndarray]) -> List[LatentClassification]:
+        """여러 BGR 크롭을 1회 배치 순전파로 처리해 재질·자세·OOD 판정 목록을 반환한다."""
+        n = len(crops_bgr)
+        if n == 0:
+            return []
         t0 = time.perf_counter()
         prep_mode = str(getattr(self, "preprocess_mode", "raw"))
-        img_in = (
-            preprocess_crop_bgr(crop_bgr, pad_val=self.pad_val, apply_gray_world=("wb" in prep_mode))
-            if "wb" in prep_mode
-            else crop_bgr
-        )
-        lb = letterbox_256(img_in, size=self.input_size, pad_val=self.pad_val)
-        rgb = np.ascontiguousarray(lb[:, :, ::-1])
-        xb = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device).float().mul_(1.0 / 255.0)
+        tensors = []
+        for crop_bgr in crops_bgr:
+            img_in = (
+                preprocess_crop_bgr(crop_bgr, pad_val=self.pad_val, apply_gray_world=("wb" in prep_mode))
+                if "wb" in prep_mode
+                else crop_bgr
+            )
+            lb = letterbox_256(img_in, size=self.input_size, pad_val=self.pad_val)
+            rgb = np.ascontiguousarray(lb[:, :, ::-1])
+            tensors.append(torch.from_numpy(rgb).permute(2, 0, 1))
+        xb = torch.stack(tensors, dim=0).to(self.device).float().mul_(1.0 / 255.0)
 
         with torch.inference_mode():
             feat = self.backbone(xb)
@@ -612,71 +618,84 @@ class LatentMaterialPostureClassifier:
             lm_np = lm.float().cpu().numpy()
             lp_np = lp.float().cpu().numpy()
             zn_np = zn.float().cpu().numpy()
-            h_log_val = None if h_log is None else float(h_log.float().cpu().numpy()[0])
+            h_log_arr = None if h_log is None else h_log.float().cpu().numpy().reshape(-1)
 
-        pm = torch.softmax(torch.from_numpy(lm_np), dim=-1).numpy()[0]
-        pp = torch.softmax(torch.from_numpy(lp_np), dim=-1).numpy()[0]
-        mat_idx = int(pm.argmax())
-        pos_idx = int(pp.argmax())
+        pm_arr = torch.softmax(torch.from_numpy(lm_np), dim=-1).numpy()
+        pp_arr = torch.softmax(torch.from_numpy(lp_np), dim=-1).numpy()
         postures = tuple(getattr(self, "postures", POSTURES))
-        material = MATERIALS[mat_idx]
-        posture = postures[pos_idx]
-        height_cm: Optional[float] = None
-        if h_log_val is not None and math.isfinite(h_log_val):
-            height_cm = round(float(np.clip(math.exp(h_log_val), HEIGHT_CLIP_CM[0], HEIGHT_CLIP_CM[1])), 2)
-
         energy_arr = _energy_from_logits(lm_np)
-        energy_val = float(energy_arr[0])
         knn_arr = _knn_similarity(zn_np, self.id_latents_norm, k=self.knn_k)
-        knn_val = float(knn_arr[0])
-        maha_val = float(_mahalanobis_scores(zn_np, self.means, self.inv_cov)[0])
+        maha_arr = _mahalanobis_scores(zn_np, self.means, self.inv_cov)
 
         gate_mode = str(getattr(self, "ood_gate_mode", "energy"))
         maha_thr = float(getattr(self, "ood_maha_threshold", self.thr95_maha))
         sm_thr = getattr(self, "ood_softmax_threshold", None)
         is_ood_arr, is_bg_arr = _evaluate_classification_decisions(
-            pm[None, :],
+            pm_arr,
             energy_arr,
             self.thr95_energy,
             self.ood_energy_threshold,
-            mahalanobis=np.array([maha_val], dtype=np.float32),
+            mahalanobis=maha_arr,
             ood_maha_threshold=maha_thr,
             softmax_target_threshold=sm_thr,
             ood_gate_mode=gate_mode,
         )
-        is_ood = bool(is_ood_arr[0])
-        is_bg_fp = bool(is_bg_arr[0])
+        per_ms = round(((time.perf_counter() - t0) * 1000.0) / float(n), 2)
 
-        reasons: List[str] = []
-        if material == "other":
-            reasons.append(f"pred_other({float(pm[MAT_TO_IDX['other']]):.2f})")
-        if gate_mode in ("energy", "hybrid") and energy_val < self.ood_energy_threshold:
-            reasons.append(f"low_energy({energy_val:.2f}<{self.ood_energy_threshold:.2f})")
-        if gate_mode in ("mahalanobis", "hybrid", "softmax_maha") and maha_val < maha_thr:
-            reasons.append(f"low_maha({maha_val:.1f}<{maha_thr:.1f})")
-        sm_max = float(pm[:3].max())
-        if gate_mode == "softmax_maha" and sm_thr is not None and sm_max < float(sm_thr):
-            reasons.append(f"low_softmax({sm_max:.3f}<{float(sm_thr):.3f})")
-        ood_reason = "; ".join(reasons) if reasons else "id_pass"
-        if knn_val < self.thr95_knn:
-            # kNN은 게이트가 아니라 정보로만 남긴다(회전·각도 차이만으로도 낮아짐).
-            ood_reason += f" [info:low_knn({knn_val:.3f}<{self.thr95_knn:.3f})]"
+        results: List[LatentClassification] = []
+        for i in range(n):
+            pm = pm_arr[i]
+            pp = pp_arr[i]
+            material = MATERIALS[int(pm.argmax())]
+            posture = postures[int(pp.argmax())]
+            height_cm: Optional[float] = None
+            if h_log_arr is not None:
+                hv = float(h_log_arr[i])
+                if math.isfinite(hv):
+                    height_cm = round(float(np.clip(math.exp(hv), HEIGHT_CLIP_CM[0], HEIGHT_CLIP_CM[1])), 2)
 
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return LatentClassification(
-            material=material,
-            posture=posture,
-            probs_mat={m: round(float(pm[i]), 5) for i, m in enumerate(MATERIALS)},
-            probs_pos={p: round(float(pp[i]), 5) for i, p in enumerate(postures)},
-            energy_target=round(energy_val, 5),
-            knn_sim=round(knn_val, 5),
-            mahalanobis=round(maha_val, 5),
-            is_ood=is_ood,
-            is_bg_fp=is_bg_fp,
-            ood_reason=ood_reason,
-            latency_ms=latency_ms,
-            height_cm=height_cm,
-        )
+            energy_val = float(energy_arr[i])
+            knn_val = float(knn_arr[i])
+            maha_val = float(maha_arr[i])
+            is_ood = bool(is_ood_arr[i])
+            is_bg_fp = bool(is_bg_arr[i])
+
+            reasons: List[str] = []
+            if material == "other":
+                reasons.append(f"pred_other({float(pm[MAT_TO_IDX['other']]):.2f})")
+            if gate_mode in ("energy", "hybrid") and energy_val < self.ood_energy_threshold:
+                reasons.append(f"low_energy({energy_val:.2f}<{self.ood_energy_threshold:.2f})")
+            if gate_mode in ("mahalanobis", "hybrid", "softmax_maha") and maha_val < maha_thr:
+                reasons.append(f"low_maha({maha_val:.1f}<{maha_thr:.1f})")
+            sm_max = float(pm[:3].max())
+            if gate_mode == "softmax_maha" and sm_thr is not None and sm_max < float(sm_thr):
+                reasons.append(f"low_softmax({sm_max:.3f}<{float(sm_thr):.3f})")
+            ood_reason = "; ".join(reasons) if reasons else "id_pass"
+            if knn_val < self.thr95_knn:
+                # kNN은 게이트가 아니라 정보로만 남긴다(회전·각도 차이만으로도 낮아짐).
+                ood_reason += f" [info:low_knn({knn_val:.3f}<{self.thr95_knn:.3f})]"
+
+            results.append(
+                LatentClassification(
+                    material=material,
+                    posture=posture,
+                    probs_mat={m: round(float(pm[j]), 5) for j, m in enumerate(MATERIALS)},
+                    probs_pos={p: round(float(pp[j]), 5) for j, p in enumerate(postures)},
+                    energy_target=round(energy_val, 5),
+                    knn_sim=round(knn_val, 5),
+                    mahalanobis=round(maha_val, 5),
+                    is_ood=is_ood,
+                    is_bg_fp=is_bg_fp,
+                    ood_reason=ood_reason,
+                    latency_ms=per_ms,
+                    height_cm=height_cm,
+                )
+            )
+        return results
+
+    def classify(self, crop_bgr: np.ndarray) -> LatentClassification:
+        """단일 BGR 크롭에 대해 재질·자세 및 OOD 판정 결과를 반환한다(kNN은 정보용)."""
+        return self.classify_batch([crop_bgr])[0]
 
     def classify_crop(self, crop_bgr: np.ndarray) -> LatentClassification:
         """`classify` 별칭."""

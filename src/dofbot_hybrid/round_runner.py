@@ -478,7 +478,7 @@ class OracleOrchestrator(PickExecutor):
                 mem.pull_attempts[spot] = mem.pull_attempts.get(spot, 0) + 1
                 if mem.pull_attempts[spot] >= 1:
                     mem.missed_spots.add(spot)
-            elif str(plan.target.material).lower().strip() == "plastic" and math.hypot(float(plan.target.x_cm), float(plan.target.y_cm)) <= direct_max_r:
+            elif res.motion_ok and str(plan.target.material).lower().strip() == "plastic" and math.hypot(float(plan.target.x_cm), float(plan.target.y_cm)) <= direct_max_r:
                 mem.repositioned_materials.add(plan.target.material)
             else:
                 mem.pull_attempts[spot] = mem.pull_attempts.get(spot, 0) + 1

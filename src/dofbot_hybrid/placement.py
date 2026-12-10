@@ -25,6 +25,7 @@ from .drop_orientation import (
     HeldObjectFootprint,
     sheet_yaw_from_config,
 )
+from .grasp_policies import DropRelaxationPolicy
 from .kinematics import (
     OFFSETS_DEG,
     TIP_CORR_CM,
@@ -92,6 +93,11 @@ class DropPlan:
     drop_j5_real_deg: Optional[float] = None  # 놓기 자세 실제 J5각(방위 최적화 시 집기 J5와 다를 수 있음)
     orientation: Optional[Mapping[str, Any]] = field(default=None, compare=False)  # 놓인 뒤 OBB 평가 요약
 
+    @property
+    def failure_detail(self) -> str:
+        """이웃 충돌 / 경계 이탈 / IK 실패를 구분한 진단 문자열(골든 스냅샷 필드 비파괴)."""
+        return str(getattr(self, "_failure_detail", self.reason))
+
 
 def _polar_j1_candidate(
     grasp_servo: Sequence[float],
@@ -127,6 +133,7 @@ def plan_center_drop(
     sheet_centers_cm: Optional[Mapping[str, Tuple[float, float]]] = None,
     held_footprint: Optional[HeldObjectFootprint] = None,
     orientation_optimizer: Optional[DropOrientationOptimizer] = None,
+    allow_relaxed_edge_drop: bool = False,
 ) -> DropPlan:
     """집은 물체를 5cm 색종이 중심으로 옮겨 놓는 경유점 계획을 생성한다.
 
@@ -175,6 +182,9 @@ def plan_center_drop(
     compensate = held_footprint is not None and held_footprint.eccentric_cm >= DROP_CENTER_COMPENSATE_MIN_CM
     reach_max = float(get_arm_profile(profile)["reach_max_cm"])
     center_free = False
+    saw_collision_reject = False
+    saw_boundary_reject = False
+    saw_ik_attempt = False
 
     def _in_workspace(px: float, py: float) -> bool:
         return (
@@ -186,7 +196,7 @@ def plan_center_drop(
     def _drop_options(
         px: float, py: float, *, compensated: bool = False, strict: bool = False, adjacent: bool = False,
     ) -> List[_DropOption]:
-        nonlocal center_free
+        nonlocal center_free, saw_collision_reject, saw_boundary_reject
         if optimizer is None or held_footprint is None:
             return [(px, py, j5_deg, None)]
         ranked = optimizer.rank(
@@ -197,15 +207,22 @@ def plan_center_drop(
         has_margin = any(optimizer.acceptable(c) for c in ranked)
         for c in ranked:
             if not c.collision_free:
+                if float(c.clearance_cm) < 0.0:
+                    saw_collision_reject = True
+                if not c.inside:
+                    saw_boundary_reject = True
                 continue
             xy = held_footprint.drop_xy_for_object_center((px, py), c.j5_real_deg) if compensated else (px, py)
             if xy is None or ((compensated or strict) and not _in_workspace(*xy)):
+                saw_boundary_reject = True
                 continue
             if adjacent and not _adjacent_clear(*xy):
+                saw_collision_reject = True
                 continue
             if not adjacent and not strict:
                 center_free = True
             if (has_margin or compensated or strict) and not optimizer.acceptable(c):
+                saw_collision_reject = True
                 continue
             tx, ty = xy
             options.append((tx, ty, c.j5_real_deg, c))
@@ -255,6 +272,8 @@ def plan_center_drop(
     def _solve_drop(
         option: _DropOption, z_try: float, method: str, *, strict_obb: bool = False, adjacent: bool = False,
     ) -> _DropCandidate | None:
+        nonlocal saw_ik_attempt, saw_boundary_reject, saw_collision_reject
+        saw_ik_attempt = True
         px, py, j5_try, choice = option
         sol = solve_continuous_pitch(
             px, py, z_try, profile=profile, preferred_mode="auto", j5_deg=j5_try,
@@ -270,8 +289,13 @@ def plan_center_drop(
                 tags=choice.tags,
             )
             if not _in_workspace(*actual) or not optimizer.acceptable(actual_choice):
+                if not _in_workspace(*actual) or not actual_choice.inside:
+                    saw_boundary_reject = True
+                else:
+                    saw_collision_reject = True
                 return None
             if adjacent and not _adjacent_clear(*actual):
+                saw_collision_reject = True
                 return None
             choice = actual_choice
         return method, (px, py), z_try, sol.servo_deg, j5_try, choice
@@ -361,8 +385,65 @@ def plan_center_drop(
                         if not strict:
                             break
 
+    if allow_relaxed_edge_drop and not drop_candidates and optimizer is not None and held_footprint is not None:
+        # 2차 놓기 폴백: 이웃 여유(>=min_clearance_cm)와 베이스 회피는 엄격히 지키되 매트 경계 미세 이탈(<=1.5cm)만 허용
+        min_clr = float(cfg["obstacle_margin_cm"])
+        relaxed_pts: List[Tuple[float, float]] = list(xy_candidates) if not occupied_same_mat else []
+        if occupied_same_mat or not relaxed_pts:
+            for r_adj in ADJACENT_DROP_RADII_CM:
+                for deg in range(0, 360, 30):
+                    rad = math.radians(deg)
+                    px_r = round(cx + r_adj * math.cos(rad), 2)
+                    py_r = round(cy + r_adj * math.sin(rad), 2)
+                    if _in_workspace(px_r, py_r) and _adjacent_clear(px_r, py_r):
+                        relaxed_pts.append((px_r, py_r))
+        relaxed_method = "adjacent_relaxed_edge" if occupied_same_mat else "center_continuous_ik"
+        for px_r, py_r in relaxed_pts:
+            ranked_r = optimizer.rank(
+                held_footprint, (px_r, py_r), neighbors=neighbors, sheet_yaw_deg=sheet_yaw,
+                center_compensate=compensate,
+            )
+            relaxed_opts: List[_DropOption] = []
+            for cr in ranked_r:
+                if not DropRelaxationPolicy.is_relaxed_acceptable(cr, min_clearance_cm=min_clr):
+                    continue
+                xy_r = held_footprint.drop_xy_for_object_center((px_r, py_r), cr.j5_real_deg) if compensate else (px_r, py_r)
+                if xy_r is None or not _in_workspace(*xy_r):
+                    continue
+                relaxed_opts.append((xy_r[0], xy_r[1], cr.j5_real_deg, cr))
+                if len(relaxed_opts) >= DROP_ORIENTATION_MAX_J5_TRIES:
+                    break
+            if not relaxed_opts:
+                continue
+            for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
+                z_try = round(drop_z_cm + dz_drop, 2)
+                for option in relaxed_opts:
+                    candidate = _solve_drop(option, z_try, relaxed_method, strict_obb=False, adjacent=occupied_same_mat)
+                    if candidate is not None:
+                        drop_candidates.append(candidate)
+                        orientation_notes.append(
+                            f"2차 경계 미세 이탈 허용({option[3].outside_cm:.2f}cm, 여유 {option[3].clearance_cm:.2f}cm)"
+                        )
+                        break
+                if drop_candidates:
+                    break
+            if drop_candidates:
+                break
+
     if not drop_candidates:
-        return DropPlan(False, material, "none", "놓기 IK 해 없음", (cx, cy), drop_z_cm, 0.0, (), open_j6)
+        if saw_collision_reject and not saw_ik_attempt:
+            fail_detail = "이웃 충돌로 중심·인접 놓기 불가"
+        elif saw_boundary_reject and not saw_ik_attempt:
+            fail_detail = "작업 영역 경계 이탈로 놓기 불가"
+        elif (saw_collision_reject or saw_boundary_reject) and saw_ik_attempt:
+            fail_detail = "이웃·경계 제약 또는 놓기 IK 해 없음"
+        else:
+            fail_detail = "놓기 IK 해 없음"
+        failed_plan = DropPlan(
+            False, material, "none", "놓기 IK 해 없음", (cx, cy), drop_z_cm, 0.0, (), open_j6,
+        )
+        object.__setattr__(failed_plan, "_failure_detail", fail_detail)
+        return failed_plan
 
     carry_heights = [float(h) for h in cfg["carry_heights_cm"]]
     if DEFAULT_EXTRA_CARRY_HEIGHT_CM not in carry_heights:

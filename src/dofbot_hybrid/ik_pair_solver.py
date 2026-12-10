@@ -14,6 +14,7 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import get_arm_profile
 from .drop_orientation import HeldObjectFootprint
+from .grasp_policies import PaperPackPolicy, RigidCuboidBodyChecker
 from .grasp_strategy import GraspTargetSpec, select_grasp_strategy
 from .kinematics import (
     IKSolution,
@@ -100,6 +101,7 @@ _Chosen = Tuple[float, IKSolution, IKSolution, Optional[Servo], DropPlan, Servo,
 
 _DIRECT_PRIMITIVES: Tuple[str, ...] = (
     "center_enclose",
+    "side_enclose",
     "rim_pinch",
     "taper_body_enclose",
     "inverted_body_enclose",
@@ -250,16 +252,16 @@ def _make_search(
         split_idx = max(1, min(len(j5_all), int(spec.n_aligned_j5))) if spec.n_aligned_j5 > 0 else len(j5_all)
         j5_groups = [j5_all[:split_idx]] + ([j5_all[split_idx:]] if split_idx < len(j5_all) else [])
 
-    is_soft = (mat in COMPRESSIBLE_MATERIALS) and not (
-        str(getattr(target, "known_object", "")) == "paper_pack"
-        and str(getattr(target, "posture", "")) in ("standing", "upright")
-    )
+    is_soft = (mat in COMPRESSIBLE_MATERIALS) and (not PaperPackPolicy.is_rigid_paper_pack(target))
     soft_j5_groups = [j5_all] if is_soft else j5_groups
-    pad_tiers = (
-        (PAD_OFFSET_PRIMARY_CM, PAD_OFFSET_FALLBACK_CM)
-        if float(settings.pad_mid_from_tip_cm) > 0.0
-        else ((0.0,),)
-    )
+    if spec.grasp_primitive == "side_enclose":
+        pad_tiers: Tuple[Tuple[float, ...], ...] = ((0.0, 0.35),)
+    else:
+        pad_tiers = (
+            (PAD_OFFSET_PRIMARY_CM, PAD_OFFSET_FALLBACK_CM)
+            if float(settings.pad_mid_from_tip_cm) > 0.0
+            else ((0.0,),)
+        )
     min_j34 = CONSERVATIVE_MIN_J34_DEG if profile == "conservative" else 0.0
     min_low_pad = GRASP_MIN_PAD_LOW_SOFT_CM if is_soft else GRASP_MIN_PAD_LOW_LOW_LOAD_CM
     min_high_pad = GRASP_MIN_PAD_LOW_SOFT_HIGH_LOAD_CM if is_soft else GRASP_MIN_PAD_LOW_HIGH_LOAD_CM
@@ -575,6 +577,16 @@ def _general_cost_key(
         z_tip = float(closed_cand.tip_cm[2])
         # 3단계 tip_band: <=1.55 바닥 밀착, <=2.15 비닐/종이 몸통 높이, >2.15 허공 위험(정렬보다 낮은 손끝 우선)
         tip_band = 0 if z_tip <= 1.55 else (1 if z_tip <= 2.15 else 2)
+        if s.is_elongated_vinyl:
+            return (
+                tip_band,
+                0 if is_aligned else 1,
+                round(z_tip, 3) if tip_band >= 2 else tier_idx,
+                tier_idx,
+                float(dz),
+                round(tip_excess, 3),
+                float(closed_cand.shoulder_load),
+            )
         if tip_band >= 2:
             return (
                 *penalty,
@@ -582,15 +594,6 @@ def _general_cost_key(
                 round(z_tip, 3),
                 tier_idx,
                 0 if is_aligned else 1,
-                float(dz),
-                round(tip_excess, 3),
-                float(closed_cand.shoulder_load),
-            )
-        if s.is_elongated_vinyl:
-            return (
-                tip_band,
-                0 if is_aligned else 1,
-                tier_idx,
                 float(dz),
                 round(tip_excess, 3),
                 float(closed_cand.shoulder_load),
@@ -629,7 +632,9 @@ def _top_clear_low_z(spec: GraspTargetSpec, cand: IKSolution, gripper_deg: float
 
 
 def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IKSolution) -> Optional[str]:
-    """열린·닫힌 집기 자세 모두 세운 물체 윗면 위 몸체 여유(`spec.top_clear_min_z_cm`)를 지키는지 본다."""
+    """열린·닫힌 집기 자세 모두 직육면체 3D 몸체(우선) 또는 세운 원통 윗면 여유를 지키는지 본다."""
+    if s.spec.cuboid_dims_cm is not None and s.spec.cuboid_yaw_deg is not None:
+        return RigidCuboidBodyChecker.violation(s.spec, open_cand, closed_cand, s.open_deg, s.close_deg)
     need = s.spec.top_clear_min_z_cm
     if need is None:
         return None
@@ -708,30 +713,35 @@ def _general_pair(
         ), None
 
     def _try_mode(pref_mode: str) -> Tuple[Optional[_IKPair], Optional[str]]:
+        is_side = s.spec.grasp_primitive == "side_enclose"
         open_cand = solve_continuous_pitch(
             s.tx,
             s.ty,
             pad_z_cand,
             profile=s.profile,
-            preferred_mode=pref_mode,
+            preferred_mode="auto" if is_side else pref_mode,
             j5_deg=j5_deg,
             gripper_deg=s.open_deg,
+            pitch_candidates=list(range(95, 34, -2)) if is_side else None,
             pad_offset_cm=open_off,
             min_pad_low_cm=s.min_low_pad,
             min_servo_j34_deg=s.min_j34,
+            preferred_tilt_deg=85.0 if is_side else None,
         )
         if open_cand is None:
             return None, None
         t_open_signed = _signed_tilt(open_cand)
-        close_tilts = _close_tilt_candidates(
-            open_cand, CLOSE_TILT_TOL_DEG, math.hypot(s.tx, s.ty)
+        close_tilts = (
+            [float(round(t_open_signed) + dt) for dt in (0, -2, 2, -4, 4, -6, 6)]
+            if is_side
+            else _close_tilt_candidates(open_cand, CLOSE_TILT_TOL_DEG, math.hypot(s.tx, s.ty))
         )
         closed_cand = solve_continuous_pitch(
             s.tx,
             s.ty,
             pad_z_cand,
             profile=s.profile,
-            preferred_mode=pref_mode,
+            preferred_mode="auto" if is_side else pref_mode,
             j5_deg=j5_deg,
             gripper_deg=s.close_deg,
             pitch_candidates=close_tilts,
@@ -742,17 +752,19 @@ def _general_pair(
         )
         if closed_cand is None:
             return None, None
-        return _eval_pair(pref_mode, open_cand, closed_cand, close_tilts)
+        return _eval_pair("auto" if is_side else pref_mode, open_cand, closed_cand, close_tilts)
 
     def _try_cosolve_mode(pref_mode: str) -> Tuple[Optional[_IKPair], Optional[str]]:
+        is_side = s.spec.grasp_primitive == "side_enclose"
         open_cands = solve_continuous_pitch_candidates(
             s.tx,
             s.ty,
             pad_z_cand,
             profile=s.profile,
-            preferred_mode=pref_mode,
+            preferred_mode="auto" if is_side else pref_mode,
             j5_deg=j5_deg,
             gripper_deg=s.open_deg,
+            pitch_candidates=list(range(95, 34, -2)) if is_side else None,
             pad_offset_cm=open_off,
             min_pad_low_cm=s.min_low_pad,
             min_servo_j34_deg=s.min_j34,
@@ -764,9 +776,10 @@ def _general_pair(
             s.ty,
             pad_z_cand,
             profile=s.profile,
-            preferred_mode=pref_mode,
+            preferred_mode="auto" if is_side else pref_mode,
             j5_deg=j5_deg,
             gripper_deg=s.close_deg,
+            pitch_candidates=list(range(95, 34, -2)) if is_side else None,
             pad_offset_cm=close_off,
             min_pad_low_cm=s.min_low_pad,
             min_servo_j34_deg=s.min_j34,
@@ -847,9 +860,12 @@ def _collect_general_pairs(
     for tier_idx, pad_tier in enumerate(s.pad_tiers):
         if tier_idx > 0 and early_stop_fn(s, ik_pairs, tier_idx):
             break
+        is_lying_pack = PaperPackPolicy.is_lying_pack(s.target)
         for j5_group in s.soft_j5_groups:
             for dz in s.settings.grasp_z_raise_steps_cm:
                 pad_z_cand = s.pad_z + dz
+                if is_lying_pack and pad_z_cand > float(s.target.height_cm) - 0.5:
+                    continue
                 for j5_deg in j5_group:
                     for pad_off in pad_tier:
                         pair = _general_pair(
@@ -871,8 +887,53 @@ def _solve_pregrasp(
     j5_deg: float,
     open_off: float,
     tilts: List[float],
+    *,
+    pad_z_cm: Optional[float] = None,
 ) -> IKSolution:
-    """3-5a 위 대기 자세: 손끝 기준 → 막히면 패드 오프셋 추가 높이 → 근거리면 방사 외측 대각선 위 대기."""
+    """3-5a 위 대기 자세: 측면 수평 파지는 방사 이격 대기 → 일반 파지는 손끝 기준 위 대기."""
+    if s.spec.grasp_primitive == "side_enclose" and s.spec.insertion_dir_xy is not None:
+        r_cm = math.hypot(s.tx, s.ty)
+        ux, uy = float(s.spec.insertion_dir_xy[0]), float(s.spec.insertion_dir_xy[1])
+        t_open = _signed_tilt(open_cand)
+        side_tilts = [float(round(t_open) + dt) for dt in (0, -2, 2, -4, 4, -6, 6, -8, 8, -12, 12)]
+        z_side = float(pad_z_cm) if pad_z_cm is not None else float(open_cand.tip_cm[2])
+        dims = s.spec.cuboid_dims_cm
+        yaw = s.spec.cuboid_yaw_deg
+        xy = s.spec.top_clear_xy_cm or s.spec.target_xy_cm
+        for dr in (5.5, 4.5, 3.5):
+            r_pre = r_cm - dr
+            if r_pre < 6.5:
+                continue
+            cand_pre = solve_continuous_pitch(
+                round(ux * r_pre, 2),
+                round(uy * r_pre, 2),
+                z_side,
+                profile=s.profile,
+                preferred_mode="auto",
+                j5_deg=j5_deg,
+                gripper_deg=s.open_deg,
+                pitch_candidates=side_tilts,
+                pad_offset_cm=open_off,
+                min_pad_low_cm=s.min_low_pad,
+                min_servo_j34_deg=s.min_j34,
+                preferred_tilt_deg=t_open,
+            )
+            if cand_pre is None:
+                continue
+            if dims is not None and yaw is not None:
+                if not RigidCuboidBodyChecker.path_clear(
+                    cand_pre.servo_deg,
+                    open_cand.servo_deg,
+                    s.open_deg,
+                    float(xy[0]),
+                    float(xy[1]),
+                    float(yaw),
+                    tuple(dims),
+                ):
+                    continue
+            return cand_pre
+        raise PlanError(f"측면 방사 이격 대기 IK 해 없음 (z={z_side:.1f}cm, J5={j5_deg}°)")
+
     actual_tip_z = float(open_cand.tip_cm[2])
     pre_z = max(
         actual_tip_z + s.settings.approach_above_tip_cm,
@@ -1055,7 +1116,7 @@ def _evaluate_candidate(
         float(t)
         for t in sorted(range(min_t, 85, 2), key=lambda t: abs(t - t_ref))
     ]
-    pre_cand = _solve_pregrasp(s, open_cand, j5_deg, open_off, tilts)
+    pre_cand = _solve_pregrasp(s, open_cand, j5_deg, open_off, tilts, pad_z_cm=pad_z_cand)
 
     # 집기 시점 물체 기하(장·단변, grasp_yaw, 중심↔집기점 오프셋)를 넘겨 놓인 뒤 OBB 기준으로 놓기 J5를 고른다.
     held = HeldObjectFootprint.from_detected(s.target, grasp_servo_deg=grasp_closed_c, grasp_xy_cm=(s.tx, s.ty))

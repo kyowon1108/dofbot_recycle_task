@@ -57,13 +57,14 @@ from ..vision_bridge import DetectedObject
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
 from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
 from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
+from .vision_projector import DashboardVisionProjector
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _BODY_RE = re.compile(r"^body_(base_link|link[1-5])_(black|brass|dark|green|silver|white)\.obj$")
 _GRIPPER_RE = re.compile(r"^(arm_link5|[lr]link[1-3])\.STL$")
 
 # 대시보드 비전 오버레이·전략 미리보기 전역 상수
-DASHBOARD_VISION_TTL_S: float = 0.35  # 비전 추론 결과 캐시 유지 시간(s)
+DASHBOARD_VISION_TTL_S: float = 0.15  # 비전 추론 결과 캐시 유지 시간(s)
 JAW_HALF_SPAN_PREVIEW_CM: float = 2.2  # 오버레이 파지 축 양끝 점 표시 반경(cm)
 VISION_MODES = ("task1_yolo", "task2_yolo_clip")
 CLIP_MODELS = ("siglip2", "openai_clip")
@@ -75,6 +76,8 @@ PRIMITIVE_KO_LABELS: Dict[str, str] = {
     "rim_pinch": "림 집기",
     "taper_body_enclose": "몸통 집기",
     "inverted_body_enclose": "뒤집힌 몸통",
+    "lying_bottom_enclose": "바닥 감싸기",
+    "side_enclose": "측면 수평",
     "edge_pinch": "모서리 집기",
     "reposition": "사전 재배치",
     "center_enclose": "중앙",
@@ -119,6 +122,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         default_clip = str((vision_cfg.get("siglip2_judge") or {}).get("model", "siglip2"))
         self.clip_model: str = default_clip if default_clip in CLIP_MODELS else "siglip2"
         self._camera_drift: Optional[DetectorDriftSession] = None
+        self._drift_last_ts: float = 0.0
+        self._drift_last_status: Optional[Dict[str, Any]] = None
+        self._drift_interval_s: float = 30.0
         self.vision_ttl_s: float = DASHBOARD_VISION_TTL_S
         super().__init__(server_address, DashboardHandler)
 
@@ -363,21 +369,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     policy = self._run_state_policy(srv)
                     occ_trusted, occ_reason = policy.trust_reason(run_state)
                     occ_sheets = policy.occupied_sheets(run_state) if occ_trusted else None
-                    drift_status = None
+                    frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
+                    drift_status = getattr(srv, "_drift_last_status", None)
                     drift = getattr(srv, "_camera_drift", None)
                     if (drift is None and callable(getattr(srv._detector, "drift_projector", None))
                             and load_json_config("camera_drift.json")["mode"] != "off"):
                         # HTTP 요청은 팔 소유권이 없으므로 검증 후보만 계산하고 파일은 라운드 소유자만 교체한다.
                         drift = srv._camera_drift = DetectorDriftSession(srv._detector, srv.cam_base_url, mode="shadow")
                     if drift is not None:
-                        def _read_drift_arm():
-                            state = self._arm_state_for_vision(srv)
-                            return state["arm_joints_deg"], state["arm_busy"] or not state["online"]
+                        drift_now = time.monotonic()
+                        drift_interval = float(getattr(srv, "_drift_interval_s", 30.0))
+                        drift_last_ts = float(getattr(srv, "_drift_last_ts", 0.0))
+                        if drift_status is None or (drift_now - drift_last_ts) >= drift_interval:
+                            def _read_drift_arm():
+                                state = self._arm_state_for_vision(srv)
+                                return state["arm_joints_deg"], state["arm_busy"] or not state["online"]
 
-                        drift_status = asdict(drift.run(_read_drift_arm, observe=(
-                            not occ_trusted and arm_state["online"] and not arm_state["arm_busy"]
-                        )))
-                    frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
+                            observe_flag = not occ_trusted and arm_state["online"] and not arm_state["arm_busy"]
+                            drift_res = drift.run(_read_drift_arm, observe=observe_flag, first_frame=frame)
+                            drift_status = asdict(drift_res)
+                            try:
+                                srv._drift_last_status = drift_status
+                                srv._drift_last_ts = drift_now
+                            except Exception:
+                                pass
                     t_det0 = time.perf_counter()
                     if isinstance(srv._detector, SceneDetector):
                         det_kwargs: Dict[str, Any] = dict(occupied_sheets=occ_sheets, fast_only=fast_only_flag)
@@ -429,28 +444,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                     }
                                     if c_res.label in ("paper", "vinyl", "plastic") and c_res.label != obj.material:
                                         if not (obj.material == "plastic" and c_res.label in ("paper", "vinyl")):
-                                            new_pos, new_h = estimate_height_and_posture(
-                                                c_res.label,
-                                                obj.x_cm,
-                                                obj.y_cm,
-                                                obj.width_cm,
-                                                obj.length_cm,
-                                                (math.cos(math.radians(obj.grasp_yaw_deg)), math.sin(math.radians(obj.grasp_yaw_deg))),
-                                            )
-                                            eff_obj = DetectedObject(
-                                                track_id=obj.track_id,
-                                                material=c_res.label,
-                                                confidence=obj.confidence,
-                                                x_cm=obj.x_cm,
-                                                y_cm=obj.y_cm,
-                                                width_cm=obj.width_cm,
-                                                length_cm=obj.length_cm,
-                                                height_cm=new_h if obj.material == "other" else obj.height_cm,
-                                                source="local_vlm",
-                                                posture=new_pos if obj.material == "other" else obj.posture,
-                                                grasp_yaw_deg=obj.grasp_yaw_deg,
-                                                known_object=getattr(obj, "known_object", ""),
-                                            )
+                                            eff_obj = DashboardVisionProjector.relabel_detected_object(obj, c_res.label)
                                     elif c_res.label == "other":
                                         eff_obj = DetectedObject(
                                             track_id=obj.track_id,
@@ -576,20 +570,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         )
 
                     pre_by_tid = {it["obj"].track_id: it for it in pre_items}
-                    # 캐시에 없는 물체 중 가장 우선순위가 높은 1개만 동기 IK를 계산해 실시간 지연을 막는다.
-                    first_uncached_tid: Optional[int] = None
+                    # 캐시에 없는 물체 중 우선순위 순서대로 1개만 동기 IK를 계산해 실시간 지연을 막는다.
+                    uncached_tids: List[int] = []
                     for cand_o in ordered_objs:
                         c_cup = (pre_by_tid.get(cand_o.track_id) or {}).get("cup_obs")
                         ck = _ik_cache_key(cand_o, c_cup)
-                        if ik_cache is None or ck not in ik_cache:
-                            first_uncached_tid = cand_o.track_id
+                        if (ik_cache is None or ck not in ik_cache) and cand_o.track_id not in uncached_tids:
+                            uncached_tids.append(cand_o.track_id)
                             break
-                    if first_uncached_tid is None:
+                    if not uncached_tids:
                         for item in pre_items:
+                            tid_i = item["obj"].track_id
                             ck = _ik_cache_key(item["obj"], item["cup_obs"])
-                            if ik_cache is None or ck not in ik_cache:
-                                first_uncached_tid = item["obj"].track_id
+                            if (ik_cache is None or ck not in ik_cache) and tid_i not in uncached_tids:
+                                uncached_tids.append(tid_i)
                                 break
+                    uncached_tid_set = set(uncached_tids)
 
                     objects_out: List[Dict[str, Any]] = []
                     for item in pre_items:
@@ -621,6 +617,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         shoulder_load: Optional[float] = None
                         pick_z_cm = round(float(spec.pad_z_cm), 2) if spec is not None else round(max(1.2, float(obj.height_cm) * 0.42), 2)
 
+                        ik_cache_jaw_pts: Optional[List[List[float]]] = None
                         ik_key = _ik_cache_key(obj, cup_obs)
                         if not width_ok:
                             ik_reason = f"폭 {obj.width_cm:.1f}cm > 열린 집게 {open_gap_cm:.1f}cm"
@@ -637,7 +634,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 shoulder_load = cached_ik["shoulder_load"]
                                 ik_reason = cached_ik["ik_reason"]
                                 ik_preview_obj = cached_ik["ik_preview"]
-                            elif obj.track_id == first_uncached_tid:
+                                ik_cache_jaw_pts = cached_ik.get("jaw_pts_cm")
+                            elif obj.track_id in uncached_tid_set:
                                 try:
                                     rim_hint = (getattr(batch, "rim_hints_cm", None) or {}).get(obj.track_id)
                                     plan = plan_pick_with_fallback(
@@ -646,7 +644,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                         start_q,
                                         orch_settings,
                                         allow_rim_pinch=True,
-                                        allow_reposition=False,
+                                        allow_reposition=True,
                                         footprint_cm=footprint_cm,
                                         rim_hint_xy_cm=rim_hint,
                                         cup_obs=cup_obs,
@@ -662,6 +660,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                     ik_mode = grasp_sol.approach_class
                                     shoulder_load = grasp_sol.shoulder_load
                                     goal_q = list(grasp_sol.servo_deg)
+                                    jaw_world = DashboardVisionProjector.jaw_axis_world_cm(
+                                        grasp_sol,
+                                        (gx, gy, DashboardVisionProjector.jaw_yaw_deg(gx, gy, rec_j5), proj_z),
+                                        open_deg=orch_settings.open_deg,
+                                        half_span_cm=JAW_HALF_SPAN_PREVIEW_CM,
+                                    )
+                                    ik_cache_jaw_pts = [[round(float(v), 3) for v in row] for row in jaw_world]
                                     path_cm: List[List[float]] = []
                                     for alpha in np.linspace(0.0, 1.0, 25):
                                         q_interp = [s_v + float(alpha) * (g_v - s_v) for s_v, g_v in zip(start_q, goal_q)]
@@ -699,6 +704,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                         "shoulder_load": shoulder_load,
                                         "ik_reason": ik_reason,
                                         "ik_preview": ik_preview_obj,
+                                        "jaw_pts_cm": ik_cache_jaw_pts,
                                     }
                             else:
                                 ik_ok = False
@@ -710,18 +716,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             np.array([[float(gx), float(gy), proj_z]], dtype=float)
                         )[0]
                         grasp_px = [round(float(grasp_pt_px[0]), 1), round(float(grasp_pt_px[1]), 1)]
-                        eff_yaw_deg = round((_base_angle(float(gx), float(gy)) - float(rec_j5)) % 180.0, 1)
-                        yaw_rad = math.radians(eff_yaw_deg)
-                        ux, uy = math.cos(yaw_rad), math.sin(yaw_rad)
-                        jaw_pts_cm = np.array(
-                            [
-                                [float(gx) - JAW_HALF_SPAN_PREVIEW_CM * ux, float(gy) - JAW_HALF_SPAN_PREVIEW_CM * uy, proj_z],
-                                [float(gx) + JAW_HALF_SPAN_PREVIEW_CM * ux, float(gy) + JAW_HALF_SPAN_PREVIEW_CM * uy, proj_z],
-                            ],
-                            dtype=float,
+                        eff_yaw_deg = DashboardVisionProjector.jaw_yaw_deg(gx, gy, rec_j5)
+                        jaw_pts_cm = (
+                            np.asarray(ik_cache_jaw_pts, dtype=float)
+                            if ik_cache_jaw_pts is not None
+                            else DashboardVisionProjector.jaw_axis_world_cm(
+                                None,
+                                (gx, gy, eff_yaw_deg, proj_z),
+                                open_deg=orch_settings.open_deg,
+                                half_span_cm=JAW_HALF_SPAN_PREVIEW_CM,
+                            )
                         )
-                        jaw_proj = srv._detector.robot_to_pixel_3d(jaw_pts_cm)
-                        jaw_axis_px = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in jaw_proj]
+                        jaw_axis_px = DashboardVisionProjector.project_jaw_axis_px(srv._detector, jaw_pts_cm)
 
                         min_clearance = min((float(x["clearance_cm"]) for x in obj_overlaps), default=None)
                         eff_posture = cup_obs.posture if (cup_obs is not None and cup_obs.is_cup_like) else obj.posture
@@ -796,7 +802,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     if candidates:
                         candidates.sort(
                             key=lambda o: (
-                                0 if o["ik_ok"] else 1,
+                                0 if (o["ik_ok"] or o["ik_mode"] == "fast_preview") else 1,
                                 ordered_ids.get(o["track_id"], 999),
                             )
                         )

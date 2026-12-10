@@ -202,12 +202,22 @@ class DetectorDriftSession:
         self.frames = RibbonFrameReader(cam_url)
         self.checkpoint = CameraDriftCheckpoint(detector.drift_projector(), mode=mode)
 
-    def run(self, read_arm: ReadArm, *, deadline: float | None = None, observe: bool = True) -> CheckpointResult:
+    def run(
+        self,
+        read_arm: ReadArm,
+        *,
+        deadline: float | None = None,
+        observe: bool = True,
+        first_frame: np.ndarray | None = None,
+    ) -> CheckpointResult:
         if self.checkpoint.mode == "off":
             return CheckpointResult(None, "off")
         try:
-            result = (self.checkpoint.run(read_arm, self.frames, deadline=deadline) if observe else
-                      CheckpointResult(None, "deferred", self.checkpoint.sync_pose()))
+            result = (
+                self.checkpoint.run(read_arm, self.frames, deadline=deadline, first_frame=first_frame)
+                if observe
+                else CheckpointResult(None, "deferred", self.checkpoint.sync_pose())
+            )
             if result.reloaded:
                 payload = load_json_config(self.checkpoint.cfg["pose_path"])
                 self.detector.refresh_pose_dependents(payload)

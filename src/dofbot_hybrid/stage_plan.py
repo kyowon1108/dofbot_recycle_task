@@ -15,6 +15,7 @@ import math
 from dataclasses import replace
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
+from .grasp_policies import PaperPackPolicy, VinylGraspGuardPolicy
 from .grasp_strategy import GraspTargetSpec, select_grasp_strategy
 from .ik_pair_solver import (
     _DIRECT_PRIMITIVES,
@@ -144,6 +145,7 @@ def plan_pick(
     target_obs = object_obstacle(target, settings)
 
     tried: List[Tuple[str, PlanError]] = []
+    shallow_pack_fallback: Optional[PickPlan] = None
     for _ in range(len(_DIRECT_PRIMITIVES)):
         excluded = tuple(prim for prim, _exc in tried)
         try:
@@ -160,11 +162,15 @@ def plan_pick(
                 select_strategy_fn=select_grasp_strategy,
             )
         except RepositionRequired as rep:
+            if shallow_pack_fallback is not None:
+                return shallow_pack_fallback
             if not tried:
                 raise
             why = f"{rep.spec.reason} (직접 파지 계획 실패 — {_tried_text(tried)})"
             raise RepositionRequired(replace(rep.spec, reason=why), cup_obs=rep.cup_obs) from rep
         except PlanError as sel_err:
+            if shallow_pack_fallback is not None:
+                return shallow_pack_fallback
             if not tried:
                 raise
             raise PlanError(f"{_tried_text(tried)} | 다음 전략 없음: {sel_err}") from sel_err
@@ -175,9 +181,21 @@ def plan_pick(
         except PlanError as exc:
             tried.append((spec.grasp_primitive, exc))
             continue
+        # 서 있는 종이팩: 수직 상단 파지가 지나치게 얕(< 1.2cm 물림 깊이)으면 측면 수평 파지(side_enclose)를 우선 확인한다.
+        if (
+            shallow_pack_fallback is None
+            and spec.grasp_primitive == "center_enclose"
+            and PaperPackPolicy.is_standing_pack(target)
+            and float(plan.grasp.tip_cm[2]) > float(target.height_cm) - PaperPackPolicy.standing_top_grip_depth_cm
+        ):
+            shallow_pack_fallback = plan
+            tried.append((spec.grasp_primitive, PlanError(f"상단 파지 얕음(tip_z={plan.grasp.tip_cm[2]:.2f}cm)")))
+            continue
         if tried:
             plan = replace(plan, plan_note=f"전략 폴백: {_tried_text(tried)} → {spec.grasp_primitive}")
         return plan
+    if shallow_pack_fallback is not None:
+        return shallow_pack_fallback
     if len(tried) == 1:
         raise tried[0][1]
     raise PlanError(_tried_text(tried))
@@ -307,12 +325,9 @@ def plan_pick_with_fallback(
         first = exc
 
     soft_floating = bool(
-        primary_plan is not None
-        and target.material in ("vinyl", "paper")
-        and float(target.height_cm) <= 2.6
-        and float(primary_plan.grasp.tip_cm[2]) > max(2.15, float(target.height_cm) + 0.15)
+        primary_plan is not None and VinylGraspGuardPolicy.is_floating_grasp(target, primary_plan)
     )
-    if primary_plan is not None and (not soft_floating or not settings.profile_fallbacks):
+    if primary_plan is not None and not soft_floating:
         return primary_plan
 
     if first is not None and (not settings.profile_fallbacks or not _fallback_allowed(first, settings)):
@@ -329,14 +344,18 @@ def plan_pick_with_fallback(
             notes.append(f"{fb_profile}: {fb_exc}")
             continue
         if primary_plan is not None:
-            if float(plan.grasp.tip_cm[2]) < float(primary_plan.grasp.tip_cm[2]) - 0.3:
+            if not VinylGraspGuardPolicy.is_floating_grasp(target, plan) and float(plan.grasp.tip_cm[2]) < float(primary_plan.grasp.tip_cm[2]) - 0.15:
                 why = f"허공 파지 회피 폴백 {settings.profile}({primary_plan.grasp.tip_cm[2]:.2f}cm)→{fb_profile}({plan.grasp.tip_cm[2]:.2f}cm)"
                 return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
-            return primary_plan
+            notes.append(f"{fb_profile}: 여전한 허공(tip_z={plan.grasp.tip_cm[2]:.2f}cm)")
+            continue
         why = f"프로필 폴백 {settings.profile}→{fb_profile} (기본 실패: {first})"
         return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
-    if primary_plan is not None:
-        return primary_plan
+    if soft_floating and primary_plan is not None:
+        detail = f" | 폴백: {' / '.join(notes)}" if notes else ""
+        raise PlanError(
+            f"허공 파지 차단: {target.material}#{target.track_id} tip_z={primary_plan.grasp.tip_cm[2]:.2f}cm > 높이 {float(target.height_cm):.2f}cm{detail}"
+        )
     assert first is not None
     if isinstance(first, RepositionRequired) or not notes:
         raise first

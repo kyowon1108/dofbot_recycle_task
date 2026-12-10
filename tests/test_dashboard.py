@@ -144,6 +144,47 @@ class TestDashboard(unittest.TestCase):
         self.assertIsNone(read_experiment_markdown("."))
         self.assertIsNone(read_experiment_markdown("../configs"))
 
+    def test_dashboard_projector_and_parity_rules(self) -> None:
+        import numpy as np
+        from dofbot_hybrid.dashboard.server import PRIMITIVE_KO_LABELS
+        from dofbot_hybrid.dashboard.vision_projector import DashboardVisionProjector
+        from dofbot_hybrid.kinematics import solve_continuous_pitch
+        from dofbot_hybrid.vision_bridge import DetectedObject
+
+        self.assertIn("lying_bottom_enclose", PRIMITIVE_KO_LABELS)
+        self.assertIn("side_enclose", PRIMITIVE_KO_LABELS)
+
+        # CLIP 재라벨 시 장축(grasp_yaw_deg + 90°) 기준으로 세운 야쿠르트가 standing(8.4cm) 유지
+        other_yakult = DetectedObject(
+            track_id=4,
+            material="other",
+            confidence=0.80,
+            x_cm=0.0,
+            y_cm=18.0,
+            width_cm=4.0,
+            length_cm=7.0,
+            height_cm=3.0,
+            source="yolo",
+            posture="lying",
+            grasp_yaw_deg=0.0,  # short axis along x -> long axis 90° (radial from 0,0)
+        )
+        relabeled = DashboardVisionProjector.relabel_detected_object(other_yakult, "plastic")
+        self.assertEqual(relabeled.material, "plastic")
+        self.assertEqual(relabeled.posture, "standing")
+        self.assertGreater(relabeled.height_cm, 6.0)
+
+        # 3D FK 손가락 끝 투영은 경사 접근 시 단순 수평 proj_z 투영과 구분되는 3D 좌표를 생성
+        sol = solve_continuous_pitch(0.0, 22.0, 2.0, profile="conservative", j5_deg=110.0, gripper_deg=40.0)
+        self.assertIsNotNone(sol)
+        jaw_3d = DashboardVisionProjector.jaw_axis_world_cm(
+            sol, (0.0, 22.0, DashboardVisionProjector.jaw_yaw_deg(0.0, 22.0, sol.real_deg[4]), 2.0)
+        )
+        self.assertEqual(jaw_3d.shape, (2, 3))
+        self.assertGreater(float(np.linalg.norm(jaw_3d[1] - jaw_3d[0])), 2.5)
+
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="conservative" selected>', html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1725,7 +1725,10 @@ class LiveRibbonDetector:
                 LOG.warning(note)
                 return None
 
-        tid = 1
+        pre_items: List[Dict[str, Any]] = []
+        pre_mode = str(getattr(self.latent_classifier, "preprocess_mode", "raw")) if self.latent_classifier is not None else "raw"
+        use_masked_crop = bool(mask_latent_crop) if mask_latent_crop is not None else (pre_mode != "raw")
+        dilate_px = int(self.latent_assist_cfg.get("mask_crop_dilate_px", 2))
         for idx, box in enumerate(res.boxes):
             cls_id = int(box.cls[0].item())
             score = float(box.conf[0].item())
@@ -1750,11 +1753,8 @@ class LiveRibbonDetector:
             mask_in_crop = np.zeros(hsv_crop.shape[:2], dtype=np.uint8)
             cv2.fillPoly(mask_in_crop, [(pts_src - np.array([float(x1), float(y1)])).astype(np.int32).reshape(-1, 1, 2)], 1)
             crop_img = frame_bgr[y1:y2, x1:x2].copy()
-            pre_mode = str(getattr(self.latent_classifier, "preprocess_mode", "raw")) if self.latent_classifier is not None else "raw"
-            use_masked_crop = bool(mask_latent_crop) if mask_latent_crop is not None else (pre_mode != "raw")
             latent_crop = crop_img
             if use_masked_crop:
-                dilate_px = int(self.latent_assist_cfg.get("mask_crop_dilate_px", 2))
                 latent_crop = mask_crop_with_polygon(crop_img, mask_in_crop, dilate_px=dilate_px, pad_val=114)
                 if pre_mode == "masked_wb":
                     latent_crop = apply_gray_world_wb(latent_crop, mask_in_crop)
@@ -1768,9 +1768,67 @@ class LiveRibbonDetector:
                 mask_in_crop=mask_in_crop,
                 sheet_visible=sheet_visible,
             )
-            latent_res = None
+            if verdict == "drop":
+                sheet_filter_notes.append(f"raw{idx} {mat} {score:.2f} 버림: {why}")
+                continue
+            pre_items.append(
+                {
+                    "idx": idx,
+                    "mat": mat,
+                    "raw_cls": raw_cls,
+                    "score": score,
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "pts_src": pts_src,
+                    "pts_z0": pts_z0,
+                    "hsv_crop": hsv_crop,
+                    "mask_in_crop": mask_in_crop,
+                    "crop_img": crop_img,
+                    "latent_crop": latent_crop,
+                    "verdict": verdict,
+                    "why": why,
+                }
+            )
+
+        pre_latent: Dict[int, Any] = {}
+        if use_latent and pre_items and callable(getattr(self.latent_classifier, "classify_batch", None)):
+            batch_pairs = [
+                (i, it["latent_crop"])
+                for i, it in enumerate(pre_items)
+                if (it["verdict"] == "occluded" and assist) or it["verdict"] != "drop"
+            ]
+            if batch_pairs:
+                try:
+                    batch_out = self.latent_classifier.classify_batch([c for _, c in batch_pairs])
+                    if len(batch_out) == len(batch_pairs):
+                        for (i, _), lr in zip(batch_pairs, batch_out):
+                            pre_latent[i] = lr
+                except Exception as exc:
+                    note = f"latent_classifier 배치 오류(단건 폴백): {exc}"
+                    latent_notes.append(note)
+                    LOG.warning(note)
+
+        tid = 1
+        for item_idx, item in enumerate(pre_items):
+            idx = item["idx"]
+            mat = item["mat"]
+            raw_cls = item["raw_cls"]
+            score = item["score"]
+            x1, y1, x2, y2 = item["x1"], item["y1"], item["x2"], item["y2"]
+            pts_src = item["pts_src"]
+            pts_z0 = item["pts_z0"]
+            hsv_crop = item["hsv_crop"]
+            mask_in_crop = item["mask_in_crop"]
+            crop_img = item["crop_img"]
+            latent_crop = item["latent_crop"]
+            verdict, why = item["verdict"], item["why"]
+
+            latent_res = pre_latent.get(item_idx)
             if verdict == "occluded" and assist:
-                latent_res = _classify(latent_crop, f"raw{idx} {mat}")
+                if latent_res is None:
+                    latent_res = _classify(latent_crop, f"raw{idx} {mat}")
                 if latent_res is not None and bool(getattr(latent_res, "is_bg_fp", False)):
                     verdict, why = "drop", f"{why} + latent is_bg_fp"
             if verdict == "drop":
