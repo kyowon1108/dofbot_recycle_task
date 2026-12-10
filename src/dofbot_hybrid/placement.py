@@ -25,7 +25,7 @@ from .drop_orientation import (
     HeldObjectFootprint,
     sheet_yaw_from_config,
 )
-from .grasp_policies import DropRelaxationPolicy
+from .grasp_policies import AttachedObject, CarryHeightPolicy, DropRelaxationPolicy, HeldObjectSweepChecker, OverhaulConfig
 from .kinematics import (
     OFFSETS_DEG,
     TIP_CORR_CM,
@@ -134,8 +134,12 @@ def plan_center_drop(
     held_footprint: Optional[HeldObjectFootprint] = None,
     orientation_optimizer: Optional[DropOrientationOptimizer] = None,
     allow_relaxed_edge_drop: bool = False,
+    attached: Optional[AttachedObject] = None,
 ) -> DropPlan:
     """집은 물체를 5cm 색종이 중심으로 옮겨 놓는 경유점 계획을 생성한다.
+
+    `attached`(D2, 기본 꺼짐 플래그와 함께): 집은 물체 표본점. `dynamic_carry_height.enabled`면 하단 돌출로 운반 높이 후보를
+    다시 고르고, `held_object_sweep.enabled`면 운반 3구간(lift·carry·하강)에서 물체가 바닥·이웃을 쓸지 않는지 추가 검사한다.
 
     `open_deg`를 생략하면 `gripper_open_deg()`(= `park_pose_deg[5]`, 기본 40.0)를 쓴다.
     `sheet_centers_cm`를 주면 해당 좌표를 우선 사용하고, 생략하면 `load_sheets_5cm()`를 읽는다.
@@ -448,6 +452,8 @@ def plan_center_drop(
     carry_heights = [float(h) for h in cfg["carry_heights_cm"]]
     if DEFAULT_EXTRA_CARRY_HEIGHT_CM not in carry_heights:
         carry_heights.append(DEFAULT_EXTRA_CARRY_HEIGHT_CM)
+    carry_heights, _carry_note = CarryHeightPolicy.ordered_heights(carry_heights, attached, neighbors, grasp_servo_deg)
+    held_sweep = attached is not None and OverhaulConfig.enabled("held_object_sweep")
     last_err = "운반 경로 안전 검사 실패"
     prof_reach_max = reach_max
 
@@ -520,6 +526,15 @@ def plan_center_drop(
                     ok = False
                     last_err = rep.reason
                     break
+            if ok and held_sweep and attached is not None:
+                for k_seg, (s0, s1) in enumerate(segs[:3]):
+                    ok_h, why_h = HeldObjectSweepChecker.check(
+                        s0, s1, attached, neighbors, steps=31, support_start=(k_seg == 0), support_end=(k_seg == 2),
+                    )
+                    if not ok_h:
+                        ok = False
+                        last_err = f"운반 {ch:.0f}cm: {why_h}"
+                        break
             if ok:
                 orient: Optional[Dict[str, Any]] = None
                 if chosen is not None:

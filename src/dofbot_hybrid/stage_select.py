@@ -44,6 +44,7 @@ from .orch_settings import (
     OrchestratorSettings,
     finger_gap_cm,
 )
+from .grasp_policies import ElongatedObstacleDecomposer
 from .safety import Obstacle
 from .vision_bridge import DetectedObject, VisionBridge, VLMResult
 
@@ -85,6 +86,18 @@ def object_obstacle(obj: DetectedObject, settings: OrchestratorSettings, *, x_cm
     )
 
 
+def object_obstacles(obj: DetectedObject, settings: OrchestratorSettings) -> Tuple[Obstacle, ...]:
+    """이웃 장애물 목록. `multi_cylinder_obstacles.enabled`(기본 꺼짐)이면 장축비 1.5 이상 물체를 2~3개 원기둥으로 나눈다(D2.1)."""
+    parts = ElongatedObstacleDecomposer.parts(obj, settings.obstacle_margin_cm)
+    if not parts:
+        return (object_obstacle(obj, settings),)
+    name = f"{obj.material}#{obj.track_id}"
+    return tuple(
+        Obstacle(x_cm=float(x), y_cm=float(y), radius_cm=float(r), height_cm=float(obj.height_cm), name=name)
+        for x, y, r in parts
+    )
+
+
 def _footprint_overlaps_mat(
     footprint_cm: Optional[Sequence[Sequence[float]]],
     cx: float,
@@ -92,15 +105,50 @@ def _footprint_overlaps_mat(
     hx: float,
     hy: float,
 ) -> bool:
-    """다각형 외곽선 점 중 하나라도 `(cx, cy, hx, hy)` 색종이 구역(+0.5cm 여유)을 덮는지 반환한다."""
+    """다각형이 `(cx, cy, hx, hy)` 색종이 구역(+0.5cm 여유)을 덮는지 반환한다.
+
+    꼭짓점이 구역 안에 있거나(종전), 외곽선 선분이 구역 사각형을 가로지르거나, 구역 중심이 다각형 안에 있으면 덮는다(D4).
+    큰 비닐처럼 꼭짓점은 모두 색종이 밖인데 변이 색종이를 가로지르는 경우를 잡는다.
+    """
     if not footprint_cm:
         return False
-    for pt in footprint_cm:
-        if len(pt) < 2:
-            continue
-        if abs(float(pt[0]) - cx) <= hx + 0.5 and abs(float(pt[1]) - cy) <= hy + 0.5:
+    pts = [(float(p[0]), float(p[1])) for p in footprint_cm if len(p) >= 2]
+    ex, ey = hx + 0.5, hy + 0.5
+    if any(abs(x - cx) <= ex and abs(y - cy) <= ey for x, y in pts):
+        return True
+    if len(pts) < 2:
+        return False
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+        if _segment_hits_rect(x0 - cx, y0 - cy, x1 - cx, y1 - cy, ex, ey):
             return True
-    return False
+    return len(pts) >= 3 and _point_in_polygon(cx, cy, pts)
+
+
+def _segment_hits_rect(x0: float, y0: float, x1: float, y1: float, ex: float, ey: float) -> bool:
+    """원점 중심 축정렬 사각형(반폭 ex, ey)과 선분의 교차(Liang–Barsky 절단)."""
+    t0, t1 = 0.0, 1.0
+    dx, dy = x1 - x0, y1 - y0
+    for p, q in ((-dx, x0 + ex), (dx, ex - x0), (-dy, y0 + ey), (dy, ey - y0)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+            continue
+        t = q / p
+        if p < 0.0:
+            t0 = max(t0, t)
+        else:
+            t1 = min(t1, t)
+        if t0 > t1:
+            return False
+    return True
+
+
+def _point_in_polygon(x: float, y: float, pts: Sequence[Tuple[float, float]]) -> bool:
+    inside = False
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:] + pts[:1]):
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside
 
 
 def _footprint_overlaps_sheet(

@@ -1348,7 +1348,7 @@
         {
           "confidence": 0.87,
           "grasp_yaw_deg": 30.0,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
           "length_cm": 12.23,
           "material": "vinyl",
@@ -1454,10 +1454,10 @@
         "note": "",
         "open_deg": 40.0,
         "pregrasp_servo_deg": [
-          118.448,
-          60.295,
-          57.71,
-          2.135,
+          118.409,
+          66.962,
+          53.802,
+          3.376,
           84.26,
           40.0
         ],
@@ -1469,7 +1469,7 @@
         "target": {
           "confidence": 0.87,
           "grasp_yaw_deg": 30.0,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
           "length_cm": 12.23,
           "material": "vinyl",
@@ -1485,10 +1485,10 @@
             "label": "위 대기",
             "phase": "approach",
             "servo_deg": [
-              118.448,
-              60.295,
-              57.71,
-              2.135,
+              118.409,
+              66.962,
+              53.802,
+              3.376,
               84.26,
               40.0
             ],
@@ -7046,7 +7046,7 @@
         {
           "confidence": 0.87,
           "grasp_yaw_deg": 0.0,
-          "height_cm": 1.53,
+          "height_cm": 4.5,
           "known_object": "",
           "length_cm": 4.5,
           "material": "vinyl",
@@ -7152,10 +7152,10 @@
         "note": "",
         "open_deg": 40.0,
         "pregrasp_servo_deg": [
-          90.089,
-          78.052,
-          31.193,
-          6.895,
+          90.017,
+          82.288,
+          36.178,
+          1.673,
           86.0,
           40.0
         ],
@@ -7167,7 +7167,7 @@
         "target": {
           "confidence": 0.87,
           "grasp_yaw_deg": 0.0,
-          "height_cm": 1.53,
+          "height_cm": 4.5,
           "known_object": "",
           "length_cm": 4.5,
           "material": "vinyl",
@@ -7183,10 +7183,10 @@
             "label": "위 대기",
             "phase": "approach",
             "servo_deg": [
-              90.089,
-              78.052,
-              31.193,
-              6.895,
+              90.017,
+              82.288,
+              36.178,
+              1.673,
               86.0,
               40.0
             ],

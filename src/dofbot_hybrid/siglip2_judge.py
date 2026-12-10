@@ -130,6 +130,13 @@ def load_siglip2_judge_config(
         for key in ("model_name", "pretrained", "tau_lse", "tau_reject", "tau_accept", "min_material_margin"):
             if key in preset:
                 merged[key] = preset[key]
+    # 모델별 문구 패치: 공통 id_bucket_phrases에서 프리셋이 지정한 버킷 문구만 그 모델용으로 바꾼다.
+    phrase_patch = preset.get("id_bucket_phrases_patch")
+    if isinstance(phrase_patch, Mapping) and phrase_patch:
+        unknown_patch = sorted(set(phrase_patch) - set(dict(merged["id_bucket_phrases"])))
+        if unknown_patch:
+            raise ValueError(f"id_bucket_phrases_patch에 없는 버킷: {unknown_patch}")
+        merged["id_bucket_phrases"] = {**dict(merged["id_bucket_phrases"]), **dict(phrase_patch)}
 
     tau_lse = float(merged["tau_lse"])
     tau_reject = float(merged["tau_reject"])
@@ -290,10 +297,19 @@ class _OpenClipSigLIP2Backend:
             dev_str = "cpu"
         device = torch.device(dev_str)
 
-        model, _, preprocess_val = open_clip.create_model_and_transforms(
-            self.config.model_name,
-            pretrained=self.config.pretrained,
-        )
+        import warnings
+
+        # 2026-12-10 실측: 'ViT-B-16' + 'openai'는 QuickGELU 불일치 경고와 함께 활성화 함수가 틀린 모델을 올린다
+        # (우리 물체 33개 중 19개만 정답). 그 경고만 오류로 바꾸고 다른 경고는 원래 필터대로 둔다.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("error", message=".*QuickGELU mismatch.*")
+            try:
+                model, _, preprocess_val = open_clip.create_model_and_transforms(
+                    self.config.model_name,
+                    pretrained=self.config.pretrained,
+                )
+            except UserWarning as exc:
+                raise ValueError(f"CLIP 구성 오류({self.config.model_name}:{self.config.pretrained}): {exc}") from exc
         tokenizer = open_clip.get_tokenizer(self.config.model_name)
         model = model.to(device).eval()
 

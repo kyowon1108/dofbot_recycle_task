@@ -33,6 +33,20 @@
       "pouch_height_cm": 4.5,
       "duplicate_min_overlap_ratio": 0.3,
       "grasp": "center",
+      "_grasp_compare_note": "edge_pinch는 기본값이 아니며 오프라인 비교 후보로만 남긴다(grasp_policies.ChocopieCenterGraspPolicy.offline_edge_candidates).",
+      "center_low_grasp": {
+        "enabled": true,
+        "open_deg": 40.0,
+        "target_closed_tip_z_cm": 0.55,
+        "pad_offset_cm": 1.1,
+        "max_close_j6_deg": 165.0,
+        "max_j5_dev_deg": 90.0,
+        "max_finger_dz_cm": 0.3,
+        "max_closed_tip_z_cm": 1.2,
+        "_max_closed_tip_basis": "닫힌 손끝 상한 1.2cm: 실기 빈손 계획 22:10:44 tip 1.40cm·저장 판 90490172 tip 1.40cm 빈손보다 낮게(사용자 결정 '바닥에 닿을랑말랑'). 상한을 넘는 계획(예: 재생 tip 3.45cm)은 만들지 않고 계획 불가로 다른 물체를 먼저 처리한다.",
+        "check_descent_droop": true,
+        "_basis": "2026-12-10 사용자 결정: \"중앙을 최대한 집게를 벌린 상태에서 바닥에 닿을랑말랑 다가가고 거기서 최대한 집으면 집힐텐데\". 열림 40°(server_speed.json stage_*_j6_open_max=40.0, open_deg 규약), 수직 접근·중립 J5 1순위, 두 손끝 높이차 0.3cm 이하를 계획 조건으로 강제(저장 판 90490172 재생: 중립 J5만 허용하면 열린 집게가 옆 누운 컵(8.5cm)에 막혀 계획 불가 → 단축 정렬·직교 J5는 높이차 조건을 지킬 때만 후순위로 허용, max_j5_dev_deg 90), 닫힌 손끝 목표 0.55cm(실패 계획 22:08:46 tip 0.89, 22:10:44 tip 1.40보다 낮게; safety.json pad_floor 0.2 + 저부하 비닐 하한 GRASP_MIN_PAD_LOW_SOFT 0.48과 겹치지 않는 가장 낮은 값 근처, 추정), 닫힘은 J6 관절 한계 165°(arm_limits.json). 처짐(J2 -0.94°, Δz -0.81cm)은 닫기 경로 검사에 이미 들어가며 하강 도착 자세에도 같은 처짐을 적용해 pad 0.2cm를 확인한다. body_floor 1.0·pad_floor 0.2는 그대로."
+      },
       "_grasp_basis": "2026-12-10 사용자 지시: 초코파이는 모서리 집기(flat_pouch_edge_pinch) 대신 봉지 중앙으로 가서 꽉 집는다. 높이 규격을 줬으므로 중앙 파지(비닐 pad_z·닫힘 폭은 orchestrator.json materials.vinyl)를 쓴다.",
       "_duplicate_basis": "v12가 봉지를 빨강 몸통·투명 창 두 조각으로 낼 때(img_0026: 두 중심 1.3cm 차이) 색 확인 안 된 같은 재질 조각을 지운다. 같은 장면의 다른 비닐(투명 봉지)은 발자국이 거의 안 겹친다.",
       "_pouch_height_basis": "규격 3.5cm와 사용자 관찰(부푼 상태 약 5cm)의 중간. 비닐 파지 패드는 orchestrator.json materials.vinyl.pad_z 1.5cm 고정이라 이 값은 자세·충돌 판단에만 쓰인다."
@@ -62,5 +76,16 @@
     }
   },
   "success_criterion": "맞는 색종이 위로 물체 중심을 옮기고 집게를 열어 내려놓으면 성공 (2026-12-07 5cm 색종이 규정 반영)",
-  "scoring_priority": "직접 구현(규칙/학습 정책/로컬 모델)이 외부 LLM 공조보다 가산점"
+  "scoring_priority": "직접 구현(규칙/학습 정책/로컬 모델)이 외부 LLM 공조보다 가산점",
+  "height_rules": {
+    "_basis": "탑뷰 빠른 경로(YOLO만, 깊이 없음)의 재질 규칙 높이. 종전 live_detector.estimate_height_and_posture 하드코딩 상수를 옮겼다.",
+    "vinyl": {
+      "rule_width_cap_cm": 6.5,
+      "rule_factor": 0.34,
+      "rule_min_cm": 1.5,
+      "rule_max_cm": 2.6,
+      "measured_height_cm": 4.5,
+      "_basis": "규칙 clamp(min(w,6.5)*0.34, 1.5, 2.6)은 종전 값(출처: live_detector 2026-12-07 비닐 납작 가정). 2026-12-10 사용자 실측: 투명 비닐 봉지 중앙 높이 4.5cm(\"비닐이 지금 기준으로 중앙이 4.5cm\"). 22:48 실기(a796e5d4) vinyl #2 (-8.09,23.9) 7.37x14.26cm가 규칙값 2.21cm로 잡혀 tip 3.30cm가 허공 파지로 차단됐다. measured_height_cm가 있으면 규칙 대신 이 값을 쓴다(null이면 규칙). 초코파이는 task1_known_objects.chocopie.pouch_height_cm를 따로 쓴다."
+    }
+  }
 }

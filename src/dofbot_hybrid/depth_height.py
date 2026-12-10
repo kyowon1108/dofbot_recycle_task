@@ -354,7 +354,8 @@ def _infer_one(req):
         rim_band = raw_mask & (dist_t >= 1.5) & (dist_t <= 12.0) & np.isfinite(height_map)
         if int(rim_band.sum()) < 8:
             rim_band = raw_mask & (dist_t >= 0.5) & np.isfinite(height_map)
-        if int(rim_band.sum()) > 0:
+        # 무효 깊이(valid_depth=False)의 높이 피크는 림 근거가 아니다(D1.5 림 힌트 누수 차단).
+        if valid_depth and int(rim_band.sum()) > 0:
             rvals = height_map[rim_band]
             rth = float(np.nanpercentile(rvals, 85.0))
             rys, rxs = np.where(rim_band & (height_map >= rth))

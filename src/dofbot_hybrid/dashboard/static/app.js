@@ -10,6 +10,8 @@ const STATE = {
   calib: null,
   scene: null,
   vision: null,
+  robot: null,
+  teachBusy: false,
 };
 
 const IK_PRESETS = {
@@ -298,6 +300,10 @@ function renderVision(data) {
       const j5Txt = o.recommended_j5_deg != null ? ` J5=${Math.round(Number(o.recommended_j5_deg))}°` : "";
       const primTxt = primMap[o.grasp_primitive] || "중앙";
       const knownChip = o.known_object_ko ? ` <span class="vision-chip">${escapeHtml(o.known_object_ko)}</span>` : "";
+      // 실행 중 라운드가 확정한 계획(D5): 미리보기와 다를 수 있으니 별도 표식으로 구분한다.
+      const confirmedChip = o.confirmed_plan
+        ? ` <span class="vision-chip confirmed-plan">확정 계획 ${escapeHtml(primMap[o.confirmed_plan.strategy] || o.confirmed_plan.strategy)}</span>`
+        : "";
       const clipTxt = o.clip_decision && o.clip_decision.label
         ? ` · CLIP(${o.clip_decision.model})→${o.clip_decision.label}${o.clip_decision.lse_score != null ? ` LSE=${Number(o.clip_decision.lse_score).toFixed(2)}` : ""}`
         : "";
@@ -313,7 +319,7 @@ function renderVision(data) {
       const pTxt = postureKo[o.posture] || o.posture || "";
       return `<li><button type="button" class="vision-row${isTarget ? " is-target" : ""}" data-track-id="${o.track_id}">
         <span class="vision-row-main">
-          <span class="vision-row-title"><span class="mat-dot is-${escapeHtml(o.material)}"></span>#${o.track_id} ${escapeHtml(matKo[o.material] || o.material)}(${escapeHtml(pTxt)})${knownChip} · ${confPct}%</span>
+          <span class="vision-row-title"><span class="mat-dot is-${escapeHtml(o.material)}"></span>#${o.track_id} ${escapeHtml(matKo[o.material] || o.material)}(${escapeHtml(pTxt)})${knownChip}${confirmedChip} · ${confPct}%</span>
           <span class="vision-row-sub num">h=${Number(o.height_cm).toFixed(1)} · w=${Number(o.width_cm).toFixed(1)} · (${Number(o.x_cm).toFixed(1)}, ${Number(o.y_cm).toFixed(1)})cm · ${escapeHtml(ikTxt)}${escapeHtml(crowdTxt)}${escapeHtml(clipTxt)}</span>
         </span>
         <span class="badge badge-${ikBadge}">${badgeLbl}</span>
@@ -404,6 +410,123 @@ function renderTwinPose(pose) {
     .join("");
 
   window.DOFBOT_TWIN?.updatePose(geo);
+}
+
+// 손 교시(2026-12-10): 힘 빼기/넣기 토글 · 이동 재개 · 정답 자세 저장. 서버 규칙은 dashboard/robot_control.py.
+function renderTeach(robot) {
+  STATE.robot = robot || null;
+  const badge = document.getElementById("badge-torque");
+  const btnTorque = document.getElementById("btn-torque");
+  const btnResume = document.getElementById("btn-resume");
+  const btnSave = document.getElementById("btn-pose-label");
+  if (!badge || !btnTorque || !btnResume || !btnSave) return;
+  const online = !!robot?.online;
+  const released = robot?.torque_released;
+  if (!online) {
+    setBadge(badge, "err", "로봇 꺼짐");
+  } else if (released === true) {
+    setBadge(badge, "warn", "힘 빠짐");
+  } else if (released === false) {
+    setBadge(badge, robot.resume_needed ? "warn" : "ok", robot.resume_needed ? "힘 들어감 · 재개 대기" : "힘 들어감");
+  } else {
+    setBadge(badge, "info", "힘 상태 알 수 없음");
+  }
+  btnTorque.textContent = released === true ? "힘 넣기" : "힘 빼기";
+  btnTorque.setAttribute("aria-pressed", String(released === true));
+  const blocked = STATE.teachBusy || !!robot?.busy;
+  btnTorque.disabled = !online || blocked;
+  btnTorque.title = robot?.busy ? "로봇이 이동 명령을 처리 중입니다" : "";
+  btnResume.disabled = !online || blocked || !robot?.resume_needed;
+  btnSave.disabled = !online || STATE.teachBusy;
+}
+
+function setTeachMsg(kind, text) {
+  const el = document.getElementById("teach-msg");
+  if (!el) return;
+  el.className = "teach-msg num" + (kind ? " is-" + kind : "");
+  el.textContent = text;
+}
+
+function confirmTeach(title, text, okLabel, triggerEl) {
+  const dlg = document.getElementById("teach-dialog");
+  document.getElementById("teach-dialog-title").textContent = title;
+  document.getElementById("teach-dialog-text").textContent = text;
+  document.getElementById("btn-teach-confirm").textContent = okLabel;
+  dlg.returnValue = "cancel";
+  return new Promise((resolve) => {
+    dlg.addEventListener(
+      "close",
+      () => {
+        resolve(dlg.returnValue === "confirm");
+        if (triggerEl && typeof triggerEl.focus === "function") triggerEl.focus();
+      },
+      { once: true }
+    );
+    dlg.showModal();
+    document.getElementById("btn-teach-cancel").focus();
+  });
+}
+
+async function postRobot(path, payload) {
+  const resp = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (_) {}
+  if (!resp.ok || !data?.ok) throw new Error(data?.reason || "HTTP " + resp.status);
+  return data;
+}
+
+async function runTeachAction(pendingText, action) {
+  STATE.teachBusy = true;
+  renderTeach(STATE.robot);
+  setTeachMsg("", pendingText);
+  try {
+    const res = await action();
+    setTeachMsg("ok", [res.message, res.warning, ...(res.warnings || [])].filter(Boolean).join(" "));
+  } catch (err) {
+    setTeachMsg("err", "실패: " + err.message);
+  } finally {
+    STATE.teachBusy = false;
+    renderTeach(STATE.robot);
+    await refreshStatus();
+  }
+}
+
+async function onTorqueClick(ev) {
+  const trigger = ev.currentTarget;
+  const turnOn = STATE.robot?.torque_released === true;
+  const ok = await confirmTeach(
+    turnOn ? "힘 넣기" : "힘 빼기",
+    turnOn
+      ? "지금 자세 그대로 힘을 넣습니다. 관절이 한계 밖이면 서버가 거부합니다. 넣은 뒤에도 팔은 멈춰 있고, '이동 재개'를 눌러야 다시 움직일 수 있습니다."
+      : "팔이 중력으로 떨어질 수 있으니 손으로 받친 뒤 누르세요.",
+    turnOn ? "힘 넣기" : "힘 빼기",
+    trigger
+  );
+  if (!ok) return;
+  await runTeachAction(turnOn ? "힘 넣는 중..." : "힘 빼는 중...", () => postRobot("/api/robot/torque", { on: turnOn }));
+}
+
+async function onResumeClick(ev) {
+  const ok = await confirmTeach(
+    "이동 재개",
+    "정지 잠김을 풀어 로봇이 다시 이동 명령을 받게 합니다. 팔 주변에서 손을 뗐는지 확인하세요.",
+    "이동 재개",
+    ev.currentTarget
+  );
+  if (!ok) return;
+  await runTeachAction("이동 재개 요청 중...", () => postRobot("/api/robot/resume", { confirm: "재개" }));
+}
+
+async function onPoseLabelSubmit(ev) {
+  ev.preventDefault();
+  const note = document.getElementById("pose-label-note")?.value || "";
+  await runTeachAction("정답 자세 저장 중...", () => postRobot("/api/robot/pose_label", { note }));
 }
 
 function renderRules() {
@@ -550,6 +673,7 @@ async function refreshStatus() {
     updateCameraCard("wrist", data.cameras);
     renderCalibration(data.calibration);
     if (pose) renderTwinPose(pose);
+    renderTeach(data.robot);
     renderRules();
     renderModels(data.models);
     renderTasks(data.tasks);
@@ -741,6 +865,9 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-copy-local").addEventListener("click", () => copyText(STATE.urls.local, "로컬 주소"));
   document.getElementById("btn-copy-ts").addEventListener("click", () => copyText(STATE.urls.tailscale, "Tailscale 주소"));
   document.getElementById("btn-open-calib").addEventListener("click", (ev) => openCalibOverlay(ev.currentTarget));
+  document.getElementById("btn-torque")?.addEventListener("click", onTorqueClick);
+  document.getElementById("btn-resume")?.addEventListener("click", onResumeClick);
+  document.getElementById("pose-label-form")?.addEventListener("submit", onPoseLabelSubmit);
   document.getElementById("experiments-list").addEventListener("click", (ev) => {
     const btn = ev.target.closest(".btn-open-exp");
     if (btn) openExperiment(btn.dataset.exp, btn);

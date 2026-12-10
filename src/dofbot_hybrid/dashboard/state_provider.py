@@ -23,6 +23,7 @@ from urllib.request import ProxyHandler, build_opener
 _NO_PROXY_OPENER = build_opener(ProxyHandler({}))
 
 from ..config import PACKAGE_ROOT, default_yolo_weights, get_arm_profile, load_sheets_5cm, load_task_spec
+from ..hw_client import TORQUE_ON_STOP_REASON
 from ..kinematics import arm_points, servo_to_real, shoulder_load, tip_state
 
 _KNOWN_DOFBOT_SESSIONS = frozenset(
@@ -113,6 +114,9 @@ def fetch_robot_state(robot_base_url: str, timeout_s: float = 0.8) -> Dict[str, 
                 "tilt_from_vertical_deg": round(tilt, 1),
                 "shoulder_load": round(load, 2),
             }
+        # 힘 빠짐 여부(2026-12-10 Pi 서버 /state 추가). 옛 서버는 필드가 없어 None = 알 수 없음.
+        torque = raw.get("torque_released")
+        torque_released = torque if isinstance(torque, bool) else None
         return {
             "online": True,
             "url": url,
@@ -122,6 +126,9 @@ def fetch_robot_state(robot_base_url: str, timeout_s: float = 0.8) -> Dict[str, 
             "held_deg": raw.get("held_deg"),
             "supervised": raw.get("supervised"),
             "safety_cam_source": raw.get("safety_cam_source"),
+            "torque_released": torque_released,
+            # 힘을 넣은 뒤 정지 상태(대시보드 '이동 재개' 버튼 활성 조건)
+            "resume_needed": torque_released is False and raw.get("stop_reason") == TORQUE_ON_STOP_REASON,
             "fk": fk_info,
             "error": None,
         }
@@ -133,6 +140,8 @@ def fetch_robot_state(robot_base_url: str, timeout_s: float = 0.8) -> Dict[str, 
             "busy": False,
             "stop_reason": None,
             "held_deg": None,
+            "torque_released": None,
+            "resume_needed": False,
             "fk": {},
             "error": f"미연결 ({type(exc).__name__})",
         }

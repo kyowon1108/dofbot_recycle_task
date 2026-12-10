@@ -173,5 +173,101 @@
         "close_gap_basis": "추정(아스트라 자문, 실기 미검증): 무부하 명령 간격 5.30~5.40cm의 가운데(J6 약 68도). plan_pick이 close_width_ratio를 곱하므로 전략은 close_width_cm = close_gap_cm / close_width_ratio(0.75) = 7.13을 넘긴다. 국소 폭 5.61cm에 닿는 J6는 약 57도라 j6_stall 판정(열림+3도)과 겹치지 않는다. 종전 0.75 x 폭(약 4.21cm)은 얇은 컵 과압착 의심 값."
       }
     }
+  },
+  "grasp_tamp_overhaul": {
+    "_basis": "2026-12-10 CLAUDE_OVERHAUL_SPEC(D1~D5) + astra6_grasp_ik_advice/astra6_vision_oop_advice + 사용자 결정(초코파이 중앙 유지, D2·D4·투영 보정은 기본 꺼짐 플래그). 수치는 각 _basis에 출처를 적었고 실기 미검증 값은 '추정'으로 표시한다.",
+    "finger_path_check": {
+      "enabled": true,
+      "contact_tol_cm": 0.1,
+      "steps": 11,
+      "_basis": "실측 집게 메시(gripper_geom.npz) 손바닥(palm 5.32cm) 너머 손가락 점을 FK로 옮겨, 열린 손가락(J6=open_deg)이 위 대기→집기 하강 중 직육면체(서 있는 종이팩) 안으로 0.1cm 넘게 들어가면 거부한다. 0.1cm는 박스 모델 경계 접촉 허용(추정)."
+    },
+    "paper_pack": {
+      "side_first_min_radius_cm": 13.0,
+      "side_eff_width_margin_cm": 0.35,
+      "side_j5_search_fracs": [
+        0.0,
+        0.25,
+        0.5,
+        0.75,
+        1.0
+      ],
+      "side_pad_contact_len_cm": 1.5,
+      "return_shallow_top": false,
+      "empty_check_rigid": true,
+      "_basis": "R(90490172...) Attempt 13: 상단 tip 11.42cm(물림 0.58cm) 얕은 안이 대안 없음으로 반환돼 empty_close. 측면 후보는 J5=90°에서 yaw=165° eff_w=6.03>5.42cm로 탈락. 측면 1순위 반경 13cm와 여유 0.35cm는 명세 D1.2 값. 강체 팩은 압축성 예외에서 빼 빈손을 즉시 판정한다(D3). 측면 패드 접촉 길이 1.5cm는 패드 중심 오프셋(1.46~1.60cm, kinematics.py) 근사(추정)."
+    },
+    "vinyl_steep_wrist": {
+      "enabled": false,
+      "j5_dev_threshold_deg": 45.0,
+      "soft_arrival_sag_deg": 3.1,
+      "extra_margin_cap_cm": 0.6,
+      "_basis": "[2026-12-10 기본 끔: 저장 판 비닐 실측(logs/round_decisions) — 가파른 J5 166.5°/171.5°에서 손끝 1.08/1.40cm는 빈손 2/2, path_reject(손끝 0.2cm)는 |J5-90|=31°(121.4°, 문턱 45° 미만)에서도 발생해 J5 편차 여유로 설명되지 않음. 손끝을 더 올리면 빈손이 늘고 Round 5 단축 정렬 J5 회귀(test_round5_vinyl_aligned_j5)가 깨진다. 정책 코드는 유지, 오프라인 비교용] 명세 D1.4: |J5-90°|>45°이면 한쪽 손가락 팁이 내려가고 soft arrival 처짐 3.1°가 겹쳐 Pi 0.20cm path_reject가 났다. 추가 바닥 여유 = TCP(cm)·sin(3.1°)·|sin(J5-90°)|, 상한 0.6cm(추정)."
+    },
+    "held_object_sweep": {
+      "enabled": false,
+      "xy_inflate_cm": 0.3,
+      "floor_tol_cm": 0.3,
+      "support_band_cm": 1.5,
+      "_basis": "D2.2 AttachedObject 계약(T_world_obj = T_world_J5·T_J5_obj). 기본 꺼짐: 사용자 검토 의견(3/3 되는 판을 막을 수 있음). 저장 장면 비교 후 켠다. 0.3cm 부풀림·바닥 허용은 보정·유격 미실측 추정값, 지지면 접촉 허용 띠 1.5cm는 놓기 하강 마지막·들기 시작 구간(추정)."
+    },
+    "multi_cylinder_obstacles": {
+      "enabled": false,
+      "min_aspect": 1.5,
+      "three_part_min_aspect": 2.5,
+      "_basis": "D2.1: 등가원 0.5·sqrt(w·l)은 외접원이 아니다(8.5×12 초코파이 5.55 대 반대각선 7.35cm). 장축비 1.5 이상은 2~3개 원기둥(각 부분 외접원)으로 나눈다. 기본 꺼짐(검토 의견)."
+    },
+    "dynamic_carry_height": {
+      "enabled": false,
+      "tall_heights_cm": [
+        16.0,
+        18.0,
+        20.0
+      ],
+      "tall_protrusion_cm": 6.0,
+      "safety_margin_cm": 1.0,
+      "_basis": "D2.3: TCP_min_z = 이웃 최고 높이 + 손끝 아래 부착물 돌출 + 여유 1.0cm(추정). 돌출 6cm 이상(서 있는 종이팩 측면 파지 등)은 16→18→20cm 순. 기본 꺼짐(검토 의견)."
+    },
+    "temp_buffer": {
+      "enabled": false,
+      "max_evictions_per_round": 2,
+      "grid_step_cm": 2.0,
+      "min_clear_cm": 1.5,
+      "sheet_keepout_cm": 1.0,
+      "min_radius_cm": 11.0,
+      "max_radius_cm": 22.0,
+      "_basis": "D4: 다른 물체 색종이를 점유한 물체가 자기 색종이로 못 갈 때만 크기 인지형 임시 대피. 대피 이동은 성공 미집계. 기본 꺼짐(검토 의견: 시간 소모·옆 물체 밀기 위험, 마지막 순위). 버퍼 반경 11~22cm는 저장 판 직접 파지 성공 반경 범위 안쪽(추정)."
+    },
+      "floating_grasp_guard": {
+      "materials": {
+        "vinyl": {
+          "max_height_cm": 5.0
+        },
+        "paper": {
+          "max_height_cm": 2.6
+        }
+      },
+      "min_tip_z_cm": 2.15,
+      "height_margin_cm": 0.15,
+      "_basis": "종전 VinylGraspGuardPolicy 하드코딩(높이<=2.6cm 물체만, tip_z > max(2.15, 높이+0.15)면 허공). 2.15는 비닐/종이 몸통 높이 띠 상한(ik_pair_solver tip_band), 0.15는 계획 손끝 반올림·잔차 여유(추정). 비닐은 사용자 실측 4.5cm 높이에서도 판정이 동작하도록 상한을 5.0cm로 올렸다(4.5cm 봉지에서 tip 3.30cm는 봉지 안쪽이라 허공 아님). 종이공(2.4~4.8cm)은 종전 상한 2.6cm 유지."
+    },
+    "pull_transition_reasons": [
+      "집기 IK 해 없음",
+      "위 대기 IK 해 없음",
+      "폭",
+      "허공 파지 차단",
+      "서버 등가 검사",
+      "어깨 부하"
+    ],
+    "pull_transition_reasons_basis": "round_runner 직접 파지 실패 → 끌어오기 전환 사유 문구. 앞 3개는 종전 하드코딩. 22:48 실기(a796e5d4): 먼 비닐이 '허공 파지 차단'(conservative)과 폴백 '어깨 부하 70.4/70.0'·'서버 등가 검사'로 막혀 끌어오기도 안 했다. 이 경우도 끌어온다.",
+  "active_plan_overlay": {
+    "max_age_s": 60.0,
+    "match_radius_cm": 4.0,
+    "_basis": "D5(2026-12-10): 실행 중 대시보드가 미리보기(독립 재계획) 대신 라운드가 확정한 계획을 보인다. 22:54 요플레 판에서 실행은 rim_pinch인데 대시보드는 누운 몸통 파지를 보여 사용자가 문제를 제기했다. 1판 60초 제한이라 상태 신선도 60s, 같은 물체 판정은 파지 중 검출 흔들림(재생 자료 최대 0.5~3.6cm 점프)을 덮는 4cm(추정)."
+  },
+  "unplannable_retry": {
+      "max_plan_failures_per_spot": 2,
+      "_basis": "90490172 판: 세운 야쿠르트 (9.6,19.2)가 '놓기 IK 해 없음'으로 5회 반복 계획됐다. 장면이 바뀌어도 같은 자리 계획 실패가 2회 누적되면 그 판에서 더 계획하지 않는다(추정 상한)."
+    }
   }
 }

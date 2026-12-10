@@ -22,7 +22,13 @@
     "_basis": "fable 1.4절: 색종이에 걸친 컵은 YOLO 마스크에 노출 색종이 조각이 붙어 테이퍼가 뒤집힌다(현재 장면 요플레 bottom_width 2.11cm, asym 4.85cm). 재생 자료 실제 누운 컵 비대칭 최댓값 2.85cm(detector_replay README 2.3절), 실측 요플레 바닥 폭 5.07cm. 겹침 2cm² 이상 플라스틱 컵만 엄격 색으로 마스크를 정리하고, 그래도 바닥 폭<3.5 또는 비대칭>3.0이면 형상 불신.",
     "sheet_overlap_min_cm2": 2.0,
     "min_bottom_width_cm": 3.5,
-    "max_taper_asym_cm": 3.0
+    "max_taper_asym_cm": 3.0,
+    "sheet_overlap_lying_min_asym_cm": 1.2,
+    "latent_upright_revert_min_prob": 0.9,
+    "latent_upright_revert_max_asym_cm": 1.2,
+    "latent_upright_revert_max_aspect": 1.35,
+    "clean_mask_moves_center": 0,
+    "_basis_2026_12_10": "22:54 요플레 1물체 판(logs/round_decisions/05f77f61…, experiments/20261210_claude_yoplait/after_raw.jpg): 세운 요플레가 주황 색종이와 7.86cm² 겹쳐 원 마스크 asym 0.60cm·정리 마스크 asym 0.56cm로 lying 오판(누움 문턱 0.25). latent cup_upright_inv p=0.979. 재생 자료 실제 누운 컵(비스듬 입구 노출) cup_obs 비대칭 2.01~2.41cm(detector_replay README 2.2절) → 색종이 겹침 정리 후 lying은 비대칭 1.2cm 이상만 근거로 인정(sheet_overlap_lying_min_asym_cm, 미만이면 형상 불신). latent cup_upright_inv 확률 0.9 이상 + 비대칭 1.2cm 미만 + 적색 마커 없음 + 세장비 1.35 이하(외곽 어안 늘어남 1.32 근거)면 규칙 lying을 upright로 되돌림(latent_upright_revert_*). clean_mask_moves_center=0: 색종이 쪽이 잘린 정리 마스크로 중심·발자국을 옮기지 않고(raw/clean/occupancy 3분리, 사용자 지시) 자세 분석에만 쓴다."
   },
   "posture_history": {
     "_basis": "세운 컵이 세장비 1.164↔1.183 지터로 lying과 오가는 깜빡임(agy 보고) 방지. 같은 자리(재질 동일, 2.5cm 안 — 격자 경계 지터를 피하려고 셀 대신 반경으로 맞춤) 물체의 자세는 새 값이 2프레임 연속일 때만 바꾼다. 첫 관측은 그대로. 이력은 detect_frame 호출 10회 동안 안 보이면 지운다(팔 가림으로 몇 번 안 보여도 유지, 추정값).",

@@ -22,6 +22,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from .arm_ports import ArmPort, FramePort
 from .collector import EpisodeRecorder
 from .config import load_json_config
+from .grasp_policies import OverhaulConfig
+from .rearrangement import TempBufferPlanner, is_buffer_plan
 from .live_detector import CupObservation
 from .orch_settings import (
     MAX_OBJECT_ATTEMPTS,
@@ -57,6 +59,37 @@ class RoundResult:
         return sum(1 for p in self.picks if p.success)
 
 
+def active_plan_summary(plan: PickPlan) -> Dict[str, Any]:
+    """실행 직전 확정 계획 요약(대시보드 표시·실기 기록용, cm·도)."""
+    g = plan.grasp
+    return {
+        "track_id": int(plan.target.track_id),
+        "material": str(plan.target.material),
+        "known_object": str(getattr(plan.target, "known_object", "") or ""),
+        "posture": str(plan.target.posture),
+        "strategy": str(plan.strategy_primitive),
+        "target_xy_cm": [round(float(plan.target.x_cm), 2), round(float(plan.target.y_cm), 2)],
+        "grasp_xy_cm": [round(float(plan.grasp_tip_cm[0]), 2), round(float(plan.grasp_tip_cm[1]), 2)],
+        "grasp_tip_z_cm": round(float(plan.grasp_tip_cm[2]), 2),
+        "grasp_pad_z_cm": round(float(plan.grasp_pad_z_cm), 2),
+        "j5_real_deg": round(float(g.real_deg[4]), 1),
+        "open_deg": round(float(plan.open_deg), 2),
+        "close_deg": round(float(plan.close_deg), 2),
+        "profile": str(plan.profile or ""),
+        "drop_method": str(plan.drop.method),
+        "drop_xy_cm": [round(float(plan.drop.target_xy_cm[0]), 2), round(float(plan.drop.target_xy_cm[1]), 2)],
+        "carry_height_cm": round(float(plan.drop.carry_height_cm), 1),
+    }
+
+
+def _pull_transition_reason(text: str) -> bool:
+    """직접 파지 계획 실패 사유가 끌어오기(비파지) 전환 대상인지(`grasp_tamp_overhaul.pull_transition_reasons`)."""
+    markers = OverhaulConfig.section_value(
+        "pull_transition_reasons", ("집기 IK 해 없음", "위 대기 IK 해 없음", "폭")
+    )
+    return any(str(m) and str(m) in text for m in markers)
+
+
 def _spot_key(obj: DetectedObject) -> _SpotKey:
     """프레임마다 바뀌는 track_id 대신 물체 재질+격자 좌표로 식별 키를 만든다."""
     return (
@@ -82,6 +115,11 @@ class _RoundMemory:
     # hook_pull 4연속) 같은 재질 그룹이고 반경(`reposition_same_object.same_object_radius_cm`) 안이면 같은 물체로 본다.
     # paper·vinyl은 한 그룹(VLM이 끌 때마다 paper/vinyl을 번갈아 답해도 상한이 나뉘지 않게). 성공 배치하면 지운다.
     repos_history: List[List[Any]] = field(default_factory=list)
+    # 같은 자리 계획 실패 누적(장면이 바뀌어도 비우지 않음). 상한(`grasp_tamp_overhaul.unplannable_retry`)에 닿으면 missed로 옮긴다
+    # (90490172 판: 세운 야쿠르트 (9.6,19.2)가 '놓기 IK 해 없음'으로 5회 반복 계획).
+    plan_failures: Dict[_SpotKey, int] = field(default_factory=dict)
+    # TEMP_BUFFER 임시 대피 기록(위치 키 → 대피 횟수)과 이번 판 대피 총 횟수
+    buffer_evicted: Dict[_SpotKey, int] = field(default_factory=dict)
 
 
 _REPOS_UNCAPPED = 10 ** 6
@@ -188,6 +226,8 @@ class OracleOrchestrator(PickExecutor):
         self.pre_insert_check_fn = pre_insert_check_fn
         self.test_lift_check_fn = test_lift_check_fn
         self.carry_check_fn = carry_check_fn
+        # 실행 직전 확정 계획 요약을 받는 콜백(D5, 대시보드 '확정 계획' 표시용). 실패해도 실행은 계속한다.
+        self.active_plan_hook: Optional[Callable[[Dict[str, Any]], None]] = None
         self.clock, self.sleep = clock, sleep
         self.stop_event = threading.Event()  # 외부 비상 정지 요청(다음 명령 전에 확인)
         self.log: List[str] = []
@@ -280,7 +320,21 @@ class OracleOrchestrator(PickExecutor):
                 self._note(f"실행[{plan.strategy_primitive}]: {plan.target.material}#{plan.target.track_id} → {plan.drop.method} "
                            f"운반 {plan.drop.carry_height_cm}cm, 열림 {plan.open_deg}° 닫힘 {plan.close_deg}° J5={plan.grasp.servo_deg[4]:.0f}° "
                            f"프로필={plan.profile or self.settings.profile}" + (f" ({plan.plan_note})" if plan.plan_note else ""))
+                self._publish_active_plan(plan)
                 res = PIPELINE.execution.run(self._execute_with_deadline, plan, start, round_deadline)
+                if is_buffer_plan(plan):
+                    # TEMP_BUFFER 대피 이동은 성공 개수에 넣지 않는다(D4). 위치 키를 기록해 같은 물체를 다시 대피하지 않는다.
+                    mem.buffer_evicted[_spot_key(plan.target)] = mem.buffer_evicted.get(_spot_key(plan.target), 0) + 1
+                    res = replace(res, success=False, failure_mode="temp_buffer",
+                                  reason=f"TEMP_BUFFER 대피({'이동 완료' if res.motion_ok else '이동 실패'}, 성공 미합산)")
+                    picks.append(res)
+                    self._note(f"결과: {res.reason}")
+                    if decisions is not None:
+                        decisions.executed(res)
+                    if res.fatal:
+                        stop_reason = res.reason
+                        break
+                    continue
                 picks.append(res)
                 stop_reason = self._record_outcome(plan, res, mem)
                 if decisions is not None:
@@ -442,7 +496,7 @@ class OracleOrchestrator(PickExecutor):
                     if decisions is not None:
                         decisions.failure(REPOSITION, str(rep_err), "다음 대상")
             except PlanError as exc:
-                if (is_pull_candidate or is_near_standing) and can_pull and ("집기 IK 해 없음" in str(exc) or "위 대기 IK 해 없음" in str(exc) or "폭" in str(exc)):
+                if (is_pull_candidate or is_near_standing) and can_pull and _pull_transition_reason(str(exc)):
                     if decisions is not None:
                         decisions.failure(STRATEGY, str(exc), "원거리/근거리 비파지 전이")
                     try:
@@ -455,13 +509,58 @@ class OracleOrchestrator(PickExecutor):
                         if decisions is not None:
                             decisions.failure(REPOSITION, str(pull_err), "다음 대상")
                         continue
+                buffer_plan = self._try_temp_buffer(c, scene, start, mem, exc, fp, rh, co, ov)
+                if buffer_plan is not None:
+                    plan = buffer_plan
+                    break
                 mem.unplannable.add(spot)
+                self._count_plan_failure(mem, spot, c)
                 self._note(f"계획 불가: {c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f}): {exc}")
                 if decisions is not None:
                     decisions.failure(STRATEGY, str(exc), "다음 대상")
         if plan is None and decisions is not None:
             decisions.end_attempt()
         return plan
+
+    def _try_temp_buffer(self, c: DetectedObject, scene: Sequence[DetectedObject], start: Sequence[float],
+                         mem: _RoundMemory, exc: PlanError, fp: Any, rh: Any, co: Any, ov: Any) -> Optional[PickPlan]:
+        """D4(기본 꺼짐): 다른 색종이를 점유한 물체가 '놓기' 단계에서 막히면 작업 호 안 빈자리로 임시 대피를 계획한다."""
+        planner = TempBufferPlanner(self.settings)
+        if not planner.enabled or "놓기" not in str(exc):
+            return None
+        if sum(mem.buffer_evicted.values()) >= planner.max_evictions():
+            return None
+        spot = _spot_key(c)
+        if mem.buffer_evicted.get(spot, 0) > 0:
+            return None
+        blocked_sheet = planner.occupied_foreign_sheet(c, fp)
+        if blocked_sheet is None:
+            return None
+        plan = planner.plan_eviction(
+            c, scene, start, plan_pick_with_fallback,
+            allow_rim_pinch=self.allow_rim_pinch, allow_reposition=False,
+            footprint_cm=fp, rim_hint_xy_cm=rh, cup_obs=co, strategy_override=ov,
+        )
+        if plan is not None:
+            self._note(f"색종이 교착 해소: {c.material}#{c.track_id}가 {blocked_sheet} 색종이 점유 → {plan.plan_note}")
+        return plan
+
+    def _publish_active_plan(self, plan: PickPlan) -> None:
+        if self.active_plan_hook is None:
+            return
+        try:
+            self.active_plan_hook(active_plan_summary(plan))
+        except Exception as exc:  # noqa: BROAD_EXCEPT_OK 표시용 콜백 실패가 실행을 막지 않게 한다.
+            self._note(f"[경고] 확정 계획 게시 실패: {exc}")
+
+    def _count_plan_failure(self, mem: _RoundMemory, spot: _SpotKey, c: DetectedObject) -> None:
+        """같은 자리 직접 계획 실패를 누적하고 상한에 닿으면 이 판에서 다시 계획하지 않는다."""
+        limit = OverhaulConfig.section("unplannable_retry").get("max_plan_failures_per_spot")
+        mem.plan_failures[spot] = mem.plan_failures.get(spot, 0) + 1
+        if limit is not None and mem.plan_failures[spot] >= int(limit) and spot not in mem.missed_spots:
+            mem.missed_spots.add(spot)
+            self._note(f"같은 자리 계획 실패 {mem.plan_failures[spot]}회 누적 → 이 판에서 재계획 안 함: "
+                       f"{c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f})")
 
     def _record_outcome(self, plan: PickPlan, res: PickResult, mem: _RoundMemory) -> str:
         """6-5: 실행 결과를 기록하고 기억을 갱신한다. 치명이면 판 중단 사유, 아니면 빈 문자열."""

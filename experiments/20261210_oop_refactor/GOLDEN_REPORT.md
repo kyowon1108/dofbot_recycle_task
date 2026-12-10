@@ -79,3 +79,19 @@ PYTHONHASHSEED=23 "$golden_py" scripts/golden_snapshot.py --compare "$golden_dir
 - **미확인** — 실제 Pi 연결과 팔 구동, 실기 파지·배치 성공률, 물리 접촉·관절 잔차, 180초/360초 실제 종료, 실기용 스트리밍 명령, 녹화 및 카메라 드리프트. 모의 검증은 물리적 성공 증거가 아니다.
 - **미확인** — 실제 VLM 응답과 latency, 별도 `open_world_logit` 라우터, 손목 Active Peek, 라이브 카메라 연속 프레임 동작. 단일 저장 프레임 검출은 정답 라벨 대비 정확도 평가가 아니며 다른 하드웨어·모델 버전에서 같은 수치가 나오는지도 미확인이다.
 - OOP 변경 후 이 기준선을 재기록하지 않고 `--compare` 및 전체 테스트를 실행한다. 차이가 나면 경로의 입력·판정 근거를 먼저 확인하고 의도된 변경인지 판단한다.
+
+## 2026-12-10 오버홀 재기록 (백업 후)
+
+- **백업**: `golden_backup_pre_overhaul/`에 재기록 전 `golden_baseline.json`·`golden_ext_baseline.json`과 전체 차이 목록(`golden_main_diff.txt` 20개 경로, `golden_ext_diff.txt`)을 남겼다. 차이 나열 도구: `golden_diff_all.py`.
+- **필드 목록 변경 없음**: `DetectedObject`·`PickPlan`·`DropPlan`·`MoveStep`·`PickResult` 직렬화 필드는 그대로다. 값만 바뀌었다.
+- **주 골든에서 바뀐 장면 2개**(`vlm_low_relabel`, `latent_material_dispute`):
+  - 원인: 투명 비닐(규격 물체 아님) 규칙 높이를 사용자 실측 4.5cm로 바꿨다(`configs/task_spec.json height_rules.vinyl.measured_height_cm`). 종전 값은 1.53cm와 2.21cm다.
+  - 결과: 위 대기 높이(윗면 + 3.0cm)와 경유점이 올라갔다. 집기 자세(`grasp_servo_deg`·`grasp_tip_cm`)와 닫힘각은 그대로다.
+  - 나머지 장면은 일치한다. 초코파이 계열 `opened_choco_*`도 일치한다. 이 장면은 `known_object`가 없는 일반 비닐 `edge_pinch`라 새 초코파이 정책 대상이 아니고, D1.4 비닐 가파른 J5 여유가 기본 꺼짐이라 바뀌지 않는다.
+- **확장 골든(`cli.main.ports`)**: 실행 직전 확정 계획을 기록하는 `run_state(phase=executing, active_plan)` 호출 1건이 19번째에 들어갔다(D5 대시보드 정합). 이 1건을 빼면 나머지 46건과 다른 모든 경로가 기준선과 같다.
+- 새 SHA-256 `golden_baseline.json`: `7ce092996298011c89655b11fafed0981b9b760f83d33c839783b97eae6cfadf`
+- 새 SHA-256 `golden_ext_baseline.json`: `16e3db902d52c63fe59b3a194f93f0da4e89f670dee9211abd484ddc96d3d7bb`
+- **인식 골든(`golden_recognition_baseline.json`, 백업 후 재기록)**: 저장 프레임 10장 중 8장에서 바뀐 것은 비닐 물체 1개씩뿐이다.
+  - 높이: 2.21cm → 4.5cm(사용자 실측). 1장은 깊이·납작 융합으로 2.55cm.
+  - 좌표: 재투영 평면이 0.5·h를 따라 올라가 x·y·w·l이 0.05~0.4cm 이동했다.
+  - 자세·재질·개수 변화와 플라스틱(요플레) 변화는 없다.

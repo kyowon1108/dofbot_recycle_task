@@ -307,7 +307,8 @@ def estimate_height_and_posture(
 
     - `plastic`: 카메라 직하점 기준 방사 벡터와 주축 정렬 및 폭/세장비로 `standing`(8.4cm) vs `lying`(폭×0.92) 판별.
     - `paper`: 뭉친 종이 공(`mound`), `clamp(width*0.75, 2.4, 4.8)`.
-    - `vinyl`: 납작한 비닐(`flat`), `clamp(min(width, 6.5)*0.34, 1.5, 2.6)`.
+    - `vinyl`: 납작한 비닐(`flat`). `task_spec.json height_rules.vinyl.measured_height_cm`(사용자 실측 4.5cm)가 있으면 그 값,
+      없으면 규칙 `clamp(min(width, 6.5)*0.34, 1.5, 2.6)`(상수도 같은 절에서 읽는다).
     """
     mat = str(material).lower().strip()
     w = max(0.5, float(width_cm))
@@ -332,9 +333,21 @@ def estimate_height_and_posture(
         return "mound", round(min(4.8, max(2.4, w * 0.75)), 2)
 
     if mat == "vinyl":
-        return "flat", round(min(2.6, max(1.5, min(w, 6.5) * 0.34)), 2)
+        return "flat", vinyl_flat_height_cm(w)
 
     return "unknown", round(min(6.0, max(2.5, w * 0.70)), 2)
+
+
+def vinyl_flat_height_cm(width_cm: float) -> float:
+    """투명 비닐(규격 물체 아님)의 깊이 없는 경로 높이(cm). 실측값 우선, 없으면 종전 규칙(config 상수)."""
+    cfg = (load_task_spec().get("height_rules") or {}).get("vinyl") or {}
+    measured = cfg.get("measured_height_cm")
+    if measured is not None:
+        return round(float(measured), 2)
+    cap = float(cfg.get("rule_width_cap_cm", 6.5))
+    factor = float(cfg.get("rule_factor", 0.34))
+    lo, hi = float(cfg.get("rule_min_cm", 1.5)), float(cfg.get("rule_max_cm", 2.6))
+    return round(min(hi, max(lo, min(max(0.5, float(width_cm)), cap) * factor)), 2)
 
 
 def _simplify_polygon_px(pts_px: np.ndarray) -> List[List[float]]:
@@ -920,8 +933,13 @@ def analyze_cup_observation(
     red_ratio: Optional[float] = None,
     latent_posture: Optional[str] = None,
     min_red_ratio: float = CUP_RED_INVERTED_MIN_RATIO,
+    latent_upright_revert_max_asym_cm: Optional[float] = None,
 ) -> CupObservation:
-    """요플레 등 컵형 플라스틱 물체의 자세(upright/inverted/lying/unknown)와 입구·바닥 좌표를 분석한다."""
+    """요플레 등 컵형 플라스틱 물체의 자세(upright/inverted/lying/unknown)와 입구·바닥 좌표를 분석한다.
+
+    `latent_upright_revert_max_asym_cm`: 잠재 분류기가 cup_upright_inv를 높은 확률로 준 경우(호출자가 문턱 확인)에만 값을 준다.
+    적색 마커가 없고 테이퍼 비대칭이 이 값 미만이면 작은 비대칭(색종이 겹침 잘림 등)으로 lying을 판정하지 않고 upright로 본다.
+    """
     mat = str(obj.material).lower().strip()
     post_raw = str(getattr(obj, "posture", "unknown")).lower().strip()
     if mat != "plastic":
@@ -1008,10 +1026,18 @@ def analyze_cup_observation(
         and w >= CUP_UPRIGHT_MIN_WIDTH_AT_TOP_CM
         and (taper is None or asym < CUP_UPRIGHT_STANDING_MAX_ASYM_CM)
     )
+    latent_upright_revert = (
+        latent_upright_revert_max_asym_cm is not None
+        and latent_posture == "cup_upright_inv"
+        and red_marker_xy_cm is None
+        and red_ratio_val < eff_min_red
+        and asym < float(latent_upright_revert_max_asym_cm)
+    )
     if (
         (post_raw == "upright" and latent_posture != "cup_lying")
         or is_standing_flange_cup
         or is_symmetric_square_cup
+        or latent_upright_revert
         or (
             post_raw == "unknown"
             and latent_posture != "cup_lying"
@@ -1032,7 +1058,11 @@ def analyze_cup_observation(
             mouth_facing_approach=True,
             approach_delta_deg=0.0,
             mouth_confidence=0.85,
-            reason="정립 컵(상단 입구 노출)",
+            reason=(
+                f"정립 컵(상단 입구 노출; latent cup_upright_inv 고확률로 비대칭 {asym:.2f}cm lying 되돌림)"
+                if latent_upright_revert and not (is_standing_flange_cup or is_symmetric_square_cup)
+                else "정립 컵(상단 입구 노출)"
+            ),
         )
 
     if post_raw == "lying" or (taper is not None and (aspect > 1.08 or asym >= 0.25)):
@@ -1947,7 +1977,32 @@ class LiveRibbonDetector:
                     if np.all(np.isfinite(rz)):
                         red_xy_cm = (round(float(rz[0]), 2), round(float(rz[1]), 2))
 
-            # assist ①: 누운 컵 자세 보정(cup_lying 확률 문턱 이상일 때만, 역방향 누움→세움은 하지 않음)
+            # assist ⓪: 세운 컵 되돌리기(2026-12-10 요플레 오판). latent cup_upright_inv 고확률 + 규칙 lying의 비대칭이 작고
+            # 적색 마커가 없으면 lying을 standing(정립 컵 높이)으로 되돌린다. 문턱: sheets_5cm.json cup_mask_trust.latent_upright_revert_*.
+            latent_upright_strong = bool(
+                assist
+                and latent_res is not None
+                and getattr(latent_res, "posture", None) == "cup_upright_inv"
+                and float((getattr(latent_res, "probs_pos", {}) or {}).get("cup_upright_inv", 0.0))
+                >= self.cup_mask_trust.get("latent_upright_revert_min_prob", 2.0)
+            )
+            if (
+                latent_upright_strong
+                and mat == "plastic"
+                and posture == "lying"
+                and red_ratio_val < inv_red_thr
+                and w0 >= CUP_UPRIGHT_MIN_WIDTH_CM
+                and l0 / max(w0, 0.1) <= self.cup_mask_trust.get("latent_upright_revert_max_aspect", 1.35)
+            ):
+                taper_rv = _analyze_footprint_taper(pts_z0)
+                asym_rv = taper_rv[4] if taper_rv is not None else 0.0
+                if asym_rv < self.cup_mask_trust.get("latent_upright_revert_max_asym_cm", 0.0):
+                    posture, height_cm = "standing", CUP_UPRIGHT_HEIGHT_CM
+                    latent_notes.append(
+                        f"latent 자세 되돌림 #{tid}: plastic lying→standing(cup_upright_inv 고확률, 비대칭 {asym_rv:.2f}cm)"
+                    )
+
+            # assist ①: 누운 컵 자세 보정(cup_lying 확률 문턱 이상일 때만)
             latent_cup_lying = bool(
                 assist
                 and latent_res is not None
@@ -2177,6 +2232,9 @@ class LiveRibbonDetector:
                 red_ratio=red_ratio_val,
                 latent_posture=latent_posture_hint,
                 min_red_ratio=inv_red_thr,
+                latent_upright_revert_max_asym_cm=(
+                    self.cup_mask_trust.get("latent_upright_revert_max_asym_cm") if latent_upright_strong else None
+                ),
             )
             cup_obs = analyze_cup_observation(obj_det, fp_cm, **cup_kwargs)
             raw_cup_posture = cup_obs.posture
@@ -2217,11 +2275,15 @@ class LiveRibbonDetector:
                         )
                         cup_obs = analyze_cup_observation(obj_clean, fp_clean, **cup_kwargs)
                         clean_note = f"엄격 색 제거 마스크 {len(fp_clean)}점"
+                # 색종이 겹침으로 정리한 마스크는 색종이 쪽이 잘려 작은 테이퍼 비대칭이 생긴다(2026-12-10 요플레 0.56cm):
+                # 정리 후 lying은 비대칭이 sheet_overlap_lying_min_asym_cm 이상일 때만 자세 근거로 인정한다.
                 bad_shape = (cup_obs.posture != raw_cup_posture) or (
                     cup_obs.posture == "lying"
                     and (
                         float(cup_obs.bottom_width_cm) < self.cup_mask_trust["min_bottom_width_cm"]
                         or float(cup_obs.taper_asym_cm) > self.cup_mask_trust["max_taper_asym_cm"]
+                        or float(cup_obs.taper_asym_cm)
+                        < self.cup_mask_trust.get("sheet_overlap_lying_min_asym_cm", 0.0)
                     )
                 )
                 if bad_shape:
@@ -2233,8 +2295,14 @@ class LiveRibbonDetector:
                             f"바닥 폭 {cup_obs.bottom_width_cm:.2f}cm 비대칭 {cup_obs.taper_asym_cm:.2f}cm"
                         ),
                     )
-                elif obj_clean is not None and fp_clean is not None and simp_clean_px is not None:
-                    # 정리한 형상이 타당하면 물체 중심·폭·yaw·마스크·발자국·파지축을 모두 새 마스크와 일치시킨다.
+                elif (
+                    obj_clean is not None
+                    and fp_clean is not None
+                    and simp_clean_px is not None
+                    and self.cup_mask_trust.get("clean_mask_moves_center", 0.0) >= 0.5
+                ):
+                    # (설정 clean_mask_moves_center=1일 때만) 정리한 형상으로 물체 중심·폭·yaw·마스크·발자국·파지축을 옮긴다.
+                    # 기본 0: raw(검출)·clean(자세 분석)·occupancy(충돌 외피) 3분리 — 잘린 정리 마스크로 중심을 옮기지 않는다.
                     objects[-1] = obj_clean
                     footprints_cm[tid] = fp_clean
                     masks_px[tid] = simp_clean_px

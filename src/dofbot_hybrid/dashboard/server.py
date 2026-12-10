@@ -1,6 +1,6 @@
 """Toss 스타일 3D 디지털 트윈·모니터링 대시보드 HTTP 서버 (로컬 + Tailscale 동시 지원).
 
-엔드포인트 (모두 읽기 전용 GET):
+엔드포인트 (로봇 교시 제어 POST 3개만 로봇에 명령을 보내고, 나머지는 읽기 전용):
   - /                              정적 웹 UI (index.html)
   - /favicon.ico                   204 No Content (콘솔 404 방지)
   - /static/<file>                 CSS / JS / vendor Three.js 정적 자산
@@ -16,6 +16,9 @@
   - /api/calib/overlay.jpg         리본 카메라 재보정 검증 오버레이 JPEG
   - /api/cam/<name>/stream.mjpg    Pi 5558 MJPEG 스트림 프록시
   - /api/cam/<name>/frame.jpg      Pi 5558 단건 JPEG 프록시
+  - POST /api/robot/torque         힘 빼기/넣기 토글(2026-12-10, 규칙은 robot_control.py)
+  - POST /api/robot/resume         힘을 넣은 뒤 이동 재개
+  - POST /api/robot/pose_label     정답 자세 저장(관절·FK·탑뷰 1장·직전 비전 물체)
 """
 
 from __future__ import annotations
@@ -55,7 +58,9 @@ from ..perception.tuning import dataclass_from_mapping, section as _tuning_secti
 from ..siglip2_judge import build_siglip2_material_judge
 from ..vision_bridge import DetectedObject
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
+from .active_plan import ActivePlanOverlay
 from .ik_worker import BackgroundIKWorker
+from .robot_control import ROBOT_POST_PATHS, dispatch as robot_dispatch, load_pose_label_config, request_block_reason
 from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
 from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
 from .vision_projector import DashboardVisionProjector
@@ -130,6 +135,7 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._drift_last_status: Optional[Dict[str, Any]] = None
         self._drift_interval_s: float = 30.0
         self.vision_ttl_s: float = DASHBOARD_VISION_TTL_S
+        self.pose_label_root: Optional[Path] = None  # None = configs/pose_label.json storage.root (시험은 임시 폴더로 바꾼다)
         super().__init__(server_address, DashboardHandler)
 
     def server_close(self) -> None:
@@ -553,6 +559,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     )
                     ordered_ids = {o.track_id: idx for idx, o in enumerate(ordered_objs)}
                     ik_worker: Optional[BackgroundIKWorker] = getattr(srv, "_ik_worker", None)
+                    # 백그라운드 워커가 없는 서버(시험용 가짜 서버 등)는 같은 계획기로 동기 계산한다(미리보기 None 방지).
+                    sync_ik: Optional[BackgroundIKWorker] = (
+                        BackgroundIKWorker(auto_start=False) if ik_worker is None else None
+                    )
                     if ik_worker is not None:
                         pre_by_tid = {it["obj"].track_id: it for it in pre_items}
                         ordered_items = [pre_by_tid[o.track_id] for o in ordered_objs if o.track_id in pre_by_tid]
@@ -595,7 +605,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         if not width_ok:
                             ik_reason = f"폭 {obj.width_cm:.1f}cm > 열린 집게 {open_gap_cm:.1f}cm"
                         elif obj.material in orch_settings.materials:
-                            cached_ik = ik_worker.lookup(obj, cup_obs) if ik_worker is not None else None
+                            cached_ik = (
+                                ik_worker.lookup(obj, cup_obs)
+                                if ik_worker is not None
+                                else sync_ik.solve_now(item, resolved_preview_objs, start_q, orch_settings)
+                                if sync_ik is not None
+                                else None
+                            )
                             if cached_ik is not None:
                                 grasp_primitive = cached_ik["grasp_primitive"]
                                 gx, gy = cached_ik["gx"], cached_ik["gy"]
@@ -614,6 +630,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 ik_reason = "IK 백그라운드 계산 중"
                                 ik_preview_obj = None
 
+                        confirmed = ActivePlanOverlay.match(run_state, obj)
+                        if confirmed is not None:
+                            # 실행 중 확정 계획(라운드가 실제로 보낸 파지)을 미리보기 대신 보인다(D5).
+                            grasp_primitive = str(confirmed["strategy"])
+                            gx, gy = (float(v) for v in confirmed["grasp_xy_cm"])
+                            rec_j5 = float(confirmed["j5_real_deg"])
+                            pick_z_cm = float(confirmed["grasp_pad_z_cm"])
+                            proj_z = pick_z_cm
+                            ik_cache_jaw_pts = None
                         grasp_pt_px = srv._detector.robot_to_pixel_3d(
                             np.array([[float(gx), float(gy), proj_z]], dtype=float)
                         )[0]
@@ -690,6 +715,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 "ik_preview": ik_preview_obj,
                                 "latent": latent_out,
                                 "clip_decision": clip_info,
+                                "confirmed_plan": confirmed,
                             }
                         )
 
@@ -958,9 +984,48 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     return
         self.send_error(HTTPStatus.NOT_FOUND)
 
+    def _robot_post(self, srv: DashboardHTTPServer, path: str) -> None:
+        """손 교시 제어 POST(힘 빼기/넣기·이동 재개·정답 자세 저장). 규칙은 robot_control 모듈 docstring."""
+        blocked = request_block_reason(self.client_address[0], self.headers, load_pose_label_config()["robot_control"])
+        if blocked:
+            self.close_connection = True  # 본문을 읽지 않고 끝내므로 연결을 재사용하지 않는다
+            self._send_json({"ok": False, "reason": blocked[1]}, status=blocked[0])
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = -1
+        if not 0 < length <= 8192:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "요청 본문 크기가 올바르지 않습니다."}, status=400)
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            self._send_json({"ok": False, "reason": "JSON 파싱 실패"}, status=400)
+            return
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "reason": "JSON 객체가 필요합니다."}, status=400)
+            return
+        cache = srv._vision_cache
+        status, payload = robot_dispatch(
+            path,
+            body,
+            robot_base_url=srv.robot_base_url,
+            cam_base_url=srv.cam_base_url,
+            run_state=self._read_live_run_state(),
+            vision_cache=cache,
+            vision_age_s=(time.monotonic() - srv._vision_ts) if cache is not None else None,
+            label_root=srv.pose_label_root,
+        )
+        self._send_json(payload, status=status)
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         srv: DashboardHTTPServer = self.server  # type: ignore[assignment]
+        if parsed.path in ROBOT_POST_PATHS:
+            self._robot_post(srv, parsed.path)
+            return
         if parsed.path != "/api/twin/vision_mode":
             self.send_error(HTTPStatus.NOT_FOUND)
             return

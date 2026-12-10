@@ -14,6 +14,12 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 _NO_PROXY_OPENER = build_opener(ProxyHandler({}))
 
+# Pi 로봇 서버 확인 문구(프로토콜 상수). `pi/LKW_robot_server.py` Servos.torque·Servos.resume 과 같아야 한다.
+TORQUE_ON_CONFIRM = "힘 넣기"
+RESUME_CONFIRM = "재개"
+# 힘을 넣은 뒤 서버가 남기는 정지 사유(`TORQUE_ON_REASON`). 대시보드는 이때만 '이동 재개'를 연다.
+TORQUE_ON_STOP_REASON = "힘 넣음 · 이동 재개 확인 대기"
+
 
 def urlopen(req: Any, timeout: Optional[float] = None):
     """로컬/직결 Pi 엔드포인트가 시스템 프록시 환경변수를 우회하도록 직접 연결한다."""
@@ -156,3 +162,41 @@ class HardwareClient:
         if note:
             payload["note"] = str(note)
         return self._post_json(f"{self.robot_base_url}/speed_config", payload, timeout_s=5.0)
+
+    def set_torque(self, on: bool) -> Dict[str, Any]:
+        """힘 넣기/빼기(2026-12-10, 손으로 정답 자세 보여 주기). `POST /torque`를 먼저 부른다.
+
+        옛 Pi 서버(`/torque` 없음, HTTP 404)면 빼기만 `POST /stop {"torque_off": true}`로 대신하고 응답에
+        `fallback`을 남긴다. 옛 서버는 힘을 다시 넣는 경로가 없으므로 넣기는 명확한 오류(`RobotHTTPError` 404)로 끝낸다.
+        힘을 넣어도 서버는 정지 상태로 남는다. 이동 재개는 `resume_motion()`이 따로 한다.
+        """
+        on = bool(on)
+        payload: Dict[str, Any] = {"on": on}
+        if on:
+            payload["confirm"] = TORQUE_ON_CONFIRM
+        url = f"{self.robot_base_url}/torque"
+        try:
+            # 힘 넣기는 서버가 유지 쓰기 뒤 1초 기다려 다시 읽는다(TORQUE_ON_CHECK_S). 호출자가 timeout_s 를 그보다 넉넉히 준다.
+            return self._post_json(url, payload)
+        except RobotHTTPError as exc:
+            if exc.code != 404:
+                raise
+            if on:
+                raise RobotHTTPError(
+                    404,
+                    url,
+                    "Pi 서버가 힘 넣기(/torque)를 지원하지 않습니다. 새 서버 파일을 배포하고 서버를 재시작해야 합니다"
+                    "(옛 서버는 재시작해야 힘이 다시 들어갑니다).",
+                    exc.body,
+                ) from exc
+        result = self._post_json(f"{self.robot_base_url}/stop", {"torque_off": True})
+        return {
+            **result,
+            "torque_released": True,
+            "fallback": "stop_torque_off",
+            "warning": "옛 Pi 서버라 /stop torque_off 로 힘을 뺐습니다. 다시 힘을 넣으려면 Pi 로봇 서버 재시작이 필요합니다.",
+        }
+
+    def resume_motion(self) -> Dict[str, Any]:
+        """감독 모드 정지 잠김 풀기(`POST /resume {"confirm": "재개"}`). 힘이 빠져 있으면 서버가 거부한다."""
+        return self._post_json(f"{self.robot_base_url}/resume", {"confirm": RESUME_CONFIRM})

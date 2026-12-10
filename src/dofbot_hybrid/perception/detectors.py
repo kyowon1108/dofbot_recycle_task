@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 import cv2
 import numpy as np
 
+from .geometry import RayPlaneReprojector, RimPatchGate
 from ..config import load_json_config
 from ..latent_classifier import latent_detector_kwargs
 from ..latent_fusion import latent_dispute_reason
@@ -452,13 +453,25 @@ class HybridSceneDetector(SceneDetector):
             old = merged.objects[index]
             corrected = replace(old, posture="lying", height_cm=max(depth, ow_obj.height_cm,
                                                                    _lying_plastic_height_cm(old.width_cm)))
-            merged.objects[index] = corrected
             tid = corrected.track_id
-            if (rim := ow_batch.rim_hints_cm.get(ow_obj.track_id)) is not None:
+            fp_used = merged.footprints_cm.get(tid)
+            if RayPlaneReprojector.enabled() and fp_used:
+                # 세움 평면(정립 컵 0.85·h, 그 외 0.5·h)에 투영된 발자국·중심을 누움 평면(0.5·h)으로 같은 광선 위에서 옮긴다.
+                z_old = round(float(old.height_cm) * (0.85 if old.width_cm >= 5.4 else 0.5), 2)
+                z_new = round(float(corrected.height_cm) * 0.5, 2)
+                rp = RayPlaneReprojector()
+                fp_used = [[round(float(x), 2), round(float(y), 2)] for x, y in rp.reproject(fp_used, z_old, z_new)]
+                cxy = rp.reproject([(old.x_cm, old.y_cm)], z_old, z_new)[0]
+                corrected = replace(corrected, x_cm=round(float(cxy[0]), 2), y_cm=round(float(cxy[1]), 2))
+                merged.footprints_cm[tid] = fp_used
+            merged.objects[index] = corrected
+            ow_detail = (getattr(ow_batch, "depth_details", None) or {}).get(ow_obj.track_id)
+            rim = ow_batch.rim_hints_cm.get(ow_obj.track_id)
+            if rim is not None and (ow_detail is None or RimPatchGate.hint(ow_detail) is not None):
                 merged.rim_hints_cm[tid] = rim
             else:
                 merged.rim_hints_cm.pop(tid, None)
-            cup = analyze_cup_observation(corrected, merged.footprints_cm.get(tid),
+            cup = analyze_cup_observation(corrected, fp_used,
                                           crop_bgr=merged.crops_bgr.get(tid))
             if cup is None:
                 merged.cup_observations.pop(tid, None)
@@ -557,6 +570,33 @@ class HybridSceneDetector(SceneDetector):
         )
 
 
+def _build_yolo_clip_material_judge(judge_cfg: Any, clip_model: Optional[str] = None) -> Optional[Any]:
+    """yolo_clip 재질 판정용 CLIP 판정기를 만들고 회차 타이머 전에 가중치를 미리 올린다(Test2 전용).
+
+    판정기는 첫 호출에서 지연 로드하므로 회색 더미 조각 하나로 한 번 불러 로드를 끝낸다. 생성·로드에 실패하면
+    None을 돌려 검출기가 판정 단계 없이(YOLO 재질 + 잔여 other) 동작하게 한다.
+    """
+    import logging
+
+    LOGGER = logging.getLogger(__name__)
+    try:
+        from ..siglip2_judge import SigLIP2MaterialJudge, load_siglip2_judge_config
+
+        judge_conf = load_siglip2_judge_config(model=clip_model or judge_cfg.model)
+        if not judge_conf.enabled:
+            LOGGER.info("siglip2_judge.enabled=false → yolo_clip CLIP 재질 판정 단계를 끕니다.")
+            return None
+        judge = SigLIP2MaterialJudge(config=judge_conf)
+        _res, score = judge.classify_with_score(np.full((64, 64, 3), 114, dtype=np.uint8))
+        if score is None:
+            LOGGER.warning("yolo_clip CLIP 재질 판정기 예열 실패(점수 없음) → 판정 단계 없이 동작합니다.")
+            return None
+        return judge
+    except Exception as exc:
+        LOGGER.warning("yolo_clip CLIP 재질 판정기 생성 실패 → 판정 단계 없이 동작합니다: %s", exc)
+        return None
+
+
 class DetectorFactory:
     """`configs/vision.json` 및 CLI 옵션에 따라 표준 `SceneDetector`를 생성한다."""
 
@@ -580,7 +620,9 @@ class DetectorFactory:
         latent_mode: str = "shadow",
         state_judge: Optional[Callable[[np.ndarray, str], Optional[str]]] = None,
         fast_only: bool = False,
+        clip_model: Optional[str] = None,
     ) -> SceneDetector:
+        """`clip_model`: yolo_clip 재질 판정 모델 키(예: `--clip-model`). None이면 material_judge.model → siglip2_judge.model."""
         resolved = DetectorFactory.resolve_backend(backend)
         if resolved == "yolo":
             l_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_classifier, latent_mode)
@@ -594,15 +636,23 @@ class DetectorFactory:
             yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)
             yolo_scene = YoloSceneDetector(yolo_det)
             vision_cfg = load_json_config("vision.json")
+            yc_cfg = load_yolo_clip_config(vision_cfg)
+            judge_cfg = yc_cfg.material_judge
+            if not judge_cfg.task1_known_objects_enabled:
+                # Task1 규격 덮어쓰기(종이팩·초코파이 색 규칙)는 Test2에서 끈다. keep 목록의 이름만 남긴다(live_detector 무수정).
+                keep = set(judge_cfg.task1_known_objects_keep)
+                kept_known = {k: v for k, v in dict(getattr(yolo_det, "task1_known_cfg", {}) or {}).items() if k in keep}
+                yolo_det.task1_known_cfg = kept_known
             escalation = dict(vision_cfg.get("latent_vlm_escalation") or {})
             escalation.setdefault("plastic_enabled", True)
             return YoloClipSceneDetector(
                 yolo_scene,
-                config=load_yolo_clip_config(vision_cfg),
+                config=yc_cfg,
                 latent_classifier=latent_classifier,
                 latent_mode=latent_mode,
                 vlm_conf_threshold=float(vision_cfg.get("vlm_yolo_conf_threshold", 0.55)),
                 latent_escalation=escalation,
+                material_judge=_build_yolo_clip_material_judge(judge_cfg, clip_model) if judge_cfg.enabled else None,
             )
 
         if resolved == "hybrid":

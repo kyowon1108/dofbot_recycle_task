@@ -14,7 +14,13 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import get_arm_profile
 from .drop_orientation import HeldObjectFootprint
-from .grasp_policies import PaperPackPolicy, RigidCuboidBodyChecker
+from .grasp_policies import (
+    AttachedObject,
+    OverhaulConfig,
+    PaperPackPolicy,
+    RigidCuboidBodyChecker,
+    VinylSteepWristFloorPolicy,
+)
 from .grasp_strategy import GraspTargetSpec, select_grasp_strategy
 from .kinematics import (
     IKSolution,
@@ -62,6 +68,7 @@ from .plan_types import (
     RepositionRequired,
     _check,
     _droop_j34_for_load,
+    _drooped_pose,
     _plan_close_path,
 )
 from .safety import Obstacle, check_rim_insertion_path
@@ -159,7 +166,10 @@ class _GraspSearch:
         return self.settings.profile
 
     def closed_tip_too_high(self, closed_cand: IKSolution) -> bool:
-        return self.max_closed_tip_z is not None and float(closed_cand.tip_cm[2]) > self.max_closed_tip_z
+        tip_z = float(closed_cand.tip_cm[2])
+        if self.spec.max_closed_tip_z_cm is not None and tip_z > float(self.spec.max_closed_tip_z_cm):
+            return True
+        return self.max_closed_tip_z is not None and tip_z > self.max_closed_tip_z
 
     @property
     def outer_paper(self) -> bool:
@@ -381,11 +391,14 @@ def _vinyl_closed_pair(
         )
         if closed_cand is None:
             continue
-        min_closed_pad_low = _closed_min_pad_low(s, closed_cand)
+        min_closed_pad_low = _closed_min_pad_low(s, closed_cand) + VinylSteepWristFloorPolicy.extra_margin_cm(
+            s.target.material, j5_deg, s.close_deg
+        )
         if (
             closed_cand.pad_low_cm < min_closed_pad_low
             or float(closed_cand.tip_cm[2]) > max_tip_z
             or s.closed_tip_too_high(closed_cand)
+            or (s.spec.max_finger_dz_cm is not None and _finger_dz_cm(closed_cand) > float(s.spec.max_finger_dz_cm))
         ):
             continue
         mid_off_v = min(0.5 * (open_off + close_off), s.mid_pad_cap)
@@ -542,6 +555,19 @@ def _general_cost_key(
     일반 압축성(비닐·종이)은 `tier → dz → 정렬 J5`, 그 외 강체는 `정렬 J5 → tier → dz`.
     """
     is_aligned = round(float(j5_deg), 2) in s.aligned_j5_set
+    if s.spec.target_closed_tip_z_cm is not None and s.regrasp_ref_j5 is None:
+        # 목표 손끝 높이 사양: 목표 이상에서 가장 가까운 닫힌 손끝 → 중립에 가까운 J5(후보 순서) → tier → dz
+        z_tip = float(closed_cand.tip_cm[2])
+        tgt = float(s.spec.target_closed_tip_z_cm)
+        j5_rank = min(range(len(s.j5_all)), key=lambda i: abs(float(s.j5_all[i]) - float(j5_deg))) if s.j5_all else 0
+        return (
+            0 if z_tip >= tgt - 0.05 else 1,
+            round(abs(z_tip - tgt), 3),
+            j5_rank,
+            tier_idx,
+            float(dz),
+            float(closed_cand.shoulder_load),
+        )
     penalty: tuple[float, ...] = ()
     if s.outer_isotropic_paper:
         dz_finger = _finger_dz_cm(closed_cand) if closed_cand.tilt_from_vertical_deg > _FINGER_PENALTY_TILT_DEG else 0.0
@@ -645,6 +671,18 @@ def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IK
     return None
 
 
+def _side_fk_width_violation(s: _GraspSearch, open_cand: IKSolution) -> Optional[str]:
+    """측면 파지(직육면체)의 실제 FK 닫힘 축 유효 폭이 열림 내폭 - 여유를 넘으면 사유 문자열(J5 회전 확장 검증)."""
+    if s.spec.grasp_primitive != "side_enclose" or s.spec.cuboid_dims_cm is None or s.spec.cuboid_yaw_deg is None:
+        return None
+    narrow, major = float(s.spec.cuboid_dims_cm[0]), float(s.spec.cuboid_dims_cm[1])
+    eff = PaperPackPolicy.fk_side_eff_width_cm(open_cand.real_deg[:5], narrow, major, float(s.spec.cuboid_yaw_deg))
+    limit = finger_gap_cm(s.open_deg) - PaperPackPolicy.side_eff_margin_cm()
+    if eff > limit + 1e-6:
+        return f"측면 FK 유효 폭 {eff:.2f}cm > {limit:.2f}cm(J5={open_cand.real_deg[4]:.0f}°)"
+    return None
+
+
 def _general_pair(
     s: _GraspSearch,
     tier_idx: int,
@@ -667,8 +705,19 @@ def _general_pair(
         close_tilts: Sequence[float],
     ) -> Tuple[Optional[_IKPair], Optional[str]]:
         min_closed_pad_low = _closed_min_pad_low(s, closed_cand)
-        if closed_cand.pad_low_cm < min_closed_pad_low or s.closed_tip_too_high(closed_cand):
+        steep_extra = VinylSteepWristFloorPolicy.extra_margin_cm(s.target.material, j5_deg, s.close_deg)
+        if closed_cand.pad_low_cm < min_closed_pad_low + steep_extra or s.closed_tip_too_high(closed_cand):
+            if steep_extra > 0.0 and closed_cand.pad_low_cm >= min_closed_pad_low:
+                return None, (f"비닐 가파른 J5({j5_deg:.0f}°) 손끝 바닥 여유 부족"
+                              f"(pad_low {closed_cand.pad_low_cm:.2f} < {min_closed_pad_low + steep_extra:.2f}cm)")
             return None, None
+        if s.spec.max_finger_dz_cm is not None:
+            fdz = _finger_dz_cm(closed_cand)
+            if fdz > float(s.spec.max_finger_dz_cm):
+                return None, f"두 손끝 높이차 {fdz:.2f}cm > {float(s.spec.max_finger_dz_cm):.2f}cm"
+        side_err = _side_fk_width_violation(s, open_cand)
+        if side_err is not None:
+            return None, side_err
         top_err = _top_clear_violation(s, open_cand, closed_cand)
         if top_err is not None:
             return None, top_err
@@ -825,11 +874,20 @@ def _general_pair(
                 s.last_err = err_vcs
         return None
 
-    pair, err = _try_mode("auto")
+    first_mode = "vertical" if s.spec.prefer_vertical else "auto"
+    pair, err = _try_mode(first_mode)
     if pair is not None:
         return pair
     if err is not None:
         s.last_err = err
+    if s.spec.prefer_vertical:
+        # 수직 접근 우선 사양(초코파이 중앙 저손끝): 수직이 안 될 때만 auto를 본다.
+        pair_a, err_a = _try_mode("auto")
+        if pair_a is not None:
+            return pair_a
+        if err_a is not None:
+            s.last_err = err_a
+        return None
     if (s.others and (err is None or "이웃" in err)) or (err is not None and "손바닥 윗면" in err):
         pair_v, err_v = _try_mode("vertical")
         if pair_v is not None:
@@ -841,7 +899,7 @@ def _general_pair(
 
 def _later_tiers_cannot_rank(s: _GraspSearch, ik_pairs: Sequence[_IKPair], next_tier: int) -> bool:
     """다음 tier(next_tier 이상)의 쌍이 정렬 뒤 상위 MAX_IK_CANDIDATES_TO_CHECK개에 들 수 없으면 True."""
-    if s.outer_paper or (s.is_elongated_vinyl and s.regrasp_ref_j5 is None):
+    if s.outer_paper or (s.is_elongated_vinyl and s.regrasp_ref_j5 is None) or s.spec.target_closed_tip_z_cm is not None:
         # 외곽 종이의 대칭 손목과 길쭉한 비닐의 정렬 J5는 패드 tier보다 먼저 비교한다.
         return False
     bound: Tuple[Any, ...] = (0, next_tier)
@@ -931,6 +989,13 @@ def _solve_pregrasp(
                     tuple(dims),
                 ):
                     continue
+                if OverhaulConfig.enabled("finger_path_check", True):
+                    ok_f, _why_f = RigidCuboidBodyChecker.finger_path_clear(
+                        cand_pre.servo_deg, open_cand.servo_deg, s.open_deg,
+                        float(xy[0]), float(xy[1]), float(yaw), tuple(dims),
+                    )
+                    if not ok_f:
+                        continue
             return cand_pre
         raise PlanError(f"측면 방사 이격 대기 IK 해 없음 (z={z_side:.1f}cm, J5={j5_deg}°)")
 
@@ -1091,6 +1156,27 @@ def _check_pick_segments(
     check_fn("후퇴→대기", retreat_q_c, park, s.others + (placed_c,), s.profile)
 
 
+def _attached_for_drop(s: _GraspSearch, grasp_closed_c: Sequence[float]) -> Optional[AttachedObject]:
+    """D2 부착물 검사·동적 운반 높이가 하나라도 켜졌을 때만 집은 물체 표본점을 만든다(기본 None = 기존 동작)."""
+    if not (OverhaulConfig.enabled("held_object_sweep") or OverhaulConfig.enabled("dynamic_carry_height")):
+        return None
+    return AttachedObject.from_grasp(s.target, grasp_closed_c)
+
+
+def _check_open_finger_descent(s: _GraspSearch, pre_cand: IKSolution, grasp_open_c: Sequence[float]) -> None:
+    """직육면체(서 있는 종이팩) 상단/측면 파지: 위 대기→집기 하강 중 열린 손가락이 몸체를 뚫는지 FK로 검사(D1.1)."""
+    spec = s.spec
+    if spec.cuboid_dims_cm is None or spec.cuboid_yaw_deg is None or not OverhaulConfig.enabled("finger_path_check", True):
+        return
+    xy = spec.top_clear_xy_cm or spec.target_xy_cm
+    ok, why = RigidCuboidBodyChecker.finger_path_clear(
+        pre_cand.servo_deg, grasp_open_c, s.open_deg,
+        float(xy[0]), float(xy[1]), float(spec.cuboid_yaw_deg), tuple(spec.cuboid_dims_cm),
+    )
+    if not ok:
+        raise PlanError(f"위 대기→집기: {why}")
+
+
 def _evaluate_candidate(
     s: _GraspSearch,
     pair: _IKPair,
@@ -1117,6 +1203,12 @@ def _evaluate_candidate(
         for t in sorted(range(min_t, 85, 2), key=lambda t: abs(t - t_ref))
     ]
     pre_cand = _solve_pregrasp(s, open_cand, j5_deg, open_off, tilts, pad_z_cm=pad_z_cand)
+    _check_open_finger_descent(s, pre_cand, grasp_open_c)
+    if s.spec.check_descent_droop:
+        # 하강 도착 자세가 실측 처짐(J2·고부하 J3/J4)만큼 내려가도 pad 0.2cm(safety.json)를 지키는지 확인한다.
+        dj34_d = _droop_j34_for_load(s.settings, open_cand.shoulder_load)
+        drooped_open = _drooped_pose(grasp_open_c, s.settings.j2_gravity_droop_deg, dj34_d)
+        check_fn("처짐 하강 도착(열림)", drooped_open, drooped_open, s.others, s.profile, steps=1)
 
     # 집기 시점 물체 기하(장·단변, grasp_yaw, 중심↔집기점 오프셋)를 넘겨 놓인 뒤 OBB 기준으로 놓기 J5를 고른다.
     held = HeldObjectFootprint.from_detected(s.target, grasp_servo_deg=grasp_closed_c, grasp_xy_cm=(s.tx, s.ty))
@@ -1128,6 +1220,7 @@ def _evaluate_candidate(
         open_deg=s.open_deg,
         sheet_centers_cm=s.settings.sheet_centers_cm,
         held_footprint=held,
+        attached=_attached_for_drop(s, grasp_closed_c),
     )
     if not drop_cand.ok:
         raise PlanError(f"놓기 계획 실패: {drop_cand.reason}")

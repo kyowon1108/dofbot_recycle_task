@@ -41,6 +41,7 @@ from dofbot_hybrid.depth_height import (
 )
 from dofbot_hybrid.grasp_strategy import load_external_strategies
 from dofbot_hybrid.hw_client import HardwareClient
+from dofbot_hybrid.perception.geometry import RimPatchGate
 from dofbot_hybrid.perception import DetectorFactory, PROPOSAL_BACKENDS, SceneDetector
 from dofbot_hybrid.perception.active_peek import ActivePeekController
 from dofbot_hybrid.perception.camera_checkpoint import DetectorDriftSession, ReadArm
@@ -913,13 +914,27 @@ class LiveVisionSession:
     def footprint_for(self, obj: DetectedObject):
         return self.latest_batch.footprints_cm.get(obj.track_id) if self.latest_batch is not None else None
 
+    def publish_active_plan(self, summary: Dict[str, Any]) -> None:
+        """실행 직전 확정 계획을 live_run_state에 쓴다(phase=executing, 대시보드 '확정 계획' 표시, D5)."""
+        self._write_state(
+            {
+                "phase": "executing",
+                "profile": self.profile,
+                "active_track_id": summary.get("track_id"),
+                "active_material": summary.get("material"),
+                "strategy": summary.get("strategy"),
+                "active_plan": summary,
+                "occupied_sheets": sorted(self.occupied_sheets),
+            }
+        )
+
     def rim_hint_for(self, obj: DetectedObject):
         if self.latest_batch is not None:
             hints = getattr(self.latest_batch, "rim_hints_cm", None) or {}
             if obj.track_id in hints:
                 return hints[obj.track_id]
-        ddet = self.latest_depth.get(obj.track_id)
-        return ddet.get("rim_world_xy_cm") if ddet else None
+        # 깊이 상세의 림 좌표는 valid_depth일 때만 쓴다(perception.geometry.RimPatchGate)
+        return RimPatchGate.hint(self.latest_depth.get(obj.track_id))
 
     def cup_obs_for(self, obj: DetectedObject):
         return _cup_observation_for(self.latest_batch, obj) if self.latest_batch is not None else None
@@ -1303,6 +1318,7 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
             orch.pre_insert_check_fn = vision_session.pre_insert_check
             orch.test_lift_check_fn = None
             orch.carry_check_fn = vision_session.carry_check
+            orch.active_plan_hook = vision_session.publish_active_plan
             orch.allow_rim_pinch = bool(args.allow_rim_pinch)
             orch.allow_reposition = bool(args.allow_reposition)
             orch.vlm_other_policy = str(args.vlm_other_policy)

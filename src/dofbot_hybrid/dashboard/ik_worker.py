@@ -73,20 +73,43 @@ class BackgroundIKWorker:
         )
 
     @classmethod
-    def spot_key(cls, obj: DetectedObject) -> Tuple[str, int, int]:
+    def spot_key(cls, obj: DetectedObject, cup_obs: Any = None) -> Tuple[Any, ...]:
+        """같은 자리 직전 값 대체 키. 자세·컵 자세를 포함해 세움↔누움이 바뀐 컵에 이전 자세 미리보기를 쓰지 않는다(D5)."""
         sq = cls.SPOT_QUANT_CM
-        return (str(obj.material), round(float(obj.x_cm) / sq), round(float(obj.y_cm) / sq))
+        return (
+            str(obj.material),
+            round(float(obj.x_cm) / sq),
+            round(float(obj.y_cm) / sq),
+            str(getattr(obj, "posture", "")),
+            getattr(cup_obs, "posture", None) if cup_obs is not None else None,
+        )
 
     def lookup(self, obj: DetectedObject, cup_obs: Any = None) -> Optional[Dict[str, Any]]:
         """HTTP 스레드에서 O(1) 논블로킹으로 최신 IK 캐시(또는 동일 자리 직전 값)를 읽는다."""
         ck = self.cache_key(obj, cup_obs)
-        sk = self.spot_key(obj)
+        sk = self.spot_key(obj, cup_obs)
         with self._lock:
             hit = self._cache.get(ck)
             if hit is not None:
                 return dict(hit)
             fb = self._fallback_by_spot.get(sk)
             return dict(fb) if fb is not None else None
+
+    def solve_now(
+        self,
+        item: Dict[str, Any],
+        scene_objs: Sequence[DetectedObject],
+        start_q: Sequence[float],
+        orch_settings: Any,
+    ) -> Dict[str, Any]:
+        """동기 계산(백그라운드 워커가 없는 서버·시험 경로용). 결과를 캐시에도 넣는다."""
+        obj: DetectedObject = item["obj"]
+        cup_obs = item.get("cup_obs")
+        entry = self._solve_entry(item, scene_objs, start_q, orch_settings)
+        with self._lock:
+            self._cache[self.cache_key(obj, cup_obs)] = entry
+            self._fallback_by_spot[self.spot_key(obj, cup_obs)] = entry
+        return dict(entry)
 
     def submit(
         self,
@@ -157,7 +180,7 @@ class BackgroundIKWorker:
                 if ck in self._cache:
                     continue
             entry = self._solve_entry(item, scene_objs, start_q, orch_settings)
-            sk = self.spot_key(obj)
+            sk = self.spot_key(obj, cup_obs)
             with self._lock:
                 if gen != self._generation:
                     return

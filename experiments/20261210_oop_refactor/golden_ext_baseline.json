@@ -224,6 +224,44 @@
           "kind": "state"
         },
         {
+          "kind": "run_state",
+          "payload": {
+            "active_material": "plastic",
+            "active_plan": {
+              "carry_height_cm": 14.0,
+              "close_deg": 120.73,
+              "drop_method": "center_continuous_ik",
+              "drop_xy_cm": [
+                -13.13,
+                8.34
+              ],
+              "grasp_pad_z_cm": 3.46,
+              "grasp_tip_z_cm": 2.13,
+              "grasp_xy_cm": [
+                5.9,
+                20.12
+              ],
+              "j5_real_deg": 8.7,
+              "known_object": "",
+              "material": "plastic",
+              "open_deg": 40.0,
+              "posture": "lying",
+              "profile": "conservative",
+              "strategy": "center_enclose",
+              "target_xy_cm": [
+                5.9,
+                20.12
+              ],
+              "track_id": 1
+            },
+            "active_track_id": 1,
+            "occupied_sheets": [],
+            "phase": "executing",
+            "profile": "conservative",
+            "strategy": "center_enclose"
+          }
+        },
+        {
           "angles_deg": [
             73.496,
             60.997,

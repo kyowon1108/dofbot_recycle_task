@@ -76,8 +76,8 @@
   },
   "siglip2_judge": {
     "enabled": true,
-    "model": "siglip2",
-    "_basis": "2026-12-10 순수 CLIP(무-VLM) Test2 기본 판정기 활성화: latent v3.1 is_ood & ~is_bg_fp 및 YOLOE 잔여 other 크롭만 전달한다. fallback_backend=null + ambiguous_policy='clip_argmax'로 VLM 호출을 완전히 껐다. Task1(--test2 미지정)에서는 로드/호출하지 않는다. `model` 키로 `siglip2` | `openai_clip` 전환.",
+    "model": "openai_clip",
+    "_basis": "2026-12-10 순수 CLIP(무-VLM) Test2 기본 판정기 활성화: latent v3.1 is_ood & ~is_bg_fp 및 YOLOE 잔여 other 크롭만 전달한다. fallback_backend=null + ambiguous_policy='clip_argmax'로 VLM 호출을 완전히 껐다. Task1(--test2 미지정)에서는 로드/호출하지 않는다. `model` 키로 `siglip2` | `openai_clip` 전환. 2026-12-10 사용자 지시('무조건 openai clip으로만')로 기본 모델을 openai_clip으로 바꿨다(이전 기본 siglip2). 모델 프리셋의 `id_bucket_phrases_patch`는 공통 id_bucket_phrases에서 해당 버킷 문구만 그 모델용으로 바꾼다.",
     "models": {
       "siglip2": {
         "model_name": "ViT-B-16-SigLIP2-256",
@@ -89,13 +89,20 @@
         "_basis": "1순위 모델. stage calibration dev AUROC 0.8587(tau_lse=0.1), tau_reject=0.468591(dev ID 5% 분위수 thr_tpr95), tau_accept=0.572969(dev ID 20% 분위수). Mode C 단일 문턱 5개 합격선 전부 통과: real_33 33/33(plastic 16/16), tools 48/48, sheet_fp 267/267, novel_3mat 73/82(CLIP)·75/82(v3), novel_other 37/37, M4 Pro MPS 단건 지연 중앙값 18.47~19.41ms."
       },
       "openai_clip": {
-        "model_name": "ViT-B-16",
+        "model_name": "ViT-B-16-quickgelu",
         "pretrained": "openai",
-        "tau_lse": 0.05,
-        "tau_reject": 0.522877,
-        "tau_accept": 0.735048,
+        "tau_lse": 0.02,
+        "tau_reject": 0.079538,
+        "tau_accept": 1.731969,
         "min_material_margin": 0.0,
-        "_basis": "대조·선택형 OpenAI CLIP. stage calibration dev AUROC 0.7971(tau_lse=0.05), tau_reject=0.522877(dev ID 5% 분위수 thr_tpr95), tau_accept=0.735048(dev ID 20% 분위수). Mode C 단일 문턱 5개 합격선 통과: real_33 33/33(plastic 16/16), tools 47/48, sheet_fp 267/267, novel_3mat 70/82(CLIP)·76/82(v3), novel_other 37/37, M4 Pro MPS 단건 지연 중앙값 17.82ms."
+        "id_bucket_phrases_patch": {
+          "rigid_container": [
+            "other rigid molded plastic waste container or packaging",
+            "hard molded plastic food container, lid, or bottle cap",
+            "smooth glossy white rigid plastic surface"
+          ]
+        },
+        "_basis": "2026-12-10 연결 버그 수정·재보정. 이전 model_name 'ViT-B-16'은 open_clip 4.2.2에서 OpenAI 가중치를 일반 GELU로 올렸다(경고 'QuickGELU mismatch ... pretrained tag openai (quick_gelu=True)'). 같은 캐시 가중치를 쓰는 'ViT-B-16-quickgelu'로 고쳤고, 이전 문턱(tau_lse 0.05, reject 0.522877, accept 0.735048)은 잘못 올린 모델로 보정한 값이라 폐기했다. 재보정은 bench_clip_offline.py Mode A와 같은 방식: stage/rows.json split=calibration 중 평가 세트와 에피소드가 겹치지 않는 438행만 사용, tau_lse는 후보 0.01/0.02/0.05/0.1 중 dev AUROC 최대(0.02, AUROC 0.7197), tau_reject=dev 재질 LSE 5% 분위수, tau_accept=dev 재질 LSE 20% 분위수. id_bucket_phrases_patch(rigid_container 셋째 문구를 '매끈한 흰 강성 플라스틱 표면'으로 교체)는 문구 변형 9종 중 실기 학습 행(train, aihub 제외, 평가 에피소드 비겹침 205행) 정답 수 최대(194/205)·dev 재질 정확도 최대(0.8697)로 골랐다. 평가 615조각(experiments/20261210_claude_clip_recheck/openai_prompt_tune_results_openai_prompt_variants_round2.json): 우리 물체 real_33 31/33, 누운 요플레 44/78(수정 전 문구 17/78), 접은 초코파이 31/35, 펼친 초코파이 33/33, 외곽 종이 22/22, nine 9/9, 처음 보는 3재질 70/82, 공구 6개 중 5개 other, 색종이 오검출 267개 중 218개 other. 같은 평가 세트를 9종 비교에 다시 썼으므로 이 수치는 약간 낙관적일 수 있다(추정)."
       }
     },
     "hf_cache_dir": "models/hf_cache",
@@ -216,7 +223,25 @@
     "max_area_nadir_px": 26000,
     "unocc_sheet_iou_max": 0.62,
     "dedup_iou_max": 0.50,
-    "sam3_fallback_min_giant_area_px": 12000
+    "sam3_fallback_min_giant_area_px": 12000,
+    "material_judge": {
+      "enabled": true,
+      "_basis": "2026-12-10 사용자 지시('Task2는 OpenAI CLIP 하나로만 재질 판정'). yolo_clip 백엔드가 낸 모든 물체(YOLO 1차 + YOLOE 잔여)의 조각을 siglip2_judge.model(기본 openai_clip) 판정기에 넣고 그 결과로 재질을 정한다. YOLO는 위치·마스크 제안에만 쓴다. 판정기 로드·추론 실패나 마감 초과면 그 물체는 검출기 원래 결과를 그대로 둔다. enabled=false면 이전 동작(YOLO 재질 + 잔여 other)과 같다. Task1(yolo 백엔드)은 이 블록을 읽지 않는다.",
+      "model": null,
+      "_model_basis": "null이면 siglip2_judge.model을 따른다.",
+      "accept_confidence_min": 0.6,
+      "_accept_confidence_min_basis": "수용(lse>=tau_accept) 판정 물체 신뢰도 하한. stage_select가 vlm_yolo_conf_threshold(0.55) 이상이면 다시 묻지 않고 그대로 쓰므로 그보다 크게 둔다.",
+      "low_confidence": 0.45,
+      "_low_confidence_basis": "애매(argmax) 또는 other 판정을 최고 점수 재질로 둘 때의 신뢰도. 0.55 미만이라 선정 순위가 뒤로 가고 stage_select가 같은 판정기에 한 번 더 묻는다. scripts/run_real_round.py DROP_VERIFY_MIN_CONF(0.35) 이상이라 놓기 검증에서는 계속 보인다.",
+      "other_keep_buckets": ["metal_tool", "stationery", "tape_or_cable", "wood_ceramic_glass", "electronics", "empty_background"],
+      "_other_keep_buckets_basis": "YOLOE 잔여 물체가 이 버킷으로 other 판정되면 재질을 붙이지 않고 other로 둔다(stage_select가 제외해 장애물로만 남는다). 평가 615조각(openai_rows_v6_rigid_only.json): other 판정된 색종이 오검출 218개 전부 empty_background, 공구 5개는 stationery 2·tape 1·metal 1·empty 1. 반대로 재질 물체가 other로 막힌 것은 4개(처음 보는 플라스틱 3, nexi 봉지 1). 빼고 싶은 버킷만 목록에서 지우면 그 버킷은 최고 점수 재질+low_confidence로 넣는다. YOLO 1차 물체는 other여도 지우지 않고 최고 점수 재질+low_confidence로 둔다.",
+      "small_noise_max_side_cm": 3.0,
+      "small_noise_max_height_cm": 2.6,
+      "_small_noise_basis": "stage_select._resolve_materials 소형 잡음 기준(최대 변<3.0cm 그리고 높이<2.6cm)과 같다. 이 크기의 YOLOE 잔여는 재질을 붙이지 않는다(붙이면 stage_select 잡음 필터를 우회하므로).",
+      "task1_known_objects_enabled": false,
+      "task1_known_objects_keep": [],
+      "_task1_known_objects_basis": "task_spec.json task1_known_objects(종이팩·초코파이 색 규칙 덮어쓰기)를 Test2에서는 기본으로 끈다(다른 조 물체의 보라·빨강 부분을 오인할 수 있음, 추정). keep에 이름(예: paper_pack)을 넣으면 그 규칙만 남긴다. 끄면 서 있는 12cm 종이팩이 paper mound 규칙 높이(최대 4.8cm)로 잡힌다(추정 위험)."
+    }
   },
   "open_world_perception": {
     "_basis": "2026-12-09 experiments/20261209_perception_drop_fix 실측(raw rest 31장 fast/full 264행, live_touching_vinyl_paper_raw, 211 raw 프레임 팔 오버레이). nadir 1px≈0.0743cm(z=0).",
@@ -261,5 +286,9 @@
       ],
       "max_age_s": 120.0
     }
+  },
+  "projection_correction": {
+    "reproject_on_posture_change": false,
+    "_basis": "D1.5(2026-12-10): hybrid 깊이 공유로 standing→lying 자세를 바꿀 때, 세움 평면에 투영한 발자국·중심을 같은 광선 위 누움 평면(0.5·h)으로 옮긴다(perception.geometry.RayPlaneReprojector). r=20cm·z=8.4cm에서 바닥 투영과 4.19cm 차이. 모든 물체 좌표에 영향을 줄 수 있어 12-14 시험 전에는 기본 꺼짐(검토 의견). 분석: experiments/20261210_oop_refactor/projection_bias.md"
   }
 }

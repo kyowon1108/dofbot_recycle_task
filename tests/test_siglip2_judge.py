@@ -68,7 +68,9 @@ def rrr():
 def test_vision_config_has_siglip2_pure_clip_defaults() -> None:
     vision_cfg = load_json_config("vision.json")
     assert vision_cfg["latent_vlm_escalation"]["plastic_enabled"] is False
-    cfg = load_siglip2_judge_config(vision_cfg)
+    # 2026-12-10 사용자 지시로 기본 모델은 openai_clip. SigLIP2 프리셋 값은 이름으로 골라 그대로 검사한다.
+    assert load_siglip2_judge_config(vision_cfg).model_key == "openai_clip"
+    cfg = load_siglip2_judge_config(vision_cfg, model="siglip2")
     assert cfg.enabled is True
     assert cfg.model_key == "siglip2"
     assert cfg.model_name == "ViT-B-16-SigLIP2-256"
@@ -86,14 +88,20 @@ def test_model_selection_switches_to_openai_clip_by_key_or_tag() -> None:
     vision_cfg = load_json_config("vision.json")
     cfg_key = load_siglip2_judge_config(vision_cfg, model="openai_clip")
     assert cfg_key.model_key == "openai_clip"
-    assert cfg_key.model_name == "ViT-B-16"
+    # QuickGELU 구성(2026-12-10 연결 버그 수정)과 그 모델로 다시 보정한 문턱
+    assert cfg_key.model_name == "ViT-B-16-quickgelu"
     assert cfg_key.pretrained == "openai"
-    assert cfg_key.tau_lse == pytest.approx(0.05)
-    assert cfg_key.tau_reject == pytest.approx(0.522877)
-    assert cfg_key.tau_accept == pytest.approx(0.735048)
+    assert cfg_key.tau_lse == pytest.approx(0.02)
+    assert cfg_key.tau_reject == pytest.approx(0.079538)
+    assert cfg_key.tau_accept == pytest.approx(1.731969)
+    # 모델별 문구 패치는 OpenAI CLIP에만 적용되고 SigLIP2 문구는 그대로다.
+    assert cfg_key.id_bucket_phrases["rigid_container"][-1] == "smooth glossy white rigid plastic surface"
+    assert load_siglip2_judge_config(vision_cfg, model="siglip2").id_bucket_phrases["rigid_container"][-1] != (
+        "smooth glossy white rigid plastic surface"
+    )
 
     # `model_name:pretrained` 문자열로도 동일 프리셋 선택 가능
-    cfg_tag = load_siglip2_judge_config(vision_cfg, model="ViT-B-16:openai")
+    cfg_tag = load_siglip2_judge_config(vision_cfg, model="ViT-B-16-quickgelu:openai")
     assert cfg_tag == cfg_key
 
     # vision.json의 siglip2_judge.model 키만 바꿔도 build_base_classifier가 같은 MaterialJudge로 OpenAI CLIP을 선택한다.
@@ -105,7 +113,7 @@ def test_model_selection_switches_to_openai_clip_by_key_or_tag() -> None:
     assert isinstance(judge, MaterialJudge)
     assert judge.judge_id == "siglip2_cascade"
     assert judge.config.model_key == "openai_clip"
-    assert judge.config.model_name == "ViT-B-16"
+    assert judge.config.model_name == "ViT-B-16-quickgelu"
     assert judge.config.pretrained == "openai"
 
     with pytest.raises(ValueError, match="siglip2_judge.model"):

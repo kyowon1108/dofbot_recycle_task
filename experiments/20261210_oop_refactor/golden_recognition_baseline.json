@@ -22,16 +22,16 @@
         {
           "confidence": 0.964,
           "grasp_yaw_deg": -59.33,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
-          "length_cm": 14.62,
+          "length_cm": 14.19,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 2,
-          "width_cm": 6.73,
-          "x_cm": 10.07,
-          "y_cm": 10.95
+          "width_cm": 6.53,
+          "x_cm": 9.73,
+          "y_cm": 10.91
         },
         {
           "confidence": 0.962,
@@ -71,16 +71,16 @@
         {
           "confidence": 0.962,
           "grasp_yaw_deg": -160.64,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
-          "length_cm": 14.56,
+          "length_cm": 14.13,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 1,
-          "width_cm": 7.38,
-          "x_cm": 9.47,
-          "y_cm": 21.1
+          "width_cm": 7.16,
+          "x_cm": 9.13,
+          "y_cm": 20.76
         },
         {
           "confidence": 0.946,
@@ -134,16 +134,16 @@
         {
           "confidence": 0.953,
           "grasp_yaw_deg": -14.59,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
-          "length_cm": 14.39,
+          "length_cm": 13.96,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 1,
-          "width_cm": 7.24,
-          "x_cm": 10.96,
-          "y_cm": 11.46
+          "width_cm": 7.03,
+          "x_cm": 10.59,
+          "y_cm": 11.4
         },
         {
           "confidence": 0.949,
@@ -260,16 +260,16 @@
         {
           "confidence": 0.963,
           "grasp_yaw_deg": -112.42,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
-          "length_cm": 13.8,
+          "length_cm": 13.39,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 3,
-          "width_cm": 6.96,
-          "x_cm": -5.81,
-          "y_cm": 10.0
+          "width_cm": 6.75,
+          "x_cm": -5.69,
+          "y_cm": 9.98
         },
         {
           "confidence": 0.957,
@@ -372,16 +372,16 @@
         {
           "confidence": 0.968,
           "grasp_yaw_deg": -134.0,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
-          "length_cm": 13.36,
+          "length_cm": 12.96,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 1,
-          "width_cm": 7.11,
-          "x_cm": -3.47,
-          "y_cm": 15.6
+          "width_cm": 6.9,
+          "x_cm": -3.42,
+          "y_cm": 15.42
         },
         {
           "confidence": 0.964,
@@ -435,16 +435,16 @@
         {
           "confidence": 0.96,
           "grasp_yaw_deg": -25.78,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
-          "length_cm": 13.17,
+          "length_cm": 12.79,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 2,
-          "width_cm": 7.62,
-          "x_cm": 10.24,
-          "y_cm": 10.18
+          "width_cm": 7.39,
+          "x_cm": 9.88,
+          "y_cm": 10.15
         },
         {
           "confidence": 0.94,
@@ -484,16 +484,16 @@
         {
           "confidence": 0.953,
           "grasp_yaw_deg": -179.66,
-          "height_cm": 2.21,
+          "height_cm": 4.5,
           "known_object": "",
-          "length_cm": 13.72,
+          "length_cm": 13.31,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 2,
-          "width_cm": 7.39,
-          "x_cm": 10.0,
-          "y_cm": 10.24
+          "width_cm": 7.17,
+          "x_cm": 9.65,
+          "y_cm": 10.21
         },
         {
           "confidence": 0.935,
@@ -547,16 +547,16 @@
         {
           "confidence": 0.952,
           "grasp_yaw_deg": -20.23,
-          "height_cm": 2.21,
+          "height_cm": 2.55,
           "known_object": "",
-          "length_cm": 14.57,
+          "length_cm": 14.51,
           "material": "vinyl",
           "posture": "flat",
           "source": "yolo_v10",
           "track_id": 3,
-          "width_cm": 7.01,
-          "x_cm": -3.12,
-          "y_cm": 12.47
+          "width_cm": 6.98,
+          "x_cm": -3.11,
+          "y_cm": 12.46
         },
         {
           "confidence": 0.938,

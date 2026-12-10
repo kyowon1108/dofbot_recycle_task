@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import unittest
 
+from dofbot_hybrid.config import load_task_spec
 from dofbot_hybrid.live_detector import _compute_footprint_overlaps, analyze_cup_observation, estimate_height_and_posture
 from dofbot_hybrid.orchestrator import load_orchestrator_settings, select_candidates
 from dofbot_hybrid.vision_bridge import DetectedObject
@@ -37,7 +38,8 @@ class TestLiveDetectorGeometry(unittest.TestCase):
 
         p_vinyl, h_vinyl = estimate_height_and_posture("vinyl", -3.3, 20.0, 6.6, 14.0, (0.0, 1.0), cam)
         self.assertEqual(p_vinyl, "flat")
-        self.assertTrue(1.5 <= h_vinyl <= 2.6)
+        # 2026-12-10 사용자 실측: 투명 비닐 봉지 중앙 4.5cm(task_spec.json height_rules.vinyl.measured_height_cm)
+        self.assertAlmostEqual(h_vinyl, float(load_task_spec()["height_rules"]["vinyl"]["measured_height_cm"]))
 
     def test_footprint_overlaps_and_clearance(self):
         fps = {

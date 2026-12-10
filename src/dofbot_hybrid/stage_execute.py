@@ -26,6 +26,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from .arm_ports import ArmPort, FramePort, MoveAck, _valid_state
 from .collector import EpisodeRecorder
+from .grasp_policies import EmptyGraspDetectionPolicy
 from .config import get_arm_profile
 from .move_faults import (
     FATAL,
@@ -77,11 +78,13 @@ _TARGET_MAY_REMAIN_PHASES: Tuple[str, ...] = ("approach", "grasp", "lift")
 
 
 def _empty_check_applies(plan: PickPlan) -> bool:
-    """빈손 판정 대상: 단단한 몸통 파지이고 압축성 재질이 아니며 닫기 목표가 EMPTY_CLOSE_MIN_CMD_DEG 이상."""
-    return (
-        plan.strategy_primitive in _EMPTY_CHECK_PRIMITIVES
-        and plan.target.material not in COMPRESSIBLE_MATERIALS
-        and plan.close_deg >= EMPTY_CLOSE_MIN_CMD_DEG
+    """빈손 판정 대상: 단단한 몸통 파지이고 압축성 재질이 아니며 닫기 목표가 EMPTY_CLOSE_MIN_CMD_DEG 이상.
+
+    강체 종이팩(`paper_pack`)은 재질이 'paper'여도 압축성 예외에서 빼고 측면 파지도 포함한다(D3,
+    `grasp_policies.EmptyGraspDetectionPolicy`): 허공에서 닫히면 운반하지 않고 즉시 재파지/실패로 전환한다.
+    """
+    return EmptyGraspDetectionPolicy.applies(
+        plan, compressible_materials=COMPRESSIBLE_MATERIALS, min_cmd_deg=EMPTY_CLOSE_MIN_CMD_DEG
     )
 
 

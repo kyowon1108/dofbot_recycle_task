@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 from .config import get_arm_profile, load_json_config, load_task_spec
-from .grasp_policies import CupFallbackGuardPolicy, PaperPackPolicy
+from .grasp_policies import ChocopieCenterGraspPolicy, CupFallbackGuardPolicy, CupGraspPriorityPolicy, PaperPackPolicy
 from .kinematics import OFFSETS_DEG, base_angle, body_pts_m, pad_mid_offset_cm, tcp_of
 from .live_detector import CupObservation, analyze_cup_observation
 from .placement import gripper_open_deg
@@ -87,6 +87,12 @@ class GraspTargetSpec:
     # 강체 직육면체 3D 몸체 충돌 검사용 치수 (width, length, height) cm 및 단축 yaw(deg).
     cuboid_dims_cm: Optional[Tuple[float, float, float]] = None
     cuboid_yaw_deg: Optional[float] = None
+    # 2026-12-10 오버홀(초코파이 중앙 저손끝 파지 등): 수직 접근 우선, 닫힌 손끝 목표 z, 두 손끝 높이차 상한, 하강 도착 처짐 검사.
+    prefer_vertical: bool = False
+    target_closed_tip_z_cm: Optional[float] = None
+    max_finger_dz_cm: Optional[float] = None
+    check_descent_droop: bool = False
+    max_closed_tip_z_cm: Optional[float] = None
 
 
 def _j5_limits(profile: str) -> Tuple[float, float]:
@@ -991,7 +997,12 @@ def select_grasp_strategy(
                     )
 
         # 2) 명시적 림 힌트(MoGe-2 등): 입구 좌표 근처(<=4.5cm)만 허용
-        if rim_hint_xy_cm is not None and len(rim_hint_xy_cm) >= 2 and "rim_pinch" not in excluded:
+        if (
+            rim_hint_xy_cm is not None
+            and len(rim_hint_xy_cm) >= 2
+            and "rim_pinch" not in excluded
+            and CupGraspPriorityPolicy.rim_hint_allowed(cup_obs, rim_hint_xy_cm)
+        ):
             hx, hy = float(rim_hint_xy_cm[0]), float(rim_hint_xy_cm[1])
             mouth_ok =cup_obs.mouth_xy_cm is None or math.hypot(hx - cup_obs.mouth_xy_cm[0], hy - cup_obs.mouth_xy_cm[1]) <= 4.5
             if mouth_ok:
@@ -1176,6 +1187,16 @@ def select_grasp_strategy(
         if pack_lying is not None:
             return pack_lying
     if PaperPackPolicy.is_standing_pack(obj) and cfg_close_w is None:
+        # 반경 13cm 이상이면 측면 파지를 1순위로 평가한다(astra6 P1). 실패하면 계획기가 side_enclose를 제외하고 상단을 본다.
+        if PaperPackPolicy.side_first(obj) and "side_enclose" not in excluded:
+            pack_side_first = PaperPackPolicy.build_standing_side_spec(
+                obj,
+                open_gap_cm=open_gap_cm,
+                profile=profile,
+                spec_cls=GraspTargetSpec,
+            )
+            if pack_side_first is not None:
+                return pack_side_first
         if "center_enclose" not in excluded:
             pack_top = PaperPackPolicy.build_standing_top_spec(
                 obj,
@@ -1198,6 +1219,19 @@ def select_grasp_strategy(
             if pack_side is not None:
                 return pack_side
         return None
+
+    # 초코파이(사용자 결정 2026-12-10): 봉지 중앙을 최대 열림으로 수직 접근해 바닥 바로 위에서 최대 닫힘(task_spec center_low_grasp).
+    if ChocopieCenterGraspPolicy.is_chocopie(obj) and "center_enclose" not in excluded:
+        choco = ChocopieCenterGraspPolicy.build_spec(
+            obj,
+            profile=profile,
+            default_j5_deg=default_j5_deg,
+            close_width_ratio=float(load_json_config("orchestrator.json")["close_width_ratio"]),
+            aligned_j5_fn=_aligned_j5_with_count,
+            spec_cls=GraspTargetSpec,
+        )
+        if choco is not None:
+            return choco
 
     # 일반 물체(야쿠르트·종이·비닐 등): 짧은 변이 열린 집게 간격 안(또는 연질 구긴 종이 다각형 로컬 현<=6.47cm)이면 중앙 파지.
     # 단, 강체 길쭉한 물체는 90° 오정렬 J5 폴백을 엄격히 금지(strict_j5=True)한다.

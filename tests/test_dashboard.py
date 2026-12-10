@@ -87,7 +87,8 @@ class TestDashboard(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
                 vm = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(vm["vision_mode"], "task1_yolo")
-            self.assertEqual(vm["clip_model"], "siglip2")
+            # 기본 CLIP 모델은 configs/vision.json siglip2_judge.model을 따른다(2026-12-10 openai_clip으로 변경).
+            self.assertEqual(vm["clip_model"], "openai_clip")
 
             from urllib.request import Request
 

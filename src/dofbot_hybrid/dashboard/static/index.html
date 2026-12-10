@@ -88,6 +88,20 @@
           <p class="panel-meta num" id="robot-summary">손끝·어깨 부하 계산 중</p>
           <div class="joint-strip num" id="joint-grid"></div>
         </div>
+        <div class="teach-bar" role="group" aria-labelledby="teach-title">
+          <div class="teach-row">
+            <span class="teach-title" id="teach-title">손 교시</span>
+            <span class="badge badge-info" id="badge-torque">힘 상태 확인 중</span>
+            <button type="button" class="btn btn-sm" id="btn-torque" aria-pressed="false" disabled>힘 빼기</button>
+            <button type="button" class="btn btn-sm" id="btn-resume" disabled>이동 재개</button>
+          </div>
+          <form class="teach-row" id="pose-label-form">
+            <label class="sr-only" for="pose-label-note">정답 자세 메모</label>
+            <input id="pose-label-note" class="teach-note" type="text" maxlength="500" autocomplete="off" placeholder="메모 (예: 누운 종이팩 긴 변 집기)" />
+            <button type="submit" class="btn btn-sm btn-primary" id="btn-pose-label" disabled>정답 자세 저장</button>
+          </form>
+          <p class="teach-msg num" id="teach-msg" role="status" aria-live="polite"></p>
+        </div>
       </section>
 
       <section class="panel panel-wrist" aria-labelledby="h-wrist">
@@ -225,6 +239,21 @@
       <p class="panel-meta num" id="calib-dialog-meta">보정 정보 불러오는 중</p>
       <img id="calib-overlay-img" class="dialog-img" alt="리본 카메라 마커 재투영 및 5cm 색종이 오버레이" />
     </div>
+  </dialog>
+
+  <dialog id="teach-dialog" class="exp-dialog teach-dialog" aria-labelledby="teach-dialog-title" aria-describedby="teach-dialog-text">
+    <form method="dialog">
+      <div class="dialog-head">
+        <h2 class="panel-title" id="teach-dialog-title">힘 빼기</h2>
+      </div>
+      <div class="dialog-body">
+        <p class="teach-dialog-text" id="teach-dialog-text"></p>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" class="btn" value="cancel" id="btn-teach-cancel">취소</button>
+        <button type="submit" class="btn btn-primary" value="confirm" id="btn-teach-confirm">힘 빼기</button>
+      </div>
+    </form>
   </dialog>
 
   <script type="module" src="/static/twin3d.js"></script>

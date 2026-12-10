@@ -23,7 +23,7 @@ import numpy as np  # noqa: E402
 from dofbot_hybrid.config import load_json_config, load_sheets_5cm  # noqa: E402
 from dofbot_hybrid.grasp_strategy import select_grasp_strategy  # noqa: E402
 from dofbot_hybrid.latent_fusion import fuse_latent_flat_height, latent_dispute_reason  # noqa: E402
-from dofbot_hybrid.live_detector import DetectionBatch  # noqa: E402
+from dofbot_hybrid.live_detector import DetectionBatch, vinyl_flat_height_cm  # noqa: E402
 from dofbot_hybrid.orch_settings import finger_gap_cm  # noqa: E402
 from dofbot_hybrid.perception.detectors import HybridSceneDetector  # noqa: E402
 from dofbot_hybrid.round_runner import (  # noqa: E402
@@ -163,7 +163,9 @@ class TestStageSelectEscalation(OrchestratorTestBase):
         self.assertEqual(fake.calls, 1)
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].material, "vinyl")
-        self.assertLessEqual(out[0].height_cm, 2.6)
+        # 재라벨 뒤 높이는 종이 mound 규칙(4.8cm)이 아니라 비닐 높이(2026-12-10 사용자 실측 4.5cm)를 따른다
+        self.assertLessEqual(out[0].height_cm, vinyl_flat_height_cm(CHOCO.width_cm))
+        self.assertLess(out[0].height_cm, CHOCO.height_cm)
         self.assertTrue(any("VLM 재검증 승격" in line for line in log), log)
 
     def test_flat_pouch_posture_survives_relabel(self):

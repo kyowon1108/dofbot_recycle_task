@@ -7,12 +7,15 @@
   1차 고신뢰 YOLO 물체와 겹치는 제안은 `latent` 추론 전에 사전 제거(pre-dedup)해 중복 지연을 없앤다.
 - 잔여 미지 물체는 `material="other"`(또는 latent 이견 강등)로 넘겨 2단계 `siglip2_cascade` (`SigLIP2` / `OpenAI CLIP`)가
   ~19ms에 재질 확정 또는 공구 명시적 `other` 차단을 수행한다.
+- 2026-12-10: `material_judge.enabled`면 검출기 안에서 YOLO 1차·YOLOE 잔여 모든 물체의 재질을 CLIP 판정기 하나로 정한다
+  (`_judge_materials`, 근거 experiments/20261210_claude_clip_recheck/REPORT_openai_clip_only.md).
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, replace
+import time
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -47,6 +50,24 @@ _WORKSPACE_ARC_MARGIN_CM: float = 2.0
 
 
 @dataclass(frozen=True, slots=True)
+class MaterialJudgeConfig:
+    """`yolo_clip_fastpath.material_judge`: Test2 재질을 CLIP 판정기 하나로 정하는 단계 설정.
+
+    기본값(enabled=False)은 판정 단계를 끈 이전 동작과 같다. 운영 값은 `configs/vision.json`에서 읽는다.
+    """
+
+    enabled: bool = False
+    model: Optional[str] = None
+    accept_confidence_min: float = 0.6
+    low_confidence: float = 0.45
+    other_keep_buckets: Tuple[str, ...] = ()
+    small_noise_max_side_cm: float = 3.0
+    small_noise_max_height_cm: float = 2.6
+    task1_known_objects_enabled: bool = True
+    task1_known_objects_keep: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class YoloClipConfig:
     """`configs/vision.json`의 `yolo_clip_fastpath` 블록 검증 설정."""
 
@@ -61,6 +82,37 @@ class YoloClipConfig:
     unocc_sheet_iou_max: float = 0.62
     dedup_iou_max: float = 0.50
     sam3_fallback_min_giant_area_px: int = 12000
+    material_judge: MaterialJudgeConfig = field(default_factory=MaterialJudgeConfig)
+
+
+def load_material_judge_config(raw: Optional[Mapping[str, Any]]) -> MaterialJudgeConfig:
+    """`material_judge` 블록을 검증해 읽는다. 블록이 없으면 꺼진 기본값을 돌려준다."""
+    if not isinstance(raw, Mapping):
+        return MaterialJudgeConfig()
+    model = raw.get("model")
+    for key in ("other_keep_buckets", "task1_known_objects_keep"):
+        if not isinstance(raw.get(key) or [], (list, tuple)):
+            raise ValueError(f"material_judge.{key}는 문자열 목록이어야 합니다: {raw.get(key)!r}")
+    for key in ("enabled", "task1_known_objects_enabled"):
+        if key in raw and not isinstance(raw[key], bool):
+            raise ValueError(f"material_judge.{key}는 true/false여야 합니다: {raw[key]!r}")
+    cfg = MaterialJudgeConfig(
+        enabled=bool(raw.get("enabled", False)),
+        model=None if model is None or not str(model).strip() else str(model).strip(),
+        accept_confidence_min=float(raw.get("accept_confidence_min", 0.6)),
+        low_confidence=float(raw.get("low_confidence", 0.45)),
+        other_keep_buckets=tuple(str(b) for b in (raw.get("other_keep_buckets") or ())),
+        small_noise_max_side_cm=float(raw.get("small_noise_max_side_cm", 3.0)),
+        small_noise_max_height_cm=float(raw.get("small_noise_max_height_cm", 2.6)),
+        task1_known_objects_enabled=bool(raw.get("task1_known_objects_enabled", True)),
+        task1_known_objects_keep=tuple(str(k) for k in (raw.get("task1_known_objects_keep") or ())),
+    )
+    if not (0.0 < cfg.low_confidence < cfg.accept_confidence_min <= 1.0):
+        raise ValueError(
+            f"material_judge 신뢰도 순서 오류: 0 < low_confidence({cfg.low_confidence}) "
+            f"< accept_confidence_min({cfg.accept_confidence_min}) <= 1 이어야 합니다."
+        )
+    return cfg
 
 
 def load_yolo_clip_config(vision_cfg: Optional[Mapping[str, Any]] = None) -> YoloClipConfig:
@@ -69,6 +121,13 @@ def load_yolo_clip_config(vision_cfg: Optional[Mapping[str, Any]] = None) -> Yol
     raw = root.get("yolo_clip_fastpath") if isinstance(root, Mapping) else None
     if not isinstance(raw, Mapping):
         return YoloClipConfig()
+    judge_cfg = load_material_judge_config(raw.get("material_judge"))
+    vlm_thr = float(root.get("vlm_yolo_conf_threshold", 0.55)) if isinstance(root, Mapping) else 0.55
+    if judge_cfg.enabled and not (judge_cfg.low_confidence < vlm_thr <= judge_cfg.accept_confidence_min):
+        raise ValueError(
+            f"material_judge: low_confidence({judge_cfg.low_confidence}) < vlm_yolo_conf_threshold({vlm_thr}) "
+            f"<= accept_confidence_min({judge_cfg.accept_confidence_min})이어야 선정 단계 순위·재질의 규칙이 맞습니다."
+        )
     cfg = YoloClipConfig(
         enabled=bool(raw.get("enabled", False)),
         primary_conf_min=float(raw.get("primary_conf_min", 0.55)),
@@ -81,6 +140,7 @@ def load_yolo_clip_config(vision_cfg: Optional[Mapping[str, Any]] = None) -> Yol
         unocc_sheet_iou_max=float(raw.get("unocc_sheet_iou_max", 0.62)),
         dedup_iou_max=float(raw.get("dedup_iou_max", 0.50)),
         sam3_fallback_min_giant_area_px=int(raw.get("sam3_fallback_min_giant_area_px", 12000)),
+        material_judge=judge_cfg,
     )
     if not (0.0 < cfg.yoloe_conf <= 1.0):
         raise ValueError(f"yolo_clip_fastpath.yoloe_conf 범위 오류: {cfg.yoloe_conf}")
@@ -106,8 +166,12 @@ class YoloClipSceneDetector(SceneDetector):
         vlm_conf_threshold: Optional[float] = None,
         latent_escalation: Optional[Mapping[str, Any]] = None,
         fallback_proposer: Optional[Any] = None,
+        material_judge: Optional[Any] = None,
     ) -> None:
+        """`material_judge`: `classify_with_score(crop_bgr) -> (VLMResult, score|None)`를 가진 CLIP 판정기
+        (`SigLIP2MaterialJudge`). `config.material_judge.enabled`이고 판정기가 주어질 때만 재질 판정 단계를 돈다."""
         self.yolo = yolo
+        self.material_judge = material_judge
         self.config = config if config is not None else load_yolo_clip_config()
         self.projector = projector or VirtualNadirProjector()
         self._yoloe_injected = yoloe_proposer is not None
@@ -189,6 +253,9 @@ class YoloClipSceneDetector(SceneDetector):
 
     def close(self) -> None:
         self.yolo.close()
+        close_fn = getattr(self.material_judge, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     def save_debug_overlay(
         self,
@@ -513,6 +580,131 @@ class YoloClipSceneDetector(SceneDetector):
             notes.append(f"latent 이견 강등 #{tid} {obj.material} {conf:.2f}→{demoted_conf:.2f}: {why} → VLM 재검증 대상")
         return out, notes
 
+    def _judge_materials(
+        self,
+        objects: Sequence[DetectedObject],
+        fields: Dict[str, Dict[int, Any]],
+        residual_ids: frozenset,
+    ) -> Tuple[List[DetectedObject], List[str], Set[int]]:
+        """Test2 재질을 CLIP 판정기 하나로 정한다(YOLO는 위치·마스크 제안에만 쓴다).
+
+        - 수용(`siglip2_accept`, lse ≥ tau_accept): 그 재질, 신뢰도 max(원래, accept_confidence_min).
+        - 애매(argmax): 최고 점수 재질, 신뢰도 low_confidence(< 0.55라 선정 순위가 뒤로 간다).
+        - other(ood_reject): YOLOE 잔여 + `other_keep_buckets` 버킷이면 other 유지. 그 밖(YOLO 1차 포함)은 최고 점수 재질 + low_confidence.
+        - 소형 잡음 잔여(최대 변·높이 문턱 미만)는 판정하지 않고 other로 둔다(stage_select 잡음 필터를 우회하지 않게).
+        - 판정기 예외·점수 없음(로드 실패)·마감 초과·크롭 없음·Task1 규격 물체(known_object)는 검출기 결과를 그대로 둔다.
+        재질이 바뀌면 `stage_select._relabeled`(수정 없이 재사용)로 자세·높이를 다시 추정하고, 원래 (재질, 신뢰도)는
+        `raw_material_evidence`에 남긴다. source는 `local_vlm`으로 바꿔 stage_select의 yolo_v10 전용 분기(plastic 하향 차단,
+        latent 강등 보류 제외)에 걸리지 않게 한다.
+        """
+        cfg = self.config.material_judge
+        judge = self.material_judge
+        if not cfg.enabled or judge is None or not objects:
+            return list(objects), [], set()
+        from ..stage_select import _relabeled  # 지연 import(순환 방지): 선정 단계와 같은 재라벨 규칙을 그대로 쓴다.
+
+        model_key = str(getattr(getattr(judge, "config", None), "model_key", "clip"))
+        keep_buckets = set(cfg.other_keep_buckets)
+        out: List[DetectedObject] = []
+        notes: List[str] = []
+        judged: Set[int] = set()
+        n_changed = 0
+        for obj in objects:
+            tid = int(obj.track_id)
+            tag = f"#{tid} {obj.material}"
+            crop = fields["crops_bgr"].get(tid)
+            is_residual = tid in residual_ids
+            if getattr(obj, "known_object", ""):
+                notes.append(f"CLIP 재질 판정 생략 {tag}: Task1 규격 물체({obj.known_object})")
+                out.append(obj)
+                continue
+            if crop is None or not getattr(crop, "size", 0):
+                notes.append(f"CLIP 재질 판정 생략 {tag}: 크롭 없음")
+                out.append(obj)
+                continue
+            if is_residual and (
+                max(float(obj.width_cm), float(obj.length_cm)) < cfg.small_noise_max_side_cm
+                and float(obj.height_cm) < cfg.small_noise_max_height_cm
+            ):
+                notes.append(f"CLIP 재질 판정 생략 {tag}: 소형 잡음({obj.width_cm:.1f}x{obj.length_cm:.1f}cm, h={obj.height_cm:.1f}cm)")
+                out.append(obj)
+                continue
+            if self._deadline_monotonic is not None and time.monotonic() >= self._deadline_monotonic:
+                notes.append(f"CLIP 재질 판정 생략 {tag}: 마감 초과")
+                out.append(obj)
+                continue
+            try:
+                res, score = judge.classify_with_score(crop)
+            except Exception as exc:  # 판정기 오류로 판을 멈추지 않는다(검출기 결과 유지).
+                LOGGER.warning("yolo_clip CLIP 재질 판정 실패 #%s: %s", tid, exc)
+                notes.append(f"CLIP 재질 판정 실패 {tag}: {exc} → 검출기 재질 유지")
+                out.append(obj)
+                continue
+            if score is None:
+                notes.append(f"CLIP 점수 없음 {tag}({getattr(res, 'reason', None)}) → 검출기 재질 유지")
+                out.append(obj)
+                continue
+            label = str(res.label)
+            reason_kind = str(getattr(res, "reason", "") or "").split(":", 1)[0]
+            top_ood = str(score.top_ood_bucket)
+            detail = f"lse={float(score.lse_score):.3f}, margin={float(score.material_margin):.3f}, top_ood={top_ood}"
+            if label in _KNOWN_MATERIALS and reason_kind == "siglip2_accept":
+                # latent로 강등된 물체(0.93→0.54)는 강등 전 YOLO 신뢰도를 기준으로 삼는다(같은 재질일 때만).
+                raw_ev = fields["raw_material_evidence"].get(tid)
+                base_conf = float(obj.confidence)
+                if raw_ev is not None and str(raw_ev[0]) == label:
+                    base_conf = max(base_conf, float(raw_ev[1]))
+                new_mat, conf, kind = label, max(base_conf, cfg.accept_confidence_min), "수용"
+            elif label in _KNOWN_MATERIALS:
+                new_mat, conf, kind = label, cfg.low_confidence, "애매→최고점"
+            elif is_residual and top_ood in keep_buckets:
+                judged.add(tid)
+                notes.append(f"CLIP({model_key}) other 유지 {tag}: {detail}")
+                out.append(obj)
+                continue
+            else:
+                new_mat, conf, kind = str(score.pred_material), cfg.low_confidence, f"other({top_ood})→최고점"
+            if new_mat not in _KNOWN_MATERIALS:
+                notes.append(f"CLIP 재질 미확정 {tag}: {new_mat} → 검출기 재질 유지")
+                out.append(obj)
+                continue
+            conf = round(float(conf), 4)
+            if new_mat == obj.material:
+                judged.add(tid)
+                fields["raw_material_evidence"].setdefault(tid, (str(obj.material), float(obj.confidence)))
+                out.append(replace(obj, confidence=conf, source="local_vlm"))
+                notes.append(f"CLIP({model_key}) {kind} {tag} 유지(신뢰도 {obj.confidence:.2f}→{conf:.2f}, {detail})")
+                continue
+            footprint = fields["footprints_cm"].get(tid)
+            relabel_notes: List[str] = []
+            try:
+                new_obj = _relabeled(obj, new_mat, conf, "local_vlm", lambda _o, fp=footprint: fp, relabel_notes)
+                cup_new = analyze_cup_observation(new_obj, footprint, crop_bgr=crop) if new_mat == "plastic" else None
+            except Exception as exc:  # 재라벨 후처리 오류로 검출 전체를 멈추지 않는다.
+                LOGGER.warning("yolo_clip CLIP 재라벨 후처리 실패 #%s: %s", tid, exc)
+                notes.append(f"CLIP 재라벨 후처리 실패 {tag}→{new_mat}: {exc} → 검출기 재질 유지")
+                out.append(obj)
+                continue
+            judged.add(tid)
+            fields["raw_material_evidence"].setdefault(tid, (str(obj.material), float(obj.confidence)))
+            out.append(new_obj)
+            n_changed += 1
+            notes.append(
+                f"CLIP({model_key}) {kind} {tag}→{new_mat} (신뢰도 {conf:.2f}, 자세 {obj.posture}→{new_obj.posture}, "
+                f"높이 {obj.height_cm:.1f}→{new_obj.height_cm:.1f}cm, {detail})"
+            )
+            notes.extend(relabel_notes)
+            if new_mat == "plastic":
+                if cup_new is not None:
+                    fields["cup_observations"][tid] = cup_new
+                else:
+                    fields["cup_observations"].pop(tid, None)
+            else:
+                fields["cup_observations"].pop(tid, None)
+                fields["rim_hints_cm"].pop(tid, None)
+        notes.append(f"CLIP({model_key}) 재질 판정: {len(judged)}/{len(objects)}개 판정, 재질 변경 {n_changed}개")
+        return out, notes, judged
+
     def detect(
         self,
         frame_bgr: np.ndarray,
@@ -569,6 +761,11 @@ class YoloClipSceneDetector(SceneDetector):
                     merged_fields[fname][next_id] = res_fields[fname][old_id]
             next_id += 1
 
+        residual_ids = frozenset(range(len(escalated) + 1, next_id))
+        merged_objects, judge_notes, judged_ids = self._judge_materials(merged_objects, merged_fields, residual_ids)
+        # CLIP이 재질을 정한 물체는 latent 강등 표시를 지운다(source도 yolo_v10이 아니게 되어 stage_select 강등 분기와 무관).
+        demoted_ids = frozenset(demoted_ids - judged_ids)
+
         overlaps = _compute_footprint_overlaps(merged_fields["footprints_cm"])
         for obj in merged_objects:
             overlaps.setdefault(int(obj.track_id), [])
@@ -589,6 +786,7 @@ class YoloClipSceneDetector(SceneDetector):
                 + esc_notes
                 + res_lat_notes
                 + [f"yolo_clip 융합: yolo={len(escalated)}, yoloe_residual={len(residual_objs)}"]
+                + judge_notes
             ),
             sheet_overlap_cm2=merged_fields["sheet_overlap_cm2"],
             sheet_filter_notes=list(yolo_batch.sheet_filter_notes) + res_sheet_notes,

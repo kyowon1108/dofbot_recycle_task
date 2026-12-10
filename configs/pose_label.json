@@ -1,0 +1,26 @@
+{
+  "_source": "2026-12-10 대시보드 '힘 빼기/넣기'·'이동 재개'·'정답 자세 저장' 버튼. 사용자 요청: 누운 종이팩 자동 파지가 2번 놓쳐 힘을 뺀 팔을 손으로 잡아 정답 파지 자세를 보여 주고 라벨로 남긴다. 코드: src/dofbot_hybrid/dashboard/robot_control.py",
+  "storage": {
+    "root": "datasets/grasp_labels",
+    "root_basis": "PACKAGE_ROOT 기준 상대 경로. datasets/ 는 .gitignore 대상(자료는 커밋하지 않는다)",
+    "dir_time_format": "%Y%m%d_%H%M%S",
+    "label_file": "label.json",
+    "image_file": "top.jpg",
+    "camera": "ribbon",
+    "camera_basis": "리본 카메라가 위(탑뷰) 카메라(wt/integ2/members/LKW/review_20261207_grip/README.md 4절 '리본(위) 카메라'). 5558 에는 GET /cam/ribbon/frame.jpg 한 번만 보낸다(HEAD 금지)"
+  },
+  "camera_timeout_s": 2.0,
+  "camera_timeout_basis": "dashboard/camera_proxy.fetch_frame_jpeg 기본값과 같다",
+  "note_max_chars": 500,
+  "note_max_chars_basis": "메모 한 줄 입력칸. 긴 설명은 실험 README 에 쓴다",
+  "robot_control": {
+    "allow_remote_clients": false,
+    "allow_remote_clients_basis": "대시보드는 0.0.0.0(팀 Tailscale tailnet 포함)으로 열린다. 로봇 제어·저장 POST 는 기본으로 이 맥(127.0.0.1·::1)에서 온 것만 받는다. 다른 기기에서 쓰려면 true 로 바꾸고 대시보드를 다시 시작한다(설정은 시작 뒤 캐시됨)",
+    "robot_timeout_s": 5.0,
+    "robot_timeout_basis": "Pi 서버 힘 넣기는 쓰기 간격 0.05s×3 뒤 TORQUE_ON_CHECK_S=1.0s 기다려 다시 읽는다(pi/LKW_robot_server.py). 약 1.3s(추정)보다 넉넉히",
+    "round_active_phases": ["starting", "detect", "executing", "placed", "missed"],
+    "round_active_phases_basis": "scripts/run_real_round.py 가 experiments/live_run_state.json 에 쓰는 진행 단계. done·aborted 는 판이 끝난 상태",
+    "round_state_max_age_s": 120.0,
+    "round_state_max_age_basis": "configs/vision.json run_state_trust.max_age_s 와 같은 기준(1판 실측 36.8s 대비 여유). 이보다 오래된 진행 단계는 실행기가 멈춘 것으로 본다"
+  }
+}

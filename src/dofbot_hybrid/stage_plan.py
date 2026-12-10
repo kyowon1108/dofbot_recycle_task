@@ -71,7 +71,8 @@ from .plan_types import (
     move_ms,
 )
 from .safety import Obstacle, check_segment
-from .stage_select import object_obstacle
+from .grasp_policies import OverhaulConfig
+from .stage_select import object_obstacle, object_obstacles
 from .vision_bridge import DetectedObject
 
 __all__ = [
@@ -141,7 +142,7 @@ def plan_pick(
     mat = target.material
     if mat not in settings.materials:
         raise PlanError(f"재질 설정 없음: {mat}")
-    others = tuple(object_obstacle(o, settings) for o in scene if o.track_id != target.track_id)
+    others = tuple(ob for o in scene if o.track_id != target.track_id for ob in object_obstacles(o, settings))
     target_obs = object_obstacle(target, settings)
 
     tried: List[Tuple[str, PlanError]] = []
@@ -162,14 +163,14 @@ def plan_pick(
                 select_strategy_fn=select_grasp_strategy,
             )
         except RepositionRequired as rep:
-            if shallow_pack_fallback is not None:
+            if shallow_pack_fallback is not None and _return_shallow_top():
                 return shallow_pack_fallback
             if not tried:
                 raise
             why = f"{rep.spec.reason} (직접 파지 계획 실패 — {_tried_text(tried)})"
             raise RepositionRequired(replace(rep.spec, reason=why), cup_obs=rep.cup_obs) from rep
         except PlanError as sel_err:
-            if shallow_pack_fallback is not None:
+            if shallow_pack_fallback is not None and _return_shallow_top():
                 return shallow_pack_fallback
             if not tried:
                 raise
@@ -194,11 +195,16 @@ def plan_pick(
         if tried:
             plan = replace(plan, plan_note=f"전략 폴백: {_tried_text(tried)} → {spec.grasp_primitive}")
         return plan
-    if shallow_pack_fallback is not None:
+    if shallow_pack_fallback is not None and _return_shallow_top():
         return shallow_pack_fallback
     if len(tried) == 1:
         raise tried[0][1]
     raise PlanError(_tried_text(tried))
+
+
+def _return_shallow_top() -> bool:
+    """얕은 상단 파지(물림 < 1.2cm) 계획을 대안이 없을 때 반환할지. 기본 False(R Attempt 13 tip 11.42cm 빈손 재발 방지)."""
+    return bool(OverhaulConfig.section("paper_pack").get("return_shallow_top", False))
 
 
 def _tried_text(tried: Sequence[Tuple[str, PlanError]]) -> str:
