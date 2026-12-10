@@ -133,8 +133,24 @@ class OrchestratorSettings:
     latent_vlm_escalation: Mapping[str, Any] = field(default_factory=dict)
 
 
-def load_orchestrator_settings(profile: str = "conservative") -> OrchestratorSettings:
-    """`orchestrator.json` + `arm_limits.json` + `sheets_5cm.json` + `task_spec.json` + `vision.json`."""
+def task_n_objects(task: Mapping[str, Any], n_objects: Optional[int] = None) -> int:
+    """판의 물체 수. 지정이 없으면 `task_spec.json`의 `default_n_objects`(small set 3개)."""
+    n = int(task["default_n_objects"]) if n_objects is None else int(n_objects)
+    if n < 1:
+        raise ValueError(f"물체 수는 1 이상이어야 합니다: {n}")
+    return n
+
+
+def round_time_limit_s(task: Mapping[str, Any], n_objects: Optional[int] = None) -> float:
+    """판 시간 한도 = 물체당 시간(`time_limit_per_object_s`, 공지상 60s) × 물체 수."""
+    return float(task["time_limit_per_object_s"]) * task_n_objects(task, n_objects)
+
+
+def load_orchestrator_settings(profile: str = "conservative", n_objects: Optional[int] = None) -> OrchestratorSettings:
+    """`orchestrator.json` + `arm_limits.json` + `sheets_5cm.json` + `task_spec.json` + `vision.json`.
+
+    `n_objects`가 판 시간 한도(물체 수 × 60s)와 기본 성공 목표 수(`max_picks`)를 정한다. None이면 small set 3개.
+    """
     orch = load_json_config("orchestrator.json")
     regrasp = dict(orch.get("regrasp") or {})
     arm = get_arm_profile(profile)
@@ -166,9 +182,9 @@ def load_orchestrator_settings(profile: str = "conservative") -> OrchestratorSet
         materials=dict(orch["materials"]),
         sheet_centers_cm={m: (float(b["center_cm"][0]), float(b["center_cm"][1])) for m, b in bins.items()},
         sheet_half_cm={m: (float(b["size_cm"][0]) / 2.0, float(b["size_cm"][1]) / 2.0) for m, b in bins.items()},
-        time_limit_s=float(task["time_limit_s"]),
+        time_limit_s=round_time_limit_s(task, n_objects),
         vlm_conf_threshold=float(vision["vlm_yolo_conf_threshold"]),
-        max_picks=len(task["materials"]),
+        max_picks=task_n_objects(task, n_objects),
         j2_gravity_droop_deg=float(orch["j2_gravity_droop_deg"]),
         gravity_droop_j234_deg=tuple(
             float(v) for v in orch.get("gravity_droop_j234_deg", (orch["j2_gravity_droop_deg"], -0.64, -0.66))

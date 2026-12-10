@@ -1,7 +1,9 @@
 {
   "_source": "study/DofBot_분리수거_Task.pdf + dofbot-team/members/LKW/LKW_과제_원본.md (2026-12-05 공지 포함) + 2026-12-07 5cm 색종이 실측",
   "task_name": "dofbot_recycling_small_3",
-  "time_limit_s": 180.0,
+  "time_limit_per_object_s": 60.0,
+  "default_n_objects": 3,
+  "time_limit_basis": "2026-12-02 외부 LLM 공지: 타스크 종료 시간은 object당 1분(3개면 3분). 판 시간 한도 = time_limit_per_object_s × 물체 수. 물체 수는 run_real_round.py --n-objects(기본 default_n_objects = small set 3개, 6개 set은 --n-objects 6 → 360s)",
   "human_intervention_allowed": false,
   "workspace_arc": {
     "center_cm": [0.0, 4.8],

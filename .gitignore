@@ -15,6 +15,7 @@ models/
 *.onnx
 *.npz
 *.pkl
+*.tar
 *.tar.gz
 *.zip
 *.jpg

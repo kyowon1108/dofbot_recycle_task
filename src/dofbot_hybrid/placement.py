@@ -17,9 +17,10 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .config import get_arm_profile, load_arm_limits, load_sheets_5cm
+from .config import get_arm_profile, load_arm_limits, load_sheets_5cm, load_task_spec
 from .drop_orientation import (
     DropOrientationChoice,
+    DropOrientationConfig,
     DropOrientationOptimizer,
     HeldObjectFootprint,
     sheet_yaw_from_config,
@@ -48,11 +49,15 @@ OCCUPIED_SHEET_RADIUS_CM: float = 4.5  # 같은 재질 물체가 색종이 중�
 ADJACENT_DROP_RADII_CM: Tuple[float, ...] = (6.8, 7.8, 8.6)  # 색종이 점유 시 인접 다중 놓기 반경 후보(cm)
 ADJACENT_DROP_MIN_CLEAR_CM: float = 3.0  # 인접 놓기 시 이웃 장애물 외곽과의 최소 여유 거리(cm)
 ADJACENT_MAX_PER_RADIUS: int = 3  # 인접 다중 놓기 각 반경별 상위 후보 탐색 개수
-WORKSPACE_ARC_CENTER_Y_CM: float = 4.8  # 작업 가능 반경 호 중심 Y 좌표(cm)
+DROP_CENTER_COMPENSATE_MIN_CM: float = 1.5  # Step C 지시서 C.1의 편심 보정 시작점
+WORKSPACE_MIN_DROP_RADIUS_CM: float = 9.5  # 기존 인접 놓기·운반 작업 반경 하한
+WORKSPACE_MIN_DROP_Y_CM: float = 6.0  # 기존 인접 놓기의 전방 작업 하한
 PLACEMENT_CONSERVATIVE_MIN_J34_DEG: float = 1.2  # conservative 프로필 J3/J4 0° 경계 이탈(-0.3° 등) 방지 최소각(deg)
-WORKSPACE_ARC_RADIUS_CM: float = 23.5  # 작업 가능 반경 호 허용 반경(cm)
 DEFAULT_EXTRA_CARRY_HEIGHT_CM: float = 18.0  # 운반 중 이웃 회피를 위한 최상위 추가 통로 높이(cm)
 DROP_ORIENTATION_MAX_J5_TRIES: int = 4  # 놓기 방위 최적화 시 지점마다 IK를 시도할 상위 J5 후보 수(탐색 시간 상한)
+
+_DropOption = Tuple[float, float, float, DropOrientationChoice | None]
+_DropCandidate = Tuple[str, Tuple[float, float], float, Tuple[float, ...], float, DropOrientationChoice | None]
 
 
 def gripper_open_deg(arm_cfg: Optional[Mapping[str, Any]] = None, *, profile: str = "conservative") -> float:
@@ -76,7 +81,7 @@ class DropPlan:
 
     ok: bool
     material: str
-    method: str  # "polar_j1" | "center_continuous_ik" | "none"
+    method: str  # polar_j1 | center_continuous_ik | adjacent_occupied_sheet | adjacent_collision_fallback | none
     reason: str
     target_xy_cm: Tuple[float, float]
     drop_z_cm: float
@@ -133,6 +138,9 @@ def plan_center_drop(
     """
     open_j6 = gripper_open_deg(profile=profile) if open_deg is None else float(open_deg)
     cfg = load_sheets_5cm()
+    arc_cfg = load_task_spec()["workspace_arc"]
+    arc_x, arc_y = (float(v) for v in arc_cfg["center_cm"])
+    arc_r = float(arc_cfg["radius_cm"])
     if sheet_centers_cm is not None:
         if material not in sheet_centers_cm:
             raise ValueError(f"알 수 없는 재질: {material}")
@@ -158,22 +166,52 @@ def plan_center_drop(
     optimizer: Optional[DropOrientationOptimizer] = None
     sheet_yaw = 0.0
     if held_footprint is not None:
-        optimizer = orientation_optimizer or DropOrientationOptimizer(profile)
+        optimizer = orientation_optimizer or DropOrientationOptimizer(profile, DropOrientationConfig(
+            min_clearance_cm=float(cfg["obstacle_margin_cm"]),
+            arc_center_cm=(arc_x, arc_y),
+            arc_radius_cm=arc_r,
+        ))
         sheet_yaw = sheet_yaw_from_config(material, cfg)
-    choice_by_j5: Dict[Tuple[float, float, float], DropOrientationChoice] = {}
+    compensate = held_footprint is not None and held_footprint.eccentric_cm >= DROP_CENTER_COMPENSATE_MIN_CM
+    reach_max = float(get_arm_profile(profile)["reach_max_cm"])
+    center_free = False
 
-    def _j5_options(px: float, py: float) -> List[float]:
+    def _in_workspace(px: float, py: float) -> bool:
+        return (
+            WORKSPACE_MIN_DROP_RADIUS_CM <= math.hypot(px, py) <= reach_max
+            and math.hypot(px - arc_x, py - arc_y) <= arc_r
+            and py >= WORKSPACE_MIN_DROP_Y_CM
+        )
+
+    def _drop_options(
+        px: float, py: float, *, compensated: bool = False, strict: bool = False, adjacent: bool = False,
+    ) -> List[_DropOption]:
+        nonlocal center_free
         if optimizer is None or held_footprint is None:
-            return [j5_deg]
-        ranked = optimizer.rank(held_footprint, (px, py), neighbors=neighbors, sheet_yaw_deg=sheet_yaw)
+            return [(px, py, j5_deg, None)]
+        ranked = optimizer.rank(
+            held_footprint, (px, py), neighbors=neighbors, sheet_yaw_deg=sheet_yaw,
+            center_compensate=compensated,
+        )
+        options: List[_DropOption] = []
+        has_margin = any(optimizer.acceptable(c) for c in ranked)
         for c in ranked:
-            choice_by_j5[(round(px, 2), round(py, 2), round(c.j5_real_deg, 2))] = c
-        good = [c for c in ranked if optimizer.acceptable(c)]
-        if not good:
-            good = [c for c in ranked if c.collision_free]
-        if not good:
-            return []
-        return [c.j5_real_deg for c in good[:DROP_ORIENTATION_MAX_J5_TRIES]]
+            if not c.collision_free:
+                continue
+            xy = held_footprint.drop_xy_for_object_center((px, py), c.j5_real_deg) if compensated else (px, py)
+            if xy is None or ((compensated or strict) and not _in_workspace(*xy)):
+                continue
+            if adjacent and not _adjacent_clear(*xy):
+                continue
+            if not adjacent and not strict:
+                center_free = True
+            if (has_margin or compensated or strict) and not optimizer.acceptable(c):
+                continue
+            tx, ty = xy
+            options.append((tx, ty, c.j5_real_deg, c))
+            if len(options) >= DROP_ORIENTATION_MAX_J5_TRIES:
+                break
+        return options
 
     def _drop_floor_ok(q_closed: Sequence[float]) -> bool:
         """닫힌 놓기 자세와 연 직후(open_j6) 자세 모두 서보 처짐 여유(`DROP_MIN_PAD_LOW_CM`) 이상인지 확인한다."""
@@ -183,6 +221,12 @@ def plan_center_drop(
             if p_low < DROP_MIN_PAD_LOW_CM:
                 return False
         return True
+
+    def _adjacent_clear(px: float, py: float) -> bool:
+        return all(
+            math.hypot(px - obs.x_cm, py - obs.y_cm) >= obs.radius_cm + ADJACENT_DROP_MIN_CLEAR_CM
+            for obs in neighbors
+        )
 
     offset = float(cfg.get("center_margin_cm", 0.5))
     xy_candidates = [
@@ -196,8 +240,7 @@ def plan_center_drop(
     grasp_r = math.hypot(grasp_x_cm, grasp_y_cm)
     target_r = math.hypot(cx, cy)
 
-    # 후보 놓기 자세 목록 구성: (method, xy, z_try, drop_servo, drop_j5_real)
-    drop_candidates: List[Tuple[str, Tuple[float, float], float, Tuple[float, ...], float]] = []
+    drop_candidates: List[_DropCandidate] = []
     orientation_notes: List[str] = []
 
     # 같은 재질 물체가 이미 색종이 중심에 놓여 있으면 중심 후보 대신 인접 안전 구역(다중 놓기)을 우선 탐색
@@ -209,87 +252,114 @@ def plan_center_drop(
     tilts = [float(t) for t in sorted(range(0, 85, 2), key=lambda t: abs(t - grasp_tilt))]
     min_j34 = PLACEMENT_CONSERVATIVE_MIN_J34_DEG if profile == "conservative" else 0.0
 
+    def _solve_drop(
+        option: _DropOption, z_try: float, method: str, *, strict_obb: bool = False, adjacent: bool = False,
+    ) -> _DropCandidate | None:
+        px, py, j5_try, choice = option
+        sol = solve_continuous_pitch(
+            px, py, z_try, profile=profile, preferred_mode="auto", j5_deg=j5_try,
+            gripper_deg=j6_deg, pitch_candidates=tilts, min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
+            min_servo_j34_deg=min_j34, preferred_tilt_deg=grasp_tilt, also_check_open_deg=open_j6,
+        )
+        if sol is None or not _drop_floor_ok(sol.servo_deg):
+            return None
+        if strict_obb and optimizer is not None and held_footprint is not None and choice is not None:
+            actual = (sol.tip_cm[0] - TIP_CORR_CM[0], sol.tip_cm[1] - TIP_CORR_CM[1])
+            actual_choice = optimizer.evaluate(
+                held_footprint, actual, j5_try, neighbors=neighbors, sheet_yaw_deg=sheet_yaw,
+                tags=choice.tags,
+            )
+            if not _in_workspace(*actual) or not optimizer.acceptable(actual_choice):
+                return None
+            if adjacent and not _adjacent_clear(*actual):
+                return None
+            choice = actual_choice
+        return method, (px, py), z_try, sol.servo_deg, j5_try, choice
+
     if not occupied_same_mat:
-        if abs(grasp_r - target_r) <= POLAR_RADIUS_MATCH_TOL_CM:
+        if not compensate and abs(grasp_r - target_r) <= POLAR_RADIUS_MATCH_TOL_CM:
             polar_q = _polar_j1_candidate(grasp_servo_deg, cx, cy, drop_z_cm, offset)
             polar_ok = polar_q is not None and _drop_floor_ok(polar_q)
+            pc: DropOrientationChoice | None = None
             if polar_ok and optimizer is not None and held_footprint is not None:
                 # J1만 돌리면 J5 실제각은 그대로 → 물체가 J1 회전만큼 같이 돈다. 놓인 OBB가 나쁘면 건너뛴다.
                 pc = optimizer.evaluate(held_footprint, (cx, cy), j5_deg, neighbors=neighbors, sheet_yaw_deg=sheet_yaw)
-                choice_by_j5[(round(cx, 2), round(cy, 2), round(j5_deg, 2))] = pc
                 if not optimizer.acceptable(pc):
                     polar_ok = False
                     orientation_notes.append(
                         f"polar_j1 건너뜀: 여유 {pc.clearance_cm:.2f}cm, 경계 이탈 {pc.outside_cm:.2f}cm"
                     )
             if polar_ok and polar_q is not None:
-                drop_candidates.append(("polar_j1", (cx, cy), drop_z_cm, polar_q, j5_deg))
+                drop_candidates.append(("polar_j1", (cx, cy), drop_z_cm, polar_q, j5_deg, pc))
 
-        for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
-            z_try = round(drop_z_cm + dz_drop, 2)
-            found = False
-            for px, py in xy_candidates:
-                for j5_try in _j5_options(px, py):
-                    sol = solve_continuous_pitch(
-                        px,
-                        py,
-                        z_try,
-                        profile=profile,
-                        preferred_mode="auto",
-                        j5_deg=j5_try,
-                        gripper_deg=j6_deg,
-                        pitch_candidates=tilts,
-                        min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
-                        min_servo_j34_deg=min_j34,
-                        preferred_tilt_deg=grasp_tilt,
-                        also_check_open_deg=open_j6,
-                    )
-                    if sol is not None and _drop_floor_ok(sol.servo_deg):
-                        drop_candidates.append(("center_continuous_ik", (px, py), z_try, sol.servo_deg, j5_try))
-                        found = True
+        for compensated in ((True, False) if compensate else (False,)):
+            options = [_drop_options(px, py, compensated=compensated) for px, py in xy_candidates]
+            for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
+                z_try = round(drop_z_cm + dz_drop, 2)
+                found = False
+                for point_options in options:
+                    for option in point_options:
+                        candidate = _solve_drop(option, z_try, "center_continuous_ik", strict_obb=compensated)
+                        if candidate is not None:
+                            drop_candidates.append(candidate)
+                            found = True
+                            if not compensated:
+                                break
+                    if found:
                         break
-                if found:
-                    break
-    else:
-        prof = get_arm_profile(profile)
-        reach_max = float(prof["reach_max_cm"])
-        adj_pts_selected: List[Tuple[float, float]] = []
+    center_blocked = held_footprint is not None and not occupied_same_mat and not center_free
+    if center_blocked:
+        # 중심 주변이 막히면 가장자리 여유를 뺀 색종이 내부부터 탐색한다. OBB는 줄이지 않는다.
+        size = cfg["bins"].get(material, {}).get("size_cm")
+        if size is not None:
+            hx, hy = (max(0.0, float(v) / 2.0 - float(cfg["edge_margin_cm"])) for v in size)
+            a = math.radians(sheet_yaw)
+            cos_a, sin_a = math.cos(a), math.sin(a)
+            # 0.5cm 중심 탐색 이후에는 가장자리 안쪽과 그 중간을 중심에 가까운 순서로 본다.
+            offsets = (
+                (i * hx / 2, j * hy / 2)
+                for i in range(-2, 3) for j in range(-2, 3) if i or j
+            )
+            for dx, dy in sorted(offsets, key=lambda xy: math.hypot(*xy)):
+                px, py = cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a
+                for option in _drop_options(px, py, compensated=compensate, strict=True):
+                    for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
+                        candidate = _solve_drop(
+                            option, round(drop_z_cm + dz_drop, 2), "center_continuous_ik", strict_obb=True,
+                        )
+                        if candidate is not None:
+                            drop_candidates.append(candidate)
+    if occupied_same_mat or center_blocked:
+        method = "adjacent_occupied_sheet" if occupied_same_mat else "adjacent_collision_fallback"
+        adjacent_options: List[List[_DropOption]] = []
         for r_adj in ADJACENT_DROP_RADII_CM:
-            per_r: List[Tuple[float, float, float]] = []
+            picked = 0
             for deg in range(0, 360, 30):
                 rad = math.radians(deg)
-                px = cx + r_adj * math.cos(rad)
-                py = cy + r_adj * math.sin(rad)
-                base_r = math.hypot(px, py)
-                arc_r = math.hypot(px, py - WORKSPACE_ARC_CENTER_Y_CM)
-                if not (9.5 <= base_r <= reach_max and arc_r <= WORKSPACE_ARC_RADIUS_CM and py >= 6.0):
+                px = round(cx + r_adj * math.cos(rad), 2)
+                py = round(cy + r_adj * math.sin(rad), 2)
+                if not _in_workspace(px, py) or not _adjacent_clear(px, py):
                     continue
-                if any(math.hypot(px - obs.x_cm, py - obs.y_cm) < (obs.radius_cm + ADJACENT_DROP_MIN_CLEAR_CM) for obs in neighbors):
-                    continue
-                per_r.append((math.hypot(px - cx, py - cy), round(px, 2), round(py, 2)))
-            per_r.sort(key=lambda t: t[0])
-            adj_pts_selected.extend((px, py) for _, px, py in per_r[:ADJACENT_MAX_PER_RADIUS])
+                options = _drop_options(px, py, compensated=compensate, strict=center_blocked, adjacent=True)
+                if compensate:
+                    options += _drop_options(px, py, strict=center_blocked, adjacent=True)
+                # OBB가 막힌 방향은 반경별 상한에서 빼고 다음 방향을 본다.
+                if options:
+                    adjacent_options.append(options)
+                    picked += 1
+                    if picked == ADJACENT_MAX_PER_RADIUS:
+                        break
         for dz_drop in DROP_Z_RAISE_CANDIDATES_CM:
             z_try = round(drop_z_cm + dz_drop, 2)
-            for px, py in adj_pts_selected:
-                for j5_try in _j5_options(px, py):
-                    sol = solve_continuous_pitch(
-                        px,
-                        py,
-                        z_try,
-                        profile=profile,
-                        preferred_mode="auto",
-                        j5_deg=j5_try,
-                        gripper_deg=j6_deg,
-                        pitch_candidates=tilts,
-                        min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
-                        min_servo_j34_deg=min_j34,
-                        preferred_tilt_deg=grasp_tilt,
-                        also_check_open_deg=open_j6,
-                    )
-                    if sol is not None and _drop_floor_ok(sol.servo_deg):
-                        drop_candidates.append(("adjacent_occupied_sheet", (px, py), z_try, sol.servo_deg, j5_try))
-                        break
+            for point_options in adjacent_options:
+                for option in point_options:
+                    choice = option[3]
+                    strict = center_blocked or (choice is not None and "center_compensate" in choice.tags)
+                    candidate = _solve_drop(option, z_try, method, strict_obb=strict, adjacent=True)
+                    if candidate is not None:
+                        drop_candidates.append(candidate)
+                        if not strict:
+                            break
 
     if not drop_candidates:
         return DropPlan(False, material, "none", "놓기 IK 해 없음", (cx, cy), drop_z_cm, 0.0, (), open_j6)
@@ -298,9 +368,9 @@ def plan_center_drop(
     if DEFAULT_EXTRA_CARRY_HEIGHT_CM not in carry_heights:
         carry_heights.append(DEFAULT_EXTRA_CARRY_HEIGHT_CM)
     last_err = "운반 경로 안전 검사 실패"
-    prof_reach_max = float(get_arm_profile(profile)["reach_max_cm"])
+    prof_reach_max = reach_max
 
-    for method, (tx, ty), z_try, drop_q, drop_j5 in drop_candidates:
+    for method, (tx, ty), z_try, drop_q, drop_j5, chosen in drop_candidates:
         for ch in carry_heights:
             if ch <= z_try + 2.0:
                 continue
@@ -371,7 +441,6 @@ def plan_center_drop(
                     break
             if ok:
                 orient: Optional[Dict[str, Any]] = None
-                chosen = choice_by_j5.get((round(tx, 2), round(ty, 2), round(drop_j5, 2)))
                 if chosen is not None:
                     orient = chosen.as_dict()
                     orient["grasp_j5_real_deg"] = round(j5_deg, 2)

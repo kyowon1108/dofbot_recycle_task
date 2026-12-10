@@ -32,7 +32,7 @@ for _k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"
 urllib.request.install_opener(build_opener(ProxyHandler({})))
 
 from dofbot_hybrid.collector import EpisodeRecorder
-from dofbot_hybrid.config import PACKAGE_ROOT, load_json_config
+from dofbot_hybrid.config import PACKAGE_ROOT, load_json_config, load_task_spec
 from dofbot_hybrid.depth_height import (
     correct_box_sidewall_geometry,
     estimate_moge2_scene_details,
@@ -42,7 +42,9 @@ from dofbot_hybrid.depth_height import (
 from dofbot_hybrid.grasp_strategy import load_external_strategies
 from dofbot_hybrid.hw_client import HardwareClient
 from dofbot_hybrid.perception import DetectorFactory, PROPOSAL_BACKENDS, SceneDetector
+from dofbot_hybrid.perception.active_peek import ActivePeekController
 from dofbot_hybrid.perception.camera_checkpoint import DetectorDriftSession, ReadArm
+from dofbot_hybrid.perception.detectors import HybridDetectionBatch
 from dofbot_hybrid.latent_classifier import (
     LATENT_MODES,
     build_latent_classifier,
@@ -63,6 +65,7 @@ from dofbot_hybrid.live_detector import (
     analyze_cup_observation,
 )
 from dofbot_hybrid.object_card import VLM_POLICIES, build_vlm_classifier, load_object_card_config
+from dofbot_hybrid.orch_settings import task_n_objects
 from dofbot_hybrid.orchestrator import (
     OracleOrchestrator,
     OrchestratorSettings,
@@ -72,11 +75,13 @@ from dofbot_hybrid.orchestrator import (
     move_ms,
     object_obstacle,
 )
-from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier
+from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier, TwoStageMaterialClassifier, make_two_panel_crop
 from dofbot_hybrid.safety import check_segment, is_spot_visible
-from dofbot_hybrid.stage_select import VLM_OTHER_POLICIES
-from dofbot_hybrid.vision_bridge import DetectedObject, VisionBridge
-from dofbot_hybrid.vlm_ood_router import CascadeInputs, VisualInputs
+from dofbot_hybrid.stage_select import (
+    RoundVLMInputs, VLMCacheKey, VLM_OTHER_POLICIES, invalidate_vlm_cache, prune_vlm_cache,
+)
+from dofbot_hybrid.vision_bridge import DetectedObject, VLMResult, VisionBridge
+from dofbot_hybrid.vlm_ood_router import VisualInputs
 
 LIVE_RUN_STATE_PATH = PACKAGE_ROOT / "experiments" / "live_run_state.json"
 
@@ -409,7 +414,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Dofbot_LKW 실기 1판 Oracle 실행 + 10Hz 녹화")
     ap.add_argument("--approved", action="store_true", help="사용자 실기 실행 승인 확인 플래그")
     ap.add_argument("--profile", default="conservative", choices=("conservative", "extended_verified"))
-    ap.add_argument("--max-picks", type=int, default=3)
+    ap.add_argument("--n-objects", type=int, default=None,
+                    help="판에 놓인 물체 수. 시간 한도 = 물체 수 × 60s(task_spec time_limit_per_object_s), "
+                         "--max-picks 기본값도 이 수. 미지정 시 task_spec default_n_objects(3개, 180s). 6개 set은 --n-objects 6")
+    ap.add_argument("--max-picks", type=int, default=None,
+                    help="성공 목표 수. 미지정 시 --n-objects 값(기본 3)")
     ap.add_argument("--materials", default=None, help="집기 대상 재질 목록 쉼표 구분(미지정 시 paper,vinyl,plastic 전체)")
     ap.add_argument("--test2", action="store_true",
                     help="Test 2 모드: YOLO other·저신뢰(vision.json vlm_yolo_conf_threshold 미만) 물체는 반드시 로컬 VLM"
@@ -444,6 +453,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="잠재 재질·자세 분류기 연결. off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙 적용. "
              "미지정 시 configs/vision.json latent.mode(기본 shadow). 모델 없음·로드 실패면 경고 후 분류기 없이 진행",
     )
+    ap.add_argument("--respect-vision-latent", action="store_true",
+                    help="open_world/hybrid에서도 설정의 latent.mode를 자동 승격 없이 사용")
+    ap.add_argument("--enable-active-peek", action="store_true",
+                    help="생성형 Qwen 재판정에 안전 검사된 손목 카메라 확인 사용(기본 꺼짐)")
     ap.add_argument(
         "--vlm-other-policy", choices=VLM_OTHER_POLICIES, default="allow",
         help="YOLO other 물체 VLM 상정 정책: allow=VLM에 물어 분류 시 포함, skip=VLM에 묻지 않고 안전 제외",
@@ -473,11 +486,20 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         args.object_card = load_object_card_config().cli_default_policy
     elif args.object_card is not None and args.object_card not in VLM_POLICIES:
         ap.error(f"--object-card 정책은 {list(VLM_POLICIES)} 중 하나여야 합니다: {args.object_card!r}")
+    try:
+        args.n_objects = task_n_objects(load_task_spec(), args.n_objects)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.max_picks is None:
+        args.max_picks = args.n_objects
+    elif args.max_picks < 1:
+        ap.error(f"--max-picks는 1 이상이어야 합니다: {args.max_picks}")
     if args.test2_policy is not None and not args.test2:
         ap.error("--test2-policy는 --test2와 함께 써야 합니다")
     if args.test2 and args.test2_policy is None:
         args.test2_policy = TEST2_POLICIES[0]
     vision_cfg = load_json_config("vision.json")
+    args.latent_explicit = args.latent is not None
     args.latent = resolve_latent_mode(vision_cfg, args.latent)
     if args.latent not in LATENT_MODES:
         ap.error(f"configs/vision.json latent.mode는 {list(LATENT_MODES)} 중 하나여야 합니다: {args.latent!r}")
@@ -486,6 +508,13 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     except ValueError as exc:
         ap.error(str(exc))
     return args
+
+
+def _effective_latent_mode(args: argparse.Namespace) -> str:
+    if (args.proposal_backend in ("open_world", "hybrid") and args.latent == "shadow"
+            and not args.latent_explicit and not args.respect_vision_latent):
+        return "assist"
+    return args.latent
 
 
 def _build_latent(mode: str) -> Tuple[Any, Dict[str, Any]]:
@@ -557,6 +586,8 @@ class LiveVisionSession:
         self.latent_shadow_log: List[Dict[str, Any]] = []
         self.vision_calls = 0
         self._deadline: Optional[float] = None
+        self.peek_wrist: Callable[[DetectedObject], np.ndarray | None] | None = None
+        self.vlm_cache: dict[VLMCacheKey, VLMResult] = {}
 
     def invalidate_caches(self) -> None:
         self.stationary_cache.invalidate()
@@ -787,6 +818,8 @@ class LiveVisionSession:
         self._record_latent_shadow(batch)
         self.latest_depth.clear()
         objs_out = self._apply_depth_fusion(frame, batch)
+        if self.vlm_cache:
+            prune_vlm_cache(self.vlm_cache, objs_out, batch.crops_bgr)
         self._write_state(
             {
                 "phase": "detect",
@@ -809,23 +842,35 @@ class LiveVisionSession:
         )
         return objs_out
 
-    def crop_for(self, obj: DetectedObject):
-        return self.latest_batch.crops_bgr.get(obj.track_id) if self.latest_batch is not None else None
+    def crop_for(self, obj: DetectedObject) -> np.ndarray | None:
+        context = self.vlm_context_for(obj)
+        if context is None:
+            return None
+        visual = context.visual
+        return make_two_panel_crop(np.asarray(visual.crop_bgr), visual.mask_in_crop)
 
-    def vlm_context_for(self, obj: DetectedObject) -> CascadeInputs | None:
+    def vlm_context_for(self, obj: DetectedObject) -> RoundVLMInputs | None:
         batch = self.latest_batch
-        if batch is None or (crop := self.crop_for(obj)) is None:
+        if batch is None or (crop := batch.crops_bgr.get(obj.track_id)) is None or not crop.size:
             return None
         box = batch.boxes_px.get(obj.track_id)
         polygon = batch.masks_px.get(obj.track_id)
         mask = None
-        if box is not None and polygon is not None and len(polygon) >= 3:
+        if box is not None and polygon is not None and len(polygon) >= 3 and np.isfinite(polygon).all():
             mask = np.zeros(crop.shape[:2], np.uint8)
             poly = np.rint(np.asarray(polygon) - np.asarray(box[:2])).astype(np.int32)
             cv2.fillPoly(mask, [poly], 1)
         raw_material, raw_conf = batch.raw_material_evidence.get(obj.track_id, (obj.material, obj.confidence))
-        visual = VisualInputs(crop, self.latest_frame, box, mask, (obj.width_cm, obj.length_cm, obj.height_cm))
-        return CascadeInputs(visual, raw_material, raw_conf, batch.latent_results.get(obj.track_id))
+        dims = (obj.width_cm, obj.length_cm, obj.height_cm)
+        valid_dims = all(math.isfinite(v) and v > 0 for v in dims)
+        hint = f"{dims[0]:.1f}x{dims[1]:.1f}x{dims[2]:.1f}cm, " if valid_dims else ""
+        hint += f"posture={obj.posture}"
+        visual = VisualInputs(crop, self.latest_frame, box, mask, dims if valid_dims else None)
+        peek = self.peek_wrist
+        return RoundVLMInputs(visual, raw_material, raw_conf, batch.latent_results.get(obj.track_id),
+                              hint=hint, wrist_view=(lambda: peek(obj)) if peek is not None else None,
+                              latent_demoted=isinstance(batch, HybridDetectionBatch)
+                              and obj.track_id in batch.latent_demoted_ids)
 
     def footprint_for(self, obj: DetectedObject):
         return self.latest_batch.footprints_cm.get(obj.track_id) if self.latest_batch is not None else None
@@ -962,6 +1007,54 @@ def _build_bridge(args: argparse.Namespace, qwen_judge: Any = None) -> VisionBri
     return bridge
 
 
+def _connect_peek(orch: OracleOrchestrator, session: LiveVisionSession, camera: HardwareClient) -> None:
+    settings = orch.settings
+    controller = ActivePeekController(orch.arm, lambda: camera.get_frame_jpeg(settings.camera_wrist))
+    logger = logging.getLogger("dofbot_hybrid.run_real_round")
+
+    def peek(obj: DetectedObject) -> np.ndarray | None:
+        if session.latest_batch is None or session._deadline is None or orch.stop_event.is_set():
+            return None
+        obstacles = tuple(object_obstacle(o, settings) for o in session.latest_batch.objects)
+
+        def approve(start: Sequence[float], goal: Sequence[float]) -> int | None:
+            if orch.stop_event.is_set() or not check_segment(start, goal, obstacles, profile=settings.profile).ok:
+                return None
+            return move_ms(start, goal, settings)
+
+        # 이동·복귀·두 프레임 요청에 쓸 여유가 없으면 기존 탑뷰 판정을 사용한다.
+        guard_s = max(8.0, orch.endgame_min_remaining_s or 0.0)
+        if session._deadline - time.monotonic() < guard_s:
+            return None
+        try:
+            view = controller.capture(obj, approve_segment=approve, high_obstacle=obj.height_cm > 5.5)
+            if view is None:
+                logger.info("손목 확인 탑뷰 폴백 track_id=%d", obj.track_id)
+            return view
+        except Exception as exc:  # 하드웨어 경계에서 시작 자세가 확실하지 않으면 다음 집기를 금지한다.
+            orch.stop_event.set()
+            logger.warning("손목 확인 이동 중단 track_id=%d reason=%s", obj.track_id, exc)
+            raise
+
+    session.peek_wrist = peek
+
+
+def _attach_pick_cache_invalidation(orch: OracleOrchestrator, cache: dict[VLMCacheKey, VLMResult]) -> None:
+    execute = orch.execute
+
+    @functools.wraps(execute)
+    def wrapped(plan: PickPlan, start: Sequence[float], round_deadline: float | None = None):
+        try:
+            return execute(plan, start, round_deadline=round_deadline)
+        finally:
+            # 실패·재배치·성공 모두 원래 자리와 목적지의 정체성이 바뀔 수 있다.
+            invalidate_vlm_cache(cache, plan.target)
+            invalidate_vlm_cache(cache, tuple(plan.grasp_tip_cm[:2]))
+            invalidate_vlm_cache(cache, plan.drop.target_xy_cm)
+
+    orch.execute = wrapped
+
+
 def main() -> int:
     args = _parse_args()
     _configure_logging()
@@ -969,7 +1062,9 @@ def main() -> int:
     if not args.approved:
         raise SystemExit("오류: 실기 팔 구동을 위해서는 --approved 플래그가 필요합니다.")
 
-    st = load_orchestrator_settings(profile=args.profile)
+    st = load_orchestrator_settings(profile=args.profile, n_objects=args.n_objects)
+    print(json.dumps({"n_objects": args.n_objects, "time_limit_s": st.time_limit_s, "max_picks": args.max_picks},
+                     ensure_ascii=False), flush=True)
 
     qwen_judge = None
     if args.enable_qwen_filter:
@@ -979,7 +1074,7 @@ def main() -> int:
             qwen_judge = get_state_judge(DEFAULT_MODEL_DIR)
             qwen_judge.load()
 
-    uses_vlm = args.object_card is not None or args.test2 or args.proposal_backend in ("open_world", "hybrid")
+    uses_vlm = args.enable_active_peek or args.object_card is not None or args.test2 or args.proposal_backend in ("open_world", "hybrid")
     bridge = _build_bridge(args, qwen_judge)
     if uses_vlm:
         # 팔을 움직이기 전에 Qwen 콜드 로드(약 3.6s)와 가중치·MPS 오류를 드러낸다.
@@ -1001,12 +1096,13 @@ def main() -> int:
         return _judge_cb
 
     # 잠재 분류기 및 장면 검출기: 팔을 움직이기 전에 로드·예열한다.
-    latent_explicit = any(arg == "--latent" or arg.startswith("--latent=") for arg in sys.argv[1:])
-    effective_latent_mode = "assist" if (args.proposal_backend in ("open_world", "hybrid") and args.latent == "shadow" and not latent_explicit) else args.latent
+    effective_latent_mode = _effective_latent_mode(args)
     latent_clf, latent_info = _build_latent(effective_latent_mode)
     latent_info["configured_latent_mode"] = args.latent
     latent_info["effective_latent_mode"] = effective_latent_mode
     latent_info["latent_connected"] = latent_clf is not None and effective_latent_mode != "off"
+    if effective_latent_mode != args.latent:
+        latent_info["latent_mode_warning"] = "hybrid/open_world 기본 동작으로 shadow → assist 승격. --respect-vision-latent로 설정 유지 가능"
     print(json.dumps(latent_info, ensure_ascii=False), flush=True)
     t_det = time.perf_counter()
     detector = DetectorFactory.create(
@@ -1128,9 +1224,15 @@ def main() -> int:
             orch.vlm_other_policy = str(args.vlm_other_policy)
             orch.strategy_overrides = strategy_overrides
             orch.success_fn = vision_session.after_pick_check
-            # 이 판 동안 VLM 답을 (YOLO 재질, 격자 위치) 키로 기억한다(`stage_select.select_candidates`의 `vlm_cache`).
-            vlm_cache: Dict[Any, Any] = {}
-            orch.vlm_cache = vlm_cache  # type: ignore[attr-defined]
+            orch.vlm_cache = vision_session.vlm_cache
+            _attach_pick_cache_invalidation(orch, vision_session.vlm_cache)
+            if args.enable_active_peek:
+                if isinstance(bridge.vlm_classifier, TwoStageMaterialClassifier):
+                    camera = HardwareClient(cam_base_url=args.cam_url, dry_run=False, timeout_s=0.8)
+                    _connect_peek(orch, vision_session, camera)
+                else:
+                    logging.getLogger("dofbot_hybrid.run_real_round").warning(
+                        "현재 VLM 정책은 손목 JSON 판정을 지원하지 않아 탑뷰를 유지합니다")
             raw_mats = getattr(args, "materials", None)
             if raw_mats:
                 allowed_mats = {m.strip().lower() for m in str(raw_mats).split(",") if m.strip()}

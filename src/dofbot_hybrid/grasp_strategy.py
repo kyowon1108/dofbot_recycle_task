@@ -43,6 +43,9 @@ RADIUS_MIN_CM: float = 10.0  # 로봇팔 파지 작업 최소 반경(cm)
 RADIUS_MAX_CM: float = 25.5  # 직접 파지 작업 최대 반경(cm, pull_into_workspace direct_max_radius_cm 일치)
 RIM_RADIUS_MAX_CM: float = 24.8  # 림 삽입/핀치 권장 최대 반경(cm, 파랑 색종이 23.4cm 포함)
 PAPER_COMPRESS_MARGIN_CM: float = 0.65  # 연질 구긴 종이(비상자) 열린 패드 압축 허용 여유(cm, 최대 ~6.47cm)
+PAPER_SMALL_WIDTH_CM: float = 3.5  # Step C C.2: 얇고 작은 종이 분류 폭
+PAPER_LOW_HEIGHT_CM: float = 2.5  # Step C C.2: 접힌 종이 분류 높이
+PAPER_SMALL_CLOSE_WIDTH_CM: float = 1.25  # Step C C.2: 닫기 폭 1.0~1.3cm 중 보수적 상한
 SOFT_PAPER_MAX_HEIGHT_CM: float = 5.0  # 강체 상자와 구별할 구긴 종이 높이 상한(cm)
 INVERTED_MAX_FLANGE_WIDTH_CM: float = 7.0  # 뒤집힌 컵의 바닥(z=0) 플랜지 최대 허용 폭(cm)
 INVERTED_UPPER_BODY_RATIO: float = 0.79  # 뒤집힌 컵 바닥 플랜지 대비 상단 원통(z≈3.8cm) 실효 지름 비율
@@ -79,6 +82,7 @@ class GraspTargetSpec:
     top_clear_xy_cm: Optional[Tuple[float, float]] = None
     top_clear_radius_cm: float = 0.0
     top_clear_min_z_cm: Optional[float] = None
+    allow_inward_pull: bool = False  # 외곽 종이 파지 실패 시 기존 끌어오기 계획에 위임할 수 있는지
 
 
 def _j5_limits(profile: str) -> Tuple[float, float]:
@@ -1159,8 +1163,8 @@ def select_grasp_strategy(
         cap_w = material_cfg.get("close_width_cap_cm") if material_cfg else None
         if cap_w is not None:
             close_w = min(close_w, float(cap_w))
-        if mat_l == "paper" and float(obj.height_cm) <= 2.4:
-            close_w = min(close_w, 2.4)
+        if mat_l == "paper" and (narrow < PAPER_SMALL_WIDTH_CM or float(obj.height_cm) < PAPER_LOW_HEIGHT_CM):
+            close_w = min(close_w, PAPER_SMALL_CLOSE_WIDTH_CM)
         yaw_deg = float(paper_local_pick[1]) if paper_local_pick is not None else float(getattr(obj, "grasp_yaw_deg", 0.0))
         tx, ty = (
             (float(paper_local_pick[0][0]), float(paper_local_pick[0][1]))
@@ -1234,6 +1238,7 @@ def select_grasp_strategy(
             reason=f"중앙 정렬 파지 (폭 {close_w:.1f}cm, {'strict_' if use_strict_j5 else ''}J5={j5s[0]:.0f}°{top_note})",
             n_aligned_j5=n_aligned,
             strict_j5=use_strict_j5,
+            allow_inward_pull=allow_reposition and mat_l == "paper",
             **top_kw,
         )
 

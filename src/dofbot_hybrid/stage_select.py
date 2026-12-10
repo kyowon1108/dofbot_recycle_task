@@ -15,7 +15,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from hashlib import blake2b
 from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Sequence, Set, Tuple
 
 import cv2
@@ -25,6 +26,8 @@ from .config import load_json_config
 from .vlm_ood_router import CascadeInputs, HybridOODCascadeRouter, VisualInputs
 from .depth_height import fuse_height_cm
 from .latent_fusion import latent_dispute_reason
+from .material_classifier import MaterialLabel, _parse_label
+from .qwen_material_classifier import TwoStageMaterialClassifier, _decode_json_material, make_wrist_two_panel_crop
 from .live_detector import (
     CUP_UPRIGHT_MIN_WIDTH_CM,
     CUP_UPRIGHT_STANDING_MAX_ASYM_CM,
@@ -48,8 +51,15 @@ from .vision_bridge import DetectedObject, VisionBridge, VLMResult
 VLM_OVERRIDE_POLICIES: Tuple[str, ...] = ("low_conf_only", "never")
 VLM_OTHER_POLICIES: Tuple[str, ...] = ("allow", "skip")
 
-# VLM 판정 기억 키 = (YOLO 재질, 격자 x, 격자 y). `round_runner._spot_key`와 같은 식이다.
-VLMCacheKey = Tuple[str, int, int]
+# 판정 캐시와 집기 시도 기억은 별개다. 캐시는 검출 재질 플립과 트랙 번호 재발급에 영향받지 않는다.
+VLMCacheKey = Tuple[int, int, bytes]
+
+
+@dataclass(frozen=True, slots=True)
+class RoundVLMInputs(CascadeInputs):
+    hint: str = ""
+    wrist_view: Callable[[], np.ndarray | None] | None = None
+    latent_demoted: bool = False
 
 
 def on_sheet(obj: DetectedObject, settings: OrchestratorSettings) -> Optional[str]:
@@ -108,17 +118,40 @@ def _footprint_overlaps_sheet(
     return None
 
 
-def _vlm_cache_key(obj: DetectedObject) -> VLMCacheKey:
-    """VLM 판정 기억 키. `round_runner._spot_key`와 같은 식(재질 + `SPATIAL_MEMORY_GRID_CM` 격자)이다.
+def _vlm_grid(x_cm: float, y_cm: float) -> tuple[int, int]:
+    return round(x_cm / SPATIAL_MEMORY_GRID_CM), round(y_cm / SPATIAL_MEMORY_GRID_CM)
 
-    `round_runner`가 이 모듈을 가져오므로 그쪽 함수를 import하면 순환 import가 된다. 그래서 같은 식을 여기 두고
-    `tests/test_stage_select.py`에서 두 키가 같은지 검사한다.
-    """
-    return (
-        str(obj.material),
-        round(float(obj.x_cm) / SPATIAL_MEMORY_GRID_CM),
-        round(float(obj.y_cm) / SPATIAL_MEMORY_GRID_CM),
-    )
+
+def _vlm_cache_key(obj: DetectedObject) -> tuple[str, int, int]:
+    """기존 집기 시도 키 호환용. 실제 판정 캐시는 이 키를 사용하지 않는다."""
+    return str(obj.material), *_vlm_grid(obj.x_cm, obj.y_cm)
+
+
+def _visual_vlm_cache_key(obj: DetectedObject, crop: np.ndarray) -> VLMCacheKey:
+    # 축소·색 양자화로 작은 압축/픽셀 흔들림에 대한 민감도를 줄인다.
+    thumb = cv2.resize(crop, (8, 8), interpolation=cv2.INTER_AREA) // 32
+    return (*_vlm_grid(obj.x_cm, obj.y_cm), blake2b(thumb.tobytes(), digest_size=8).digest())
+
+
+def invalidate_vlm_cache(cache: MutableMapping[VLMCacheKey, VLMResult],
+                         obj_or_xy: DetectedObject | tuple[float, float]) -> None:
+    """해당 격자의 모든 시각 변형을 지운다."""
+    xy = (obj_or_xy.x_cm, obj_or_xy.y_cm) if isinstance(obj_or_xy, DetectedObject) else obj_or_xy
+    grid = _vlm_grid(*xy)
+    for key in tuple(cache):
+        if key[:2] == grid:
+            del cache[key]
+
+
+def prune_vlm_cache(cache: MutableMapping[VLMCacheKey, VLMResult], objects: Sequence[DetectedObject],
+                    crops: Mapping[int, np.ndarray]) -> None:
+    """카메라에 더 이상 보이지 않거나 시각 증거가 달라진 위치의 판정을 제거한다."""
+    grids = {key[:2] for key in cache}
+    observed = {_visual_vlm_cache_key(obj, crop) for obj in objects
+                if _vlm_grid(obj.x_cm, obj.y_cm) in grids
+                and (crop := crops.get(obj.track_id)) is not None and crop.size}
+    for key in cache.keys() - observed:
+        del cache[key]
 
 
 def _ask_vlm(
@@ -128,6 +161,9 @@ def _ask_vlm(
     vlm_cache: Optional[MutableMapping[VLMCacheKey, VLMResult]],
     notes: List[str],
     force: bool = False,
+    *,
+    bypass_cache: bool = False,
+    context: RoundVLMInputs | None = None,
 ) -> Optional[VLMResult]:
     """VLM 판정 하나. 같은 판의 같은 자리 물체는 `vlm_cache`의 답(보류 포함)을 재사용한다.
 
@@ -135,20 +171,40 @@ def _ask_vlm(
     고신뢰 우회를 끈다(브리지 문턱 값과 무관). 우회된 답(source `yolo_v10`)은 캐시에 남기지 않는다.
     예외는 notes에 남기고 None을 돌려준다. 예외는 기억하지 않아 다음 호출에서 다시 묻는다.
     """
-    key = _vlm_cache_key(obj)
-    if vlm_cache is not None and key in vlm_cache:
-        res = vlm_cache[key]
-        notes.append(f"VLM 판정 재사용: {obj.material}#{obj.track_id} → {res.label}")
-        return res
+    # force는 브리지 라우팅만 바꾼다. 새 시각 증거, 실패 무효화, 명시적 bypass만 캐시를 건너뛴다.
     try:
-        if force:
-            res = bridge.classify_with_fallback(crop_fn(obj), obj.material, obj.confidence, test2=True)  # type: ignore[arg-type]
+        crop = crop_fn(obj)
+        if crop is None:
+            return None
+        key = None
+        if vlm_cache is not None:
+            raw_crop = context.visual.crop_bgr if context is not None else crop
+            key = _visual_vlm_cache_key(obj, np.asarray(raw_crop))
+            if bypass_cache:
+                invalidate_vlm_cache(vlm_cache, obj)
+            elif key in vlm_cache:
+                res = vlm_cache[key]
+                notes.append(f"VLM 판정 재사용: {obj.material}#{obj.track_id} → {res.label}")
+                return res
+            else:
+                # 새 모습의 판정에 실패해도 과거 모습의 응답이 다시 살아나지 않게 한다.
+                invalidate_vlm_cache(vlm_cache, obj)
+        label: MaterialLabel = _parse_label(obj.material) or "other"
+        hint = context.hint if context is not None else ""
+        classifier = bridge.ensure_vlm_classifier() if context is not None and context.wrist_view is not None else None
+        if isinstance(classifier, TwoStageMaterialClassifier) and context is not None and context.wrist_view is not None:
+            wrist = context.wrist_view()
+            if wrist is not None:
+                pair = make_wrist_two_panel_crop(np.asarray(context.visual.crop_bgr), wrist)
+                res = classifier.classify_wrist_views(pair, hint=hint)
+            else:
+                res = bridge.classify_with_fallback(crop, label, obj.confidence, test2=force, hint=hint)
         else:
-            res = bridge.classify_with_fallback(crop_fn(obj), obj.material, obj.confidence)  # type: ignore[arg-type]
+            res = bridge.classify_with_fallback(crop, label, obj.confidence, test2=force, hint=hint)
     except Exception as exc:
         notes.append(f"VLM 재판정 실패: {obj.material}#{obj.track_id}: {exc}")
         return None
-    if vlm_cache is not None and str(getattr(res, "source", "")) != "yolo_v10":
+    if vlm_cache is not None and key is not None and res.source != "yolo_v10":
         vlm_cache[key] = res
     return res
 
@@ -268,6 +324,10 @@ def _resolve_materials(
             notes.append(f"로짓 판정: {tag} → {res.label} ({res.reason})")
             if res.label not in sheets:
                 continue  # 원본 scene는 유지되어 계획 단계의 충돌 장애물로 남는다.
+            if obj.material == "plastic" and res.label != "plastic" and obj.source == "yolo_v10":
+                notes.append(f"VLM {res.label} 하향 차단: {tag}")
+                resolved_objects.append(obj)
+                continue
             conf = obj.confidence if res.confidence is None else float(res.confidence)
             if res.label == obj.material:
                 resolved_objects.append(replace(obj, confidence=conf, source=res.source))
@@ -279,17 +339,17 @@ def _resolve_materials(
             continue
         low_conf = obj.confidence < settings.vlm_conf_threshold
         force_vlm = False
-        if yolo_known and not low_conf:
+        ctx = None
+        esc_cfg = getattr(settings, "latent_vlm_escalation", None)
+        if vlm_context_fn is not None and (can_ask or (yolo_known and not low_conf and esc_cfg)):
+            try:
+                ctx = vlm_context_fn(obj)
+            except (RuntimeError, TypeError, ValueError, OSError) as exc:
+                notes.append(f"latent 문맥 조회 실패: {tag}: {exc}")
+        demoted = isinstance(ctx, RoundVLMInputs) and ctx.latent_demoted and obj.source == "yolo_v10"
+        if yolo_known and not low_conf and not demoted:
             # YOLO 고신뢰여도 latent가 OOD이거나 재질이 다르면 VLM 재판정 대상으로 올린다(저신뢰와 같은 규칙으로 VLM을 따른다)
-            dispute = None
-            esc_cfg = getattr(settings, "latent_vlm_escalation", None)
-            if esc_cfg and vlm_context_fn is not None:
-                try:
-                    ctx = vlm_context_fn(obj)
-                except Exception as exc:  # 문맥 조회 실패는 기존 동작(YOLO 유지)으로
-                    ctx = None
-                    notes.append(f"latent 문맥 조회 실패: {tag}: {exc}")
-                dispute = latent_dispute_reason(obj.material, getattr(ctx, "latent", None), esc_cfg)
+            dispute = latent_dispute_reason(obj.material, getattr(ctx, "latent", None), esc_cfg)
             if dispute is None:
                 resolved_objects.append(obj)
                 continue
@@ -302,9 +362,16 @@ def _resolve_materials(
             else:
                 notes.append(f"제외: {tag} YOLO {obj.material}, VLM 없음")
             continue
-        res = _ask_vlm(obj, bridge, crop_fn, vlm_cache, notes, force=force_vlm)  # type: ignore[arg-type]
+        res = _ask_vlm(obj, bridge, crop_fn, vlm_cache, notes, force=force_vlm or demoted,
+                       context=ctx if isinstance(ctx, RoundVLMInputs) else None)  # type: ignore[arg-type]
         if res is None or res.label not in sheets:
             why = "실패" if res is None else f"보류({res.label})"
+            if (res is not None and res.label == "other" and res.raw_response
+                    and (demoted or (force_vlm and obj.source == "yolo_v10"))
+                    and bool((esc_cfg or {}).get("hold_demoted_other", True))
+                    and (_decode_json_material(res.raw_response) or _parse_label(res.raw_response)) == "other"):
+                notes.append(f"제외: {tag} latent 이견 및 VLM 명시적 other (장애물 유지)")
+                continue
             if yolo_known:
                 notes.append(f"VLM {why} → YOLO 라벨 유지: {tag}")
                 resolved_objects.append(obj)
@@ -314,6 +381,10 @@ def _resolve_materials(
         conf = obj.confidence if res.confidence is None else float(res.confidence)
         if res.label == obj.material:
             resolved_objects.append(replace(obj, confidence=conf, source=res.source))
+            continue
+        if obj.material == "plastic" and obj.source == "yolo_v10":
+            notes.append(f"VLM {res.label} 하향 차단: {tag}")
+            resolved_objects.append(obj)
             continue
         if yolo_known and not (vlm_override == "low_conf_only" and low_conf):
             notes.append(f"VLM {res.label} 불일치 → YOLO 라벨 유지(vlm_override={vlm_override}): {tag}")
@@ -517,7 +588,7 @@ def select_candidates(
 ) -> List[DetectedObject]:
     """집을 후보를 고른다: 재질 확정(VLM 보조) 후 자기 색종이 위 물체 제외, 다른 색종이 점유·걸침 물체 최우선 회수.
 
-    `vlm_cache`: 호출자가 판 시작 때 만든 dict. 주면 VLM 답을 (YOLO 재질, 격자 위치) 키로 기억해 같은 판에서 재사용한다.
+    `vlm_cache`: 호출자가 판 시작 때 만든 dict. 주면 VLM 답을 (격자 위치, 시각 서명) 키로 기억한다.
     None이면 기억하지 않는다(입력 dict 말고는 상태가 없다). `vlm_override`: None이면 `vision.json`의 `vlm_override`.
     `vlm_other_policy`: `"allow"`(기존 동작) 또는 `"skip"`(YOLO `other`를 VLM에 상정하지 않고 제외).
     `placed_materials`: 이번 판에서 이미 성공 배치한 재질 집합(경계 지터 시 재집기 방지 히스테리시스용).

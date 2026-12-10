@@ -29,7 +29,8 @@ from typing import TYPE_CHECKING, Any, Final
 from .config import MODELS_DIR, load_json_config
 from .material_classifier import MATERIAL_LABEL_PROMPT
 from .qwen_material_classifier import (
-    DEFAULT_QWEN_PROFILE, MATERIAL_PROMPT, OPEN_WORLD_JSON_PROMPT, QwenProfile, TwoStageMaterialClassifier,
+    DEFAULT_QWEN_PROFILE, MATERIAL_PROMPT, OPEN_WORLD_JSON_PROMPT, TWO_VIEW_JSON_PROMPT,
+    QwenProfile, TwoStageMaterialClassifier,
 )
 
 if TYPE_CHECKING:
@@ -285,7 +286,8 @@ class Qwen3MLXClassifier(TwoStageMaterialClassifier):
         req_t = self._effective_timeout(self.settings.request_timeout_s, "추론")
         buf = io.BytesIO()
         image.convert("RGB").save(buf, format="PNG")
-        max_tok = max(self.settings.max_new_tokens, 64) if self.settings.prompt_name == "OPEN_WORLD_JSON_PROMPT" else self.settings.max_new_tokens
+        json_request = self.settings.prompt_name == "OPEN_WORLD_JSON_PROMPT" or prompt.endswith(TWO_VIEW_JSON_PROMPT)
+        max_tok = max(self.settings.max_new_tokens, 64) if json_request else self.settings.max_new_tokens
         reply = self._worker.request({
             "op": "generate", "prompt": prompt, "max_tokens": max_tok,
             "image_png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),

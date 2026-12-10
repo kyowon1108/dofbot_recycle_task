@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union, cast
 
@@ -12,7 +12,10 @@ import numpy as np
 from ..config import load_json_config
 from ..latent_classifier import latent_detector_kwargs
 from ..latent_fusion import latent_dispute_reason
-from ..live_detector import DetectionBatch, LiveRibbonDetector, _compute_footprint_overlaps
+from ..live_detector import (
+    DetectionBatch, LiveRibbonDetector, _compute_footprint_overlaps, _lying_plastic_height_cm, analyze_cup_observation,
+)
+from ..vision_bridge import DetectedObject
 from .nadir_geometry import VirtualNadirProjector
 from .base import PROPOSAL_BACKENDS, ProposalBackendType, SceneDetector
 from .moge_surface import close_surface_worker
@@ -32,6 +35,13 @@ _BATCH_ITEM_FIELDS: Tuple[str, ...] = (
     "rim_hints_cm",
     "raw_material_evidence",
 )
+
+
+@dataclass(frozen=True)
+class HybridDetectionBatch(DetectionBatch):
+    """현재 배치의 ID로 기록한 latent 강등 이력."""
+
+    latent_demoted_ids: frozenset[int] = frozenset()
 
 
 def _pair_overlap_ratio(
@@ -237,6 +247,7 @@ class OpenWorldSceneDetector(SceneDetector):
         fast_only: Optional[bool] = None,
         arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
         arm_busy: bool = False,
+        depth_heights: dict[int, float] | None = None,
     ) -> DetectionBatch:
         del use_state_judge  # OpenWorld 경로에서는 YOLOE+MoGe+SelfCalDINO로 대체되며 state_judge는 미사용.
         effective_fast = self.default_fast_only if fast_only is None else bool(fast_only)
@@ -250,7 +261,29 @@ class OpenWorldSceneDetector(SceneDetector):
         if arm_joints_deg is not None or arm_busy:
             kwargs["arm_joints_deg"] = arm_joints_deg
             kwargs["arm_busy"] = bool(arm_busy)
-        return self.backend.detect_batch(frame_bgr, **kwargs)
+        if depth_heights is None or effective_fast:
+            return self.backend.detect_batch(frame_bgr, **kwargs)
+        # DetectionBatch의 높이에는 규칙값도 들어간다. 실제 유효한 깊이 맵에서 잰 값만 별도로 공유한다.
+        projector = self.backend.projector
+        with projector.using_snapshot():
+            batch, debug = self.backend._evaluate_scene(frame_bgr, **kwargs)
+            height_map = debug.get("height_map_cm")
+            if height_map is None or debug.get("mat_mae_cm") is None:
+                return batch
+            erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            for obj in batch.objects:
+                poly = batch.masks_px.get(obj.track_id)
+                if poly is None or len(poly) < 3:
+                    continue
+                nadir = projector.fisheye_pts_to_nadir(np.asarray(poly, dtype=float))
+                if not np.isfinite(nadir).all():
+                    continue
+                mask = np.zeros(height_map.shape, dtype=np.uint8)
+                cv2.fillPoly(mask, [np.rint(nadir).astype(np.int32)], 1)
+                p90, _, valid = self.backend._mask_height_p90_p50(mask.astype(bool), height_map, erode)
+                if valid and p90 is not None:
+                    depth_heights[obj.track_id] = p90
+            return batch
 
     def close(self) -> None:
         close_surface_worker()
@@ -367,6 +400,15 @@ class HybridSceneDetector(SceneDetector):
             occupied_sheets=occupied_sheets,
             use_state_judge=use_state_judge,
         )
+        kept_yolo = [
+            obj
+            for obj in yolo_batch.objects
+            if obj.material in _KNOWN_MATERIALS and float(obj.confidence) >= self.primary_conf_min
+        ]
+        depth_heights: dict[int, float] = {}
+        need_depth = any(o.material == "plastic" and o.posture == "standing" for o in kept_yolo)
+        depth_kwargs = ({"depth_heights": depth_heights}
+                        if need_depth and isinstance(self.open_world, OpenWorldSceneDetector) else {})
         ow_batch = self.open_world.detect(
             frame_bgr,
             occupied_sheets=occupied_sheets,
@@ -374,38 +416,56 @@ class HybridSceneDetector(SceneDetector):
             fast_only=fast_only,
             arm_joints_deg=arm_joints_deg,
             arm_busy=False,
+            **depth_kwargs,
         )
 
-        kept_yolo = [
-            obj
-            for obj in yolo_batch.objects
-            if obj.material in _KNOWN_MATERIALS and float(obj.confidence) >= self.primary_conf_min
-        ]
         # 잔여 판정(겹침)은 원래 YOLO 검출로 하고, 강등은 신뢰도만 바꾼다(물체는 YOLO 쪽에 남는다)
         escalated, esc_notes = self._escalate_latent_disputes(yolo_batch, kept_yolo)
         kept_ow = []
+        matches: dict[int, list[DetectedObject]] = {}
         for ow_obj in ow_batch.objects:
             ow_tid = int(ow_obj.track_id)
             ow_poly = ow_batch.masks_px.get(ow_tid)
             ow_box = ow_batch.boxes_px.get(ow_tid)
-            max_ov = max(
-                (
-                    _pair_overlap_ratio(
-                        ow_poly,
-                        ow_box,
-                        yolo_batch.masks_px.get(int(yo.track_id)),
-                        yolo_batch.boxes_px.get(int(yo.track_id)),
-                    )
-                    for yo in kept_yolo
-                ),
-                default=0.0,
-            )
+            overlaps = [(_pair_overlap_ratio(ow_poly, ow_box, yolo_batch.masks_px.get(yo.track_id),
+                                             yolo_batch.boxes_px.get(yo.track_id)), yo) for yo in kept_yolo]
+            max_ov = max((ratio for ratio, _ in overlaps), default=0.0)
             if max_ov < self.residual_overlap_max:
                 kept_ow.append(ow_obj)
+            overlapping_yolo = [yo for ratio, yo in overlaps if ratio >= 0.30]
+            if len(overlapping_yolo) == 1:
+                matches.setdefault(overlapping_yolo[0].track_id, []).append(ow_obj)
 
-        merged = self._merge_batches(yolo_batch, ow_batch, escalated, kept_ow)
-        if esc_notes:
-            merged.latent_notes.extend(esc_notes)
+        demoted_ids = frozenset(i for i, (old, new) in enumerate(zip(kept_yolo, escalated), start=1)
+                                if new.confidence < old.confidence)
+        merged = self._merge_batches(yolo_batch, ow_batch, escalated, kept_ow, latent_demoted_ids=demoted_ids)
+        merged.latent_notes.extend(esc_notes)
+        for index, obj in enumerate(escalated):
+            sources = matches.get(obj.track_id, [])
+            if (obj.material != "plastic" or obj.posture != "standing" or len(sources) != 1):
+                continue
+            (ow_obj,) = sources
+            depth = depth_heights.get(ow_obj.track_id)
+            if (depth is None or not 0.7 <= depth <= 5.5 or not 0.7 <= ow_obj.height_cm <= 5.5
+                    or not 3.5 <= ow_obj.width_cm < float("inf") or ow_obj.posture in ("standing", "inverted")):
+                continue
+            old = merged.objects[index]
+            corrected = replace(old, posture="lying", height_cm=max(depth, ow_obj.height_cm,
+                                                                   _lying_plastic_height_cm(old.width_cm)))
+            merged.objects[index] = corrected
+            tid = corrected.track_id
+            if (rim := ow_batch.rim_hints_cm.get(ow_obj.track_id)) is not None:
+                merged.rim_hints_cm[tid] = rim
+            else:
+                merged.rim_hints_cm.pop(tid, None)
+            cup = analyze_cup_observation(corrected, merged.footprints_cm.get(tid),
+                                          crop_bgr=merged.crops_bgr.get(tid))
+            if cup is None:
+                merged.cup_observations.pop(tid, None)
+            else:
+                merged.cup_observations[tid] = cup
+            merged.latent_notes.append(f"hybrid 깊이 공유 #{tid}: standing {old.height_cm:.2f}cm → "
+                                       f"lying {corrected.height_cm:.2f}cm (MoGe-2 p90 {depth:.2f}cm)")
         return merged
 
     def _escalate_latent_disputes(
@@ -425,7 +485,17 @@ class HybridSceneDetector(SceneDetector):
         for obj in kept_yolo:
             tid = int(obj.track_id)
             conf = float(obj.confidence)
-            why = latent_dispute_reason(obj.material, yolo_batch.latent_results.get(tid), cfg)
+            # 플라스틱은 기존 종이·비닐 문턱보다 높은 확률에서만 재질 이견으로 취급한다.
+            dispute_cfg = cfg
+            if obj.material == "plastic":
+                allowed = cfg.get("yolo_materials")
+                plastic_default = allowed is None or "plastic" in allowed
+                if not bool(cfg.get("plastic_enabled", plastic_default)):
+                    out.append(obj)
+                    continue
+                dispute_cfg = {**cfg, "yolo_materials": ("plastic",),
+                               "min_latent_material_prob": max(0.70, float(cfg.get("min_latent_material_prob", 0.5)))}
+            why = latent_dispute_reason(obj.material, yolo_batch.latent_results.get(tid), dispute_cfg)
             if why is None or conf < self.vlm_conf_threshold:
                 out.append(obj)
                 continue
@@ -440,7 +510,9 @@ class HybridSceneDetector(SceneDetector):
         ow_batch: DetectionBatch,
         kept_yolo: Sequence[Any],
         kept_ow: Sequence[Any],
-    ) -> DetectionBatch:
+        *,
+        latent_demoted_ids: frozenset[int] = frozenset(),
+    ) -> HybridDetectionBatch:
         merged_objects: List[Any] = []
         merged_fields: Dict[str, Dict[int, Any]] = {name: {} for name in _BATCH_ITEM_FIELDS}
         sources = [(yolo_batch, obj) for obj in kept_yolo] + [(ow_batch, obj) for obj in kept_ow]
@@ -462,7 +534,7 @@ class HybridSceneDetector(SceneDetector):
             + [f"hybrid 융합: yolo={len(kept_yolo)}, ow_residual={len(kept_ow)}"]
         )
         sheet_filter_notes = list(yolo_batch.sheet_filter_notes) + list(ow_batch.sheet_filter_notes)
-        return DetectionBatch(
+        return HybridDetectionBatch(
             objects=merged_objects,
             boxes_px=merged_fields["boxes_px"],
             crops_bgr=merged_fields["crops_bgr"],
@@ -478,6 +550,7 @@ class HybridSceneDetector(SceneDetector):
             sheet_filter_notes=sheet_filter_notes,
             rim_hints_cm=merged_fields["rim_hints_cm"],
             raw_material_evidence=merged_fields["raw_material_evidence"],
+            latent_demoted_ids=latent_demoted_ids,
         )
 
 
@@ -528,11 +601,14 @@ class DetectorFactory:
                 helper_detector=yolo_det,
             )
             vision_cfg = load_json_config("vision.json")
+            escalation = dict(vision_cfg.get("latent_vlm_escalation") or {})
+            # 실기 Hybrid 기본에서 plastic을 추가하되, 설정에서 명시적으로 끌 수 있다.
+            escalation.setdefault("plastic_enabled", True)
             return HybridSceneDetector(
                 yolo_scene,
                 ow_scene,
                 vlm_conf_threshold=float(vision_cfg.get("vlm_yolo_conf_threshold", 0.55)),
-                latent_escalation=dict(vision_cfg.get("latent_vlm_escalation") or {}),
+                latent_escalation=escalation,
             )
 
         ow_backend = OpenWorldTabletopBackend(

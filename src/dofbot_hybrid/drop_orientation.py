@@ -115,6 +115,30 @@ class HeldObjectFootprint:
         a = math.radians(self.grasp_jaw_raw_deg)
         return dx * math.cos(a) + dy * math.sin(a), -dx * math.sin(a) + dy * math.cos(a)
 
+    @property
+    def eccentric_cm(self) -> float:
+        """집게 기준 물체 중심까지의 평면 거리."""
+        return math.hypot(*self._offset_in_jaw_frame())
+
+    def drop_xy_for_object_center(
+        self, target_sheet_center_xy: Tuple[float, float], drop_j5_real_deg: float,
+    ) -> Tuple[float, float] | None:
+        """고정 J5에서 물체 중심이 목표에 오도록 양의 반경인 집게 좌표를 역산한다."""
+        cx, cy = target_sheet_center_xy
+        ou, ov = self._offset_in_jaw_frame()
+        a = math.radians(-drop_j5_real_deg)
+        # base_angle은 집게 XY의 극각이다. 반경 방향 좌표계에서 중심은 (r + du, dv)다.
+        du, dv = ou * math.cos(a) - ov * math.sin(a), ou * math.sin(a) + ov * math.cos(a)
+        rho_sq = cx * cx + cy * cy - dv * dv
+        if rho_sq < 0.0:
+            return None
+        along = math.sqrt(rho_sq)
+        r = along - du
+        if r <= 0.0:
+            return None
+        theta = math.atan2(cy, cx) - math.atan2(dv, along)
+        return r * math.cos(theta), r * math.sin(theta)
+
     def placed_box(self, drop_xy_cm: Tuple[float, float], drop_j5_real_deg: float) -> OrientedBox:
         """놓기점·놓기 J5에서 물체가 놓인 뒤의 월드 OBB."""
         px, py = float(drop_xy_cm[0]), float(drop_xy_cm[1])
@@ -172,8 +196,8 @@ class DropOrientationConfig:
     clearance_saturate_cm: float = 3.0  # placement.ADJACENT_DROP_MIN_CLEAR_CM(인접 놓기 최소 여유)과 동일
     clearance_quantum_cm: float = 0.25  # 여유 비교 해상도(검출 치수 오차 수준)
     min_clearance_cm: float = 0.5  # sheets_5cm.json obstacle_margin_cm(0.5) — 이보다 가까우면 '충돌'
-    arc_center_cm: Tuple[float, float] = (0.0, 4.8)  # placement.WORKSPACE_ARC_CENTER_Y_CM
-    arc_radius_cm: float = 23.5  # placement.WORKSPACE_ARC_RADIUS_CM
+    arc_center_cm: Tuple[float, float] = (0.0, 4.8)  # 단독 평가 기본값, 배치 계획기는 task_spec.json을 주입
+    arc_radius_cm: float = 23.5  # 단독 평가의 기존 기본값, 배치 계획기는 task_spec.json 실측값을 주입
     min_y_cm: float = 5.0  # live_detector.MIN_WORKSPACE_Y_CM(매트 앞 경계)
     base_keepout_cm: float = 7.2  # nadir_geometry arm_zone 반경(베이스 위에 걸치지 않게)
     align_quantum_deg: float = 5.0  # 색종이 정렬 오차 비교 해상도
@@ -315,8 +339,9 @@ class DropOrientationOptimizer:
         *,
         neighbors: Sequence[Any] = (),
         sheet_yaw_deg: float = 0.0,
+        center_compensate: bool = False,
     ) -> List[DropOrientationChoice]:
-        """모든 후보 J5를 점수 순으로 정렬해 반환(중복 J5 제거, 기존 grasp_j5 포함)."""
+        """J5 후보를 정렬한다. 역보정 모드에서는 drop_xy를 물체 중심 목표로 해석한다."""
         seen: Dict[float, List[str]] = {}
         grasp_real = float(held.grasp_j5_real_deg)
         if self.j5_servo_lo <= grasp_real - self.j5_offset <= self.j5_servo_hi:
@@ -331,10 +356,14 @@ class DropOrientationOptimizer:
                 tags = seen.setdefault(key, [])
                 if tag not in tags:
                     tags.append(tag)
-        choices = [
-            self.evaluate(held, drop_xy, j5, neighbors=neighbors, sheet_yaw_deg=sheet_yaw_deg, tags=tags)
-            for j5, tags in seen.items()
-        ]
+        choices = []
+        for j5, tags in seen.items():
+            xy = held.drop_xy_for_object_center(drop_xy, j5) if center_compensate else drop_xy
+            if xy is not None:
+                choices.append(self.evaluate(
+                    held, xy, j5, neighbors=neighbors, sheet_yaw_deg=sheet_yaw_deg,
+                    tags=(*tags, "center_compensate") if center_compensate else tags,
+                ))
         choices.sort(key=self._key)
         return choices
 

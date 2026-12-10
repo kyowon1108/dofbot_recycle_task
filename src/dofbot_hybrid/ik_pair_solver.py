@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import get_arm_profile
@@ -21,9 +21,11 @@ from .kinematics import (
     NEAR_RADIUS_CM,
     body_pts_m,
     fk_frames,
+    grip_hull_m,
     pad_mid_offset_cm,
     solve_continuous_pitch,
     solve_continuous_pitch_candidates,
+    tcp_of,
 )
 from .live_detector import CupObservation
 from .orch_settings import (
@@ -106,6 +108,15 @@ _DIRECT_PRIMITIVES: Tuple[str, ...] = (
     "edge_pinch",
 )
 
+# Step C C.2의 paper#2·#5 실기 FK 감사에서 정한 미끄럼 판정 기준.
+_OUTER_PAPER_R_CM = 22.0
+_OUTER_PAPER_ISOTROPIC_ASPECT = 1.35
+_FINGER_PENALTY_TILT_DEG = 40.0
+_INWARD_PULL_TILT_DEG = 42.0
+_MAX_FINGER_DZ_CM = 0.5
+_UNSTABLE_PAD_RAISE_CM = 0.8
+_MAX_INWARD_PULL_TARGET_CM = 19.5
+
 
 @dataclass
 class _GraspSearch:
@@ -147,6 +158,18 @@ class _GraspSearch:
 
     def closed_tip_too_high(self, closed_cand: IKSolution) -> bool:
         return self.max_closed_tip_z is not None and float(closed_cand.tip_cm[2]) > self.max_closed_tip_z
+
+    @property
+    def outer_paper(self) -> bool:
+        return (
+            self.target.material == "paper" and self.spec.grasp_primitive == "center_enclose"
+            and math.hypot(self.tx, self.ty) > _OUTER_PAPER_R_CM
+        )
+
+    @property
+    def outer_isotropic_paper(self) -> bool:
+        w, length = self.target.width_cm, self.target.length_cm
+        return self.outer_paper and max(w, length) < _OUTER_PAPER_ISOTROPIC_ASPECT * min(w, length)
 
 
 def _select_spec(
@@ -273,6 +296,18 @@ def _signed_tilt(cand: IKSolution) -> float:
     if cand.signed_tilt_deg == 0.0 and cand.tilt_from_vertical_deg > 0.0:
         return float(cand.signed_tilt_deg if False else cand.tilt_from_vertical_deg)
     return float(cand.signed_tilt_deg)
+
+
+def _finger_dz_cm(cand: IKSolution) -> float:
+    """실측 집게 메시에서 양쪽 패드 접촉부의 최저 높이 차를 FK로 계산한다."""
+    j6 = cand.real_deg[5]
+    points = grip_hull_m(j6)
+    # J5 로컬 좌표계에서 x 부호로 양 손가락을 나누고 패드 중심부터 먼 쪽만 쓴다.
+    pad_points = points[points[:, 2] >= tcp_of(j6) - pad_mid_offset_cm(j6) / 100.0]
+    left, right = pad_points[pad_points[:, 0] < 0.0], pad_points[pad_points[:, 0] > 0.0]
+    frame, _ = fk_frames(cand.real_deg[:5])
+    z_axis = frame[2, :3]  # 동일 관절 원점 z는 차분에서 상쇄된다.
+    return float(abs((left @ z_axis).min() - (right @ z_axis).min()) * 100.0)
 
 
 def _close_tilt_candidates(
@@ -500,6 +535,10 @@ def _general_cost_key(
     일반 압축성(비닐·종이)은 `tier → dz → 정렬 J5`, 그 외 강체는 `정렬 J5 → tier → dz`.
     """
     is_aligned = round(float(j5_deg), 2) in s.aligned_j5_set
+    penalty: tuple[float, ...] = ()
+    if s.outer_isotropic_paper:
+        dz_finger = _finger_dz_cm(closed_cand) if closed_cand.tilt_from_vertical_deg > _FINGER_PENALTY_TILT_DEG else 0.0
+        penalty = (max(0.0, dz_finger - _MAX_FINGER_DZ_CM),)
     target_tip_ref = max(0.35, s.pad_z - s.open_pad_cap)
     tip_excess = max(0.0, float(open_cand.tip_cm[2]) - target_tip_ref)
     if s.regrasp_ref_j5 is not None:
@@ -508,6 +547,7 @@ def _general_cost_key(
         if s.is_soft:
             tip_band = 0 if float(closed_cand.tip_cm[2]) <= 1.55 else 1
             return (
+                *penalty,
                 tip_band,
                 flip_pen,
                 tier_idx,
@@ -532,6 +572,7 @@ def _general_cost_key(
         tip_band = 0 if z_tip <= 1.55 else (1 if z_tip <= 2.15 else 2)
         if tip_band >= 2:
             return (
+                *penalty,
                 tip_band,
                 round(z_tip, 3),
                 tier_idx,
@@ -550,6 +591,7 @@ def _general_cost_key(
                 float(closed_cand.shoulder_load),
             )
         return (
+            *penalty,
             tip_band,
             tier_idx,
             float(dz),
@@ -781,8 +823,8 @@ def _general_pair(
 
 def _later_tiers_cannot_rank(s: _GraspSearch, ik_pairs: Sequence[_IKPair], next_tier: int) -> bool:
     """다음 tier(next_tier 이상)의 쌍이 정렬 뒤 상위 MAX_IK_CANDIDATES_TO_CHECK개에 들 수 없으면 True."""
-    if s.is_elongated_vinyl and s.regrasp_ref_j5 is None:
-        # 길쭉한 비닐은 비용 키가 (tip_band, is_aligned, tier_idx, ...)이므로 tier=1에 있는 정렬 J5를 조기 중단으로 버리지 않는다.
+    if s.outer_paper or (s.is_elongated_vinyl and s.regrasp_ref_j5 is None):
+        # 외곽 종이의 대칭 손목과 길쭉한 비닐의 정렬 J5는 패드 tier보다 먼저 비교한다.
         return False
     bound: Tuple[Any, ...] = (0, next_tier)
     ahead = sum(1 for pair in ik_pairs if pair[0] < bound)
@@ -964,7 +1006,10 @@ def _check_pick_segments(
     check_fn: Callable[..., None] = _check,
 ) -> None:
     """3-5d 구간 안전 검사: 시작→위 대기(대상 포함) · 위 대기→림 진입 대기 또는 집기 · 후퇴→대기(놓인 대상 포함)."""
-    placed_c = object_obstacle_fn(s.target, s.settings, x_cm=drop_cand.target_xy_cm[0], y_cm=drop_cand.target_xy_cm[1])
+    placed_xy = drop_cand.target_xy_cm
+    if drop_cand.orientation is not None:
+        placed_xy = tuple(drop_cand.orientation["center_xy_cm"])
+    placed_c = object_obstacle_fn(s.target, s.settings, x_cm=placed_xy[0], y_cm=placed_xy[1])
     retreat_q_c = drop_cand.waypoints_servo[3]
     park = tuple(s.settings.park_pose_deg)
     if s.regrasp_from_grasp:
@@ -1056,7 +1101,22 @@ def _choose_candidate(
     check_fn: Callable[..., None] = _check,
 ) -> _Chosen:
     """3-5: 비용 순 상위 후보부터 처음 통과한 것을 고른다. 모두 막히면 마지막 실패 사유로 PlanError."""
-    for pair in ik_pairs[:MAX_IK_CANDIDATES_TO_CHECK]:
+    unstable_reason: str | None = None
+    eligible = 0
+    for pair in ik_pairs:
+        _, pad_z, _, _, closed = pair
+        if s.outer_paper and not s.regrasp_from_grasp and _signed_tilt(closed) > _INWARD_PULL_TILT_DEG:
+            pad_raise = round(pad_z - s.pad_z, 3)
+            finger_dz = _finger_dz_cm(closed)
+            if pad_raise >= _UNSTABLE_PAD_RAISE_CM or finger_dz > _MAX_FINGER_DZ_CM:
+                unstable_reason = (
+                    f"외곽 고경사 종이 파지 불안정(기울기 {_signed_tilt(closed):.2f}°, "
+                    f"패드 상향 {pad_raise:.2f}cm, 양 패드 높이 차 {finger_dz:.2f}cm)"
+                )
+                continue
+        if eligible >= MAX_IK_CANDIDATES_TO_CHECK:
+            break
+        eligible += 1
         try:
             return _evaluate_candidate(
                 s,
@@ -1068,6 +1128,15 @@ def _choose_candidate(
             )
         except PlanError as exc:
             s.last_err = str(exc)
+    if unstable_reason is not None:
+        # 원거리 종이는 기존 비파지 계획기가 후크를 먼저 시도하고 목표 반경·횟수 상한을 설정에서 읽는다.
+        pull_r = float(s.settings.pull_into_workspace.get("target_radius_cm", 0.0))
+        if s.spec.allow_inward_pull and 0.0 < pull_r <= _MAX_INWARD_PULL_TARGET_CM:
+            raise RepositionRequired(replace(
+                s.spec, grasp_primitive="reposition", reason=f"{unstable_reason} → 내향 끌어오기 우선",
+            ))
+        if eligible == 0:
+            raise PlanError(unstable_reason)
     raise PlanError(s.last_err)
 
 

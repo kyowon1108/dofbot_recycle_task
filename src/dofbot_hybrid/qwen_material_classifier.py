@@ -48,6 +48,25 @@ OPEN_WORLD_JSON_PROMPT: Final = (
     "(4) `other`: NON-RECYCLABLE or non-matching objects — metal hardware, screwdriver, scissors, wrench, pliers, knife, marker pen, adhesive tape roll, rubber/wood/glass/ceramic/electronics, or an empty colored sheet with no 3D object on it. "
     'Reply ONLY with compact JSON: {"object_noun": "...", "material": "rigid_plastic|thin_plastic_film|paper|other"}'
 )
+TWO_VIEW_JSON_PROMPT: Final = (
+    "LEFT = TOP-DOWN view, RIGHT = WRIST CLOSE-UP low-angle view. "
+    "Both panels show the same target. " + OPEN_WORLD_JSON_PROMPT
+)
+
+
+def make_wrist_two_panel_crop(top_crop_bgr: np.ndarray, wrist_crop_bgr: np.ndarray) -> np.ndarray:
+    """같은 크기의 두 칸에 종횡비와 대상의 중앙 정렬을 유지한다."""
+    height, width = wrist_crop_bgr.shape[:2]
+    panels = []
+    for crop in (top_crop_bgr, wrist_crop_bgr):
+        h, w = crop.shape[:2]
+        scale = min(height / h, width / w)
+        fitted = cv2.resize(crop, (max(1, round(w * scale)), max(1, round(h * scale))))
+        dy, dx = height - fitted.shape[0], width - fitted.shape[1]
+        panels.append(cv2.copyMakeBorder(fitted, dy // 2, dy - dy // 2, dx // 2, dx - dx // 2,
+                                         cv2.BORDER_CONSTANT, value=(114, 114, 114)))
+    gap = np.full((height, 4, 3), 114, dtype=np.uint8)
+    return np.concatenate((panels[0], gap, panels[1]), axis=1)
 
 
 def make_two_panel_crop(
@@ -129,18 +148,24 @@ class TwoStageMaterialClassifier(LocalVLMClassifier):
 
     def classify_crop(self, image_bgr: CropImage, hint: str = "") -> VLMResult:
         """비닐 판정은 형태로 한 번 더 확인하며, 양자 구분에 실패하면 보류한다."""
+        return self._classify(image_bgr, hint, self.profile)
+
+    def classify_wrist_views(self, image_bgr: np.ndarray, hint: str = "") -> VLMResult:
+        """이번 호출만 2시점 JSON으로 판정하며 공유 프로필은 바꾸지 않는다."""
+        profile = replace(self.profile, prompt=TWO_VIEW_JSON_PROMPT, answer_format="json", verify_film=False)
+        return self._classify(image_bgr, hint, profile)
+
+    def _classify(self, image_bgr: CropImage, hint: str, profile: QwenProfile) -> VLMResult:
         self.load()
         start = perf_counter()
         image = _to_rgb(image_bgr)
-        first = self._generate(image, self._with_context(self.profile.prompt, hint))
-        if self.profile.answer_format == "shape":
+        first = self._generate(image, self._with_context(profile.prompt, hint))
+        if profile.answer_format == "shape":
             label = _shape_label(first)
-        elif self.profile.answer_format == "json":
-            label = _decode_json_material(first) or self._decode_label(first)
         else:
             label = _decode_json_material(first) or self._decode_label(first)
         result = VLMResult(label or "other", first, None, (perf_counter() - start) * 1000, "local_vlm")
-        if not self.profile.verify_film or label != "vinyl":
+        if not profile.verify_film or label != "vinyl":
             return result
 
         verification = self._generate(image, self._with_context(SHAPE_PROMPT, hint))
@@ -185,8 +210,9 @@ class QwenMaterialClassifier(TwoStageMaterialClassifier):
         ]}]
         text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
         inputs = processor(images=[image], text=[text], return_tensors="pt").to("mps", model.dtype)
+        max_tokens = 64 if prompt.endswith(TWO_VIEW_JSON_PROMPT) else 8
         with torch.inference_mode():
-            generated = model.generate(**inputs, do_sample=False, num_beams=1, max_new_tokens=8)
+            generated = model.generate(**inputs, do_sample=False, num_beams=1, max_new_tokens=max_tokens)
             tokens = generated[0, inputs["input_ids"].shape[1]:]
             raw = processor.tokenizer.decode(tokens.tolist(), skip_special_tokens=True)
             torch.mps.synchronize()
