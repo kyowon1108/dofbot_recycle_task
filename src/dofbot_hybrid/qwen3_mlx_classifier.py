@@ -211,6 +211,10 @@ class _Worker:
 class Qwen3MLXClassifier(TwoStageMaterialClassifier):
     """Qwen3-VL-8B(MLX) 작업자 기반 판정기. `load()`로 팔이 움직이기 전에 미리 띄울 수 있다."""
 
+    judge_id: str = "qwen3_mlx_8b"
+    supports_wrist_views: bool = True
+    supports_token_scores: bool = True
+
     def __init__(self, settings: Qwen3MLXSettings, *, worker_script: Path = WORKER_SCRIPT) -> None:
         ans_fmt = "json" if settings.prompt_name == "OPEN_WORLD_JSON_PROMPT" else "material"
         profile: QwenProfile = replace(DEFAULT_QWEN_PROFILE, prompt=PROMPTS[settings.prompt_name],

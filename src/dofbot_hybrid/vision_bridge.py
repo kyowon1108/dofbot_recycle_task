@@ -17,7 +17,9 @@ from .material_classifier import (
     CropImage as CropImage,
     InvalidCropError as InvalidCropError,
     LocalVLMClassifier as LocalVLMClassifier,
+    MaterialJudge as MaterialJudge,
     MaterialLabel as MaterialLabel,
+    MaterialSource as MaterialSource,
     VLMResult as VLMResult,
     _parse_label as _parse_label,
 )
@@ -44,13 +46,17 @@ class DetectedObject:
     width_cm: float
     length_cm: float
     height_cm: float
-    source: str  # "yolo_v10" | "local_vlm"
+    source: str  # "yolo_v10" | "local_vlm" | "remote_vlm"
     posture: str = "unknown"  # "standing" | "lying" | "inverted" | "mound" | "flat" | "flat_pouch"(넓은 납작 봉지) | "unknown"
     grasp_yaw_deg: float = 0.0
 
 
 class SmolVLM2Classifier(LocalVLMClassifier):
     """캐시 전용 SmolVLM2. 기본은 MPS이며 자동 CPU 대체는 하지 않는다."""
+
+    judge_id: str = "smolvlm2"
+    supports_wrist_views: bool = False
+    supports_token_scores: bool = False
 
     def __init__(
         self,
@@ -126,12 +132,13 @@ class VisionBridge:
     def __init__(
         self,
         yolo_weights: Optional[Path] = None,
-        vlm_classifier: Optional[LocalVLMClassifier] = None,
+        vlm_classifier: Optional[MaterialJudge] = None,
         vlm_conf_threshold: float | None = None,
         vlm_policy: VLMPolicy | None = None,
+        vlm_backend: str | None = None,
     ):
         self.yolo_weights = Path(yolo_weights or (MODELS_DIR / "yolo" / "seg26m_v10_best.pt"))
-        self.vlm_classifier = vlm_classifier
+        self.vlm_classifier: Optional[MaterialJudge] = vlm_classifier
         if vlm_conf_threshold is None:
             vlm_conf_threshold = float(load_json_config("vision.json")["vlm_yolo_conf_threshold"])
         self.vlm_conf_threshold = vlm_conf_threshold
@@ -141,14 +148,19 @@ class VisionBridge:
         if vlm_policy not in VLM_POLICIES:
             raise ValueError(f"알 수 없는 VLM 결합 정책: {vlm_policy!r} (가능: {list(VLM_POLICIES)})")
         self.vlm_policy: VLMPolicy = vlm_policy
+        self.vlm_backend: str | None = vlm_backend
         self._model = None
         self._task_spec = load_task_spec()
 
-    def ensure_vlm_classifier(self) -> LocalVLMClassifier:
-        """정책에 맞는 로컬 Qwen 판정기를 지연 생성한다. 가중치 로드는 첫 판정 또는 `load()`에서 한다."""
+    def ensure_vlm_classifier(self) -> MaterialJudge:
+        """정책에 맞는 재질 판정기를 지연 생성한다. 가중치 로드는 첫 판정 또는 `load()`에서 한다."""
         if self.vlm_classifier is None:
             model_directory = load_json_config("vision.json")["vlm_model_directory"]
-            self.vlm_classifier = build_vlm_classifier(self.vlm_policy, MODELS_DIR / model_directory)
+            self.vlm_classifier = build_vlm_classifier(
+                self.vlm_policy,
+                MODELS_DIR / model_directory,
+                backend=self.vlm_backend,
+            )
         return self.vlm_classifier
 
     def classify_with_fallback(

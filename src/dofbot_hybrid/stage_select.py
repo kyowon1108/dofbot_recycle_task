@@ -23,11 +23,11 @@ import cv2
 import numpy as np
 
 from .config import load_json_config
-from .vlm_ood_router import CascadeInputs, HybridOODCascadeRouter, VisualInputs
+from .vlm_ood_router import CascadeInputs, VisualInputs
 from .depth_height import fuse_height_cm
 from .latent_fusion import latent_dispute_reason
 from .material_classifier import MaterialLabel, _parse_label
-from .qwen_material_classifier import TwoStageMaterialClassifier, _decode_json_material, make_wrist_two_panel_crop
+from .qwen_material_classifier import _decode_json_material, make_wrist_two_panel_crop
 from .live_detector import (
     CUP_UPRIGHT_MIN_WIDTH_CM,
     CUP_UPRIGHT_STANDING_MAX_ASYM_CM,
@@ -192,11 +192,16 @@ def _ask_vlm(
         label: MaterialLabel = _parse_label(obj.material) or "other"
         hint = context.hint if context is not None else ""
         classifier = bridge.ensure_vlm_classifier() if context is not None and context.wrist_view is not None else None
-        if isinstance(classifier, TwoStageMaterialClassifier) and context is not None and context.wrist_view is not None:
+        wrist_fn = (
+            getattr(classifier, "classify_wrist_views", None)
+            if getattr(classifier, "supports_wrist_views", False)
+            else None
+        )
+        if callable(wrist_fn) and context is not None and context.wrist_view is not None:
             wrist = context.wrist_view()
             if wrist is not None:
                 pair = make_wrist_two_panel_crop(np.asarray(context.visual.crop_bgr), wrist)
-                res = classifier.classify_wrist_views(pair, hint=hint)
+                res = wrist_fn(pair, hint=hint)
             else:
                 res = bridge.classify_with_fallback(crop, label, obj.confidence, test2=force, hint=hint)
         else:
@@ -295,9 +300,13 @@ def _resolve_materials(
     sheets = settings.sheet_centers_cm
     can_ask = bridge is not None and crop_fn is not None
     cascade = None
-    if bridge is not None and (getattr(bridge, "vlm_policy", None) == "open_world_logit" or
-                               isinstance(getattr(bridge, "vlm_classifier", None), HybridOODCascadeRouter)):
+    existing_clf = getattr(bridge, "vlm_classifier", None) if bridge is not None else None
+    if bridge is not None and (
+        getattr(bridge, "vlm_policy", None) == "open_world_logit"
+        or callable(getattr(existing_clf, "classify_visual", None))
+    ):
         cascade = bridge.ensure_vlm_classifier()
+    cascade_fn = getattr(cascade, "classify_visual", None)
     resolved_objects: List[DetectedObject] = []
     for obj in objects:
         tag = f"{obj.material}#{obj.track_id}"
@@ -305,7 +314,7 @@ def _resolve_materials(
         if not yolo_known and vlm_other_policy == "skip":
             notes.append(f"제외: {tag} 안전 OOD 정책(vlm_other_policy=skip, VLM 미상정)")
             continue
-        if isinstance(cascade, HybridOODCascadeRouter):
+        if callable(cascade_fn):
             try:
                 inputs = vlm_context_fn(obj) if vlm_context_fn is not None else None
                 if inputs is None and crop_fn is not None:
@@ -315,9 +324,9 @@ def _resolve_materials(
                 if inputs is None:
                     notes.append(f"제외: {tag} 로짓 판정용 크롭 없음")
                     continue
-                res, _ = cascade.classify_visual(inputs.visual, yolo_material=inputs.yolo_material,
-                                                yolo_conf=inputs.yolo_conf, latent=inputs.latent,
-                                                conf_threshold=settings.vlm_conf_threshold)
+                res, _ = cascade_fn(inputs.visual, yolo_material=inputs.yolo_material,
+                                    yolo_conf=inputs.yolo_conf, latent=inputs.latent,
+                                    conf_threshold=settings.vlm_conf_threshold)
             except (RuntimeError, ValueError, OSError) as exc:
                 notes.append(f"제외: {tag} 로짓 판정 실패: {exc}")
                 continue

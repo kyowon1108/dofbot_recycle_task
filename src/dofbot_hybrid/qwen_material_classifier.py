@@ -136,6 +136,10 @@ class TwoStageMaterialClassifier(LocalVLMClassifier):
     Qwen2.5-VL-3B(MPS, 같은 프로세스)와 Qwen3-VL(MLX, 별도 작업자 프로세스)이 같은 판정 규칙을 공유한다.
     """
 
+    judge_id: str = "two_stage_vlm"
+    supports_wrist_views: bool = True
+    supports_token_scores: bool = False
+
     def __init__(self, *, profile: QwenProfile = DEFAULT_QWEN_PROFILE) -> None:
         super().__init__()
         self.profile = profile
@@ -145,6 +149,10 @@ class TwoStageMaterialClassifier(LocalVLMClassifier):
 
     def _generate(self, image: Image.Image, prompt: str) -> str:
         raise NotImplementedError
+
+    def generate_text(self, image: Image.Image, prompt: str) -> str:
+        """단일 이미지·프롬프트에 대한 원시 텍스트를 생성한다(하위 클래스 `_generate` 위임)."""
+        return self._generate(image, prompt)
 
     def classify_crop(self, image_bgr: CropImage, hint: str = "") -> VLMResult:
         """비닐 판정은 형태로 한 번 더 확인하며, 양자 구분에 실패하면 보류한다."""
@@ -184,6 +192,10 @@ class TwoStageMaterialClassifier(LocalVLMClassifier):
 
 class QwenMaterialClassifier(TwoStageMaterialClassifier):
     """프로젝트에 준비된 safetensors만 사용한다. 모델·장치 오류는 호출자에게 전파한다."""
+
+    judge_id: str = "qwen25_3b"
+    supports_wrist_views: bool = True
+    supports_token_scores: bool = False
 
     def __init__(self, model_path: Path, *, profile: QwenProfile = DEFAULT_QWEN_PROFILE) -> None:
         super().__init__(profile=profile)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from time import perf_counter
-from typing import TYPE_CHECKING, Final, Literal, assert_never
+from typing import TYPE_CHECKING, Final, Literal, Protocol, assert_never, runtime_checkable
 
 if TYPE_CHECKING:
     import numpy as np
@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 
 type CropImage = NDArray[np.uint8] | Image.Image
 type MaterialLabel = Literal["paper", "vinyl", "plastic", "other"]
+type MaterialSource = Literal["yolo_v10", "local_vlm", "remote_vlm"]
 
 MATERIAL_LABEL_PROMPT: Final = (
     "Answer with one material. Categories are rigid plastic, thin plastic film, paper, "
@@ -33,11 +34,28 @@ class VLMResult:
     raw_response: str | None
     confidence: float | None
     latency_ms: float
-    source: Literal["yolo_v10", "local_vlm"]
+    source: MaterialSource
     verification_response: str | None = None
     object_name: str | None = None
     reason: str | None = None
     parts: tuple[VLMResult, ...] = ()
+
+
+@runtime_checkable
+class MaterialJudge(Protocol):
+    """비전 전용 재질 판정기 단일 인터페이스.
+
+    로컬 오픈소스 VLM과 향후 상용 원격 VLM 판정기가 같은 계약으로 교체된다.
+    선택 메소드:
+    - `classify_wrist_views(pair_bgr, hint="") -> VLMResult`: `supports_wrist_views`가 True일 때 2시점 판정에 사용.
+    - `close() -> None`: 외부 작업자·클라이언트 등 리소스 정리.
+    """
+
+    judge_id: str
+    supports_wrist_views: bool
+    supports_token_scores: bool
+
+    def classify_crop(self, crop_bgr: CropImage, hint: str = "") -> VLMResult: ...
 
 
 class InvalidCropError(ValueError):
@@ -83,8 +101,15 @@ class LocalVLMClassifier:
     안전/제어 사후처리(System 1)와 결합한다.
     """
 
+    judge_id: str = "local_vlm"
+    supports_wrist_views: bool = False
+    supports_token_scores: bool = False
+
     def __init__(self, predict_fn: Callable[[Image.Image, str], str] | None = None) -> None:
         self._predict_fn = predict_fn
+
+    def close(self) -> None:
+        """리소스 정리 기본 구현(정리할 자원이 없으면 아무것도 하지 않는다)."""
 
     def _predict(self, image: Image.Image, hint: str) -> tuple[str, float | None]:
         """주입된 백엔드에서 원시 응답을 받는다. 자체 점수가 없으면 None이다."""

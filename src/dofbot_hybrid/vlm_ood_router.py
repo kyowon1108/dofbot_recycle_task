@@ -120,6 +120,10 @@ class LogitOODCalibrator:
 class HybridOODCascadeRouter(LocalVLMClassifier):
     """DINOv2/YOLO 합의로 호출을 줄이며, OOD는 파지 대상에서만 제외한다."""
 
+    judge_id: str = "open_world_logit"
+    supports_wrist_views: bool = False
+    supports_token_scores: bool = False
+
     def __init__(self, backend: TokenScoringBackend, *, calibrator: LogitOODCalibrator | None = None,
                  maha_hard_ood: float | None = None, override_margin: float = 3.0) -> None:
         self.backend = backend

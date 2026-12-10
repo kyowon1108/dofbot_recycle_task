@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from string import ascii_uppercase
@@ -18,13 +18,13 @@ from time import perf_counter
 from typing import Any, Final, Literal, get_args
 
 from .config import load_json_config
-from .material_classifier import CropImage, LocalVLMClassifier, MaterialLabel, VLMResult, _to_rgb
+from .material_classifier import CropImage, LocalVLMClassifier, MaterialJudge, MaterialLabel, VLMResult, _to_rgb
 from .qwen_material_classifier import QwenMaterialClassifier, TwoStageMaterialClassifier
 
 type VLMPolicy = Literal["legacy", "card", "consensus", "open_world_logit"]
 VLM_POLICIES: Final[tuple[str, ...]] = get_args(VLMPolicy.__value__)
-type VLMBackend = Literal["qwen25_3b", "qwen3_mlx_8b"]
-VLM_BACKENDS: Final[tuple[str, ...]] = get_args(VLMBackend.__value__)
+type VLMBackend = str
+type MaterialJudgeFactory = Callable[[Path], MaterialJudge]
 _MATERIALS: Final[tuple[str, ...]] = get_args(MaterialLabel.__value__)
 
 # "B", "b.", "(B)", "B)" 처럼 글자 하나만 있는 응답
@@ -109,19 +109,25 @@ def parse_object_choice(raw: str, config: ObjectCardConfig) -> ObjectChoice | No
 
 
 class ObjectCardClassifier(LocalVLMClassifier):
-    """물체 이름 객관식 판정기. Qwen 백엔드는 주입된 `QwenMaterialClassifier`와 공유한다.
+    """물체 이름 객관식 판정기. 텍스트 생성 백엔드는 주입된 `qwen`과 공유한다.
 
     모델 로드 오류는 판정 전에 호출자에게 전파한다(실기 전 사전 로드로 확인).
     크롭별 생성 예외·파싱 실패·모르겠음은 숨기지 않고 `other` + `reason`으로 돌려준다.
     """
 
-    def __init__(self, qwen: TwoStageMaterialClassifier, *, config: ObjectCardConfig | None = None) -> None:
+    judge_id: str = "object_card"
+    supports_wrist_views: bool = False
+    supports_token_scores: bool = False
+
+    def __init__(self, qwen: MaterialJudge, *, config: ObjectCardConfig | None = None) -> None:
         super().__init__()
         self.qwen = qwen
         self.config = config or load_object_card_config()
 
     def load(self) -> None:
-        self.qwen.load()
+        load_fn = getattr(self.qwen, "load", None)
+        if callable(load_fn):
+            load_fn()
 
     def close(self) -> None:
         """별도 프로세스 백엔드(MLX 작업자)면 정리한다. 3B는 정리할 것이 없다."""
@@ -129,9 +135,12 @@ class ObjectCardClassifier(LocalVLMClassifier):
 
     def classify_crop(self, image_bgr: CropImage, hint: str = "") -> VLMResult:
         self.load()
+        generate = getattr(self.qwen, "generate_text", None) or getattr(self.qwen, "_generate", None)
+        if not callable(generate):
+            raise TypeError("물체 카드 판정기 백엔드는 generate_text(image, prompt)를 제공해야 합니다.")
         start = perf_counter()
         try:
-            raw = self.qwen._generate(_to_rgb(image_bgr), build_object_card_prompt(self.config, hint))
+            raw = generate(_to_rgb(image_bgr), build_object_card_prompt(self.config, hint))
         except Exception as exc:
             return VLMResult("other", None, None, (perf_counter() - start) * 1000, "local_vlm",
                              reason=f"error:{type(exc).__name__}: {exc}")
@@ -147,13 +156,19 @@ class ObjectCardClassifier(LocalVLMClassifier):
 class ConsensusClassifier(LocalVLMClassifier):
     """기존 판정기와 물체 카드를 모두 묻고, 둘이 같은 재질일 때만 채택한다. 불일치는 other 보류."""
 
-    def __init__(self, legacy: TwoStageMaterialClassifier, card: ObjectCardClassifier) -> None:
+    judge_id: str = "consensus"
+    supports_wrist_views: bool = False
+    supports_token_scores: bool = False
+
+    def __init__(self, legacy: MaterialJudge, card: ObjectCardClassifier) -> None:
         super().__init__()
         self.legacy = legacy
         self.card = card
 
     def load(self) -> None:
-        self.legacy.load()
+        load_fn = getattr(self.legacy, "load", None)
+        if callable(load_fn):
+            load_fn()
         self.card.load()
 
     def close(self) -> None:
@@ -176,30 +191,57 @@ class ConsensusClassifier(LocalVLMClassifier):
                          object_name=card.object_name, reason=reason, parts=(legacy, card))
 
 
-def build_base_classifier(model_path: Path, backend: str | None = None) -> TwoStageMaterialClassifier:
+def _build_qwen25_3b(model_path: Path) -> QwenMaterialClassifier:
+    return QwenMaterialClassifier(model_path)
+
+
+def _build_qwen3_mlx_8b(_model_path: Path) -> TwoStageMaterialClassifier:
+    from .qwen3_mlx_classifier import Qwen3MLXClassifier
+
+    return Qwen3MLXClassifier.from_config()
+
+
+MATERIAL_JUDGE_FACTORIES: dict[str, MaterialJudgeFactory] = {
+    "qwen25_3b": _build_qwen25_3b,
+    "qwen3_mlx_8b": _build_qwen3_mlx_8b,
+}
+VLM_BACKENDS: Final[tuple[str, ...]] = tuple(MATERIAL_JUDGE_FACTORIES)
+
+
+def register_material_judge(name: str, factory: MaterialJudgeFactory) -> None:
+    """재질 판정기 백엔드 팩토리를 등록한다(같은 이름이면 교체).
+
+    `factory(model_path: Path) -> MaterialJudge` 형태로 호출된다.
+    """
+    key = name.strip()
+    if not key:
+        raise ValueError("재질 판정기 백엔드 이름은 비어 있을 수 없습니다.")
+    if not callable(factory):
+        raise TypeError(f"재질 판정기 팩토리는 호출 가능해야 합니다: {factory!r}")
+    MATERIAL_JUDGE_FACTORIES[key] = factory
+
+
+def build_base_classifier(model_path: Path, backend: str | None = None) -> MaterialJudge:
     """생성 백엔드를 만든다. 미지정이면 `configs/vision.json`의 `vlm_backend`. 가중치·작업자는 아직 띄우지 않는다.
 
     `model_path`는 qwen25_3b의 safetensors 폴더다. qwen3_mlx_8b는 `qwen3_mlx` 설정의 폴더·파이썬을 쓴다.
     """
     if backend is None:
         backend = str(load_json_config("vision.json").get("vlm_backend", "qwen25_3b"))
-    if backend == "qwen25_3b":
-        return QwenMaterialClassifier(model_path)
-    if backend == "qwen3_mlx_8b":
-        from .qwen3_mlx_classifier import Qwen3MLXClassifier
-
-        return Qwen3MLXClassifier.from_config()
-    raise ValueError(f"알 수 없는 VLM 백엔드: {backend!r} (가능: {list(VLM_BACKENDS)})")
+    factory = MATERIAL_JUDGE_FACTORIES.get(backend)
+    if factory is None:
+        raise ValueError(f"알 수 없는 VLM 백엔드: {backend!r} (가능: {list(MATERIAL_JUDGE_FACTORIES)})")
+    return factory(model_path)
 
 
 def build_vlm_classifier(
     policy: str,
     model_path: Path,
     *,
-    qwen: TwoStageMaterialClassifier | None = None,
+    qwen: MaterialJudge | None = None,
     config: ObjectCardConfig | None = None,
     backend: str | None = None,
-) -> LocalVLMClassifier:
+) -> MaterialJudge:
     """정책별 판정기를 만든다. 모든 정책이 같은 생성 백엔드 인스턴스(모델 1개)를 쓴다. 아직 로드하지 않는다.
 
     `qwen`을 주지 않으면 `backend`(미지정 시 vision.json `vlm_backend`)로 백엔드를 고른다.
@@ -210,14 +252,15 @@ def build_vlm_classifier(
     if policy == "legacy":
         return qwen
     if policy == "open_world_logit":
-        from .qwen3_mlx_classifier import Qwen3MLXClassifier
         from .vlm_ood_router import HybridOODCascadeRouter, LogitOODCalibrator
 
-        if not isinstance(qwen, Qwen3MLXClassifier):
-            raise ValueError("open_world_logit 정책은 Qwen3 MLX 백엔드가 필요합니다.")
+        if not (getattr(qwen, "supports_token_scores", False) and callable(getattr(qwen, "score_first_token", None))):
+            raise ValueError("open_world_logit 정책은 토큰 점수(supports_token_scores/score_first_token)를 지원하는 백엔드가 필요합니다.")
         v_cfg = load_json_config("vision.json")
         cfg = (v_cfg.get("qwen3_mlx") or {}).get("logit_ood") or v_cfg.get("logit_ood") or {}
-        return HybridOODCascadeRouter(qwen, calibrator=LogitOODCalibrator(**cfg["calibrator"]),
+        return HybridOODCascadeRouter(qwen, calibrator=LogitOODCalibrator(**cfg["calibrator"]),  # type: ignore[arg-type]
                                       maha_hard_ood=cfg["maha_hard_ood"], override_margin=cfg["override_margin"])
+    if not (callable(getattr(qwen, "generate_text", None)) or callable(getattr(qwen, "_generate", None))):
+        raise ValueError(f"{policy} 정책은 텍스트 생성(generate_text)을 지원하는 백엔드가 필요합니다.")
     card = ObjectCardClassifier(qwen, config=config)
     return card if policy == "card" else ConsensusClassifier(qwen, card)
