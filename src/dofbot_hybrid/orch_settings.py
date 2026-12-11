@@ -109,7 +109,8 @@ class OrchestratorSettings:
     close_in_place: Mapping[str, Any] = field(default_factory=dict)  # 팔 고정·집게만 닫기(닫기 보상 생략) 대상 전략
     tall_neighbor_obstacle: Mapping[str, Any] = field(default_factory=dict)  # 세운 키 큰 이웃 외접 원기둥 장애물
     approach_via_lift: Mapping[str, Any] = field(default_factory=dict)  # 대기→위 대기가 이웃을 쓸면 들기 자세 경유
-    tall_first: Mapping[str, Any] = field(default_factory=dict)  # 세운 키 큰 물체 먼저 집기  # 누운 컵 몸통 감싸기 최소 기울기 우선 탐색
+    tall_first: Mapping[str, Any] = field(default_factory=dict)  # 세운 키 큰 물체 먼저 집기
+    lying_release: Mapping[str, Any] = field(default_factory=dict)  # 누운 물체 놓기: 판 바로 위·활짝 열기  # 누운 컵 몸통 감싸기 최소 기울기 우선 탐색
     lying_body_enclose_pad_raise_cm: Tuple[float, ...] = ()  # 누운 컵 몸통 감싸기가 접근 검사에 걸릴 때 패드를 올려 다시 볼 값(cm)
     regrasp_max_attempts: int = 0  # 빈손 닫힘 뒤 제자리 재파지 횟수(물체당)
     regrasp_variants: Tuple[Mapping[str, Any], ...] = ()  # 재파지 변형(순서대로 계획을 시도, 처음 통과한 것 1개)
@@ -204,6 +205,7 @@ def load_orchestrator_settings(profile: str = "conservative", n_objects: Optiona
         tall_neighbor_obstacle=dict(orch.get("tall_neighbor_obstacle") or {}),
         approach_via_lift=dict(orch.get("approach_via_lift") or {}),
         tall_first=dict(orch.get("tall_first") or {}),
+        lying_release=dict(orch.get("lying_release") or {}),
         lying_body_enclose_pad_raise_cm=tuple(float(v) for v in orch.get("lying_body_enclose_pad_raise_cm") or ()),
         profile_fallbacks=tuple(str(p) for p in orch.get("profile_fallbacks") or ()),
         profile_fallback_on_reasons=tuple(str(r) for r in orch.get("profile_fallback_on_reasons") or ()),

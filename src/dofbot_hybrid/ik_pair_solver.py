@@ -1447,6 +1447,19 @@ def _check_pick_segments(
     check_fn("후퇴→대기", retreat_q_c, park, s.others + (placed_c,), s.profile)
 
 
+def _lying_release_kwargs(s: _GraspSearch) -> dict:
+    """누운 딱딱한 물체 놓기(친구 조 원리): 판 바로 위로 맞춰 내리고 활짝 열기. 설정 orchestrator.json lying_release."""
+    cfg = dict(getattr(s.settings, "lying_release", {}) or {})
+    if (not cfg.get("enabled", False) or s.spec.upright_drop_max_tilt_deg is not None
+            or s.target.posture not in tuple(cfg.get("postures", ()))
+            or s.target.material not in tuple(cfg.get("materials", ()))):
+        return {}
+    out: dict = {"release_open_deg": float(cfg.get("open_deg", 5.0))}
+    if cfg.get("level_clear_cm") is not None:
+        out["level_release_clear_cm"] = float(cfg["level_clear_cm"])
+    return out
+
+
 def _approach_via_pose(s: _GraspSearch, pre_cand: IKSolution, drop_cand: DropPlan) -> Optional[Servo]:
     """접근 경유 자세: 이 후보의 들기 자세(집기점 위 운반 높이)에서 집게만 위 대기 열림으로. 설정 orchestrator.json approach_via_lift."""
     cfg = dict(getattr(s.settings, "approach_via_lift", {}) or {})
@@ -1560,6 +1573,7 @@ def _evaluate_candidate(
         attached=_attached_for_drop(s, grasp_closed_c),
         **({"upright_max_tilt_deg": s.spec.upright_drop_max_tilt_deg}
            if s.spec.upright_drop_max_tilt_deg is not None else {}),
+        **_lying_release_kwargs(s),
     )
     if not drop_cand.ok:
         s.drop_stage = "failed"

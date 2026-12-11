@@ -212,6 +212,8 @@ def plan_center_drop(
     allow_relaxed_edge_drop: bool = False,
     attached: Optional[AttachedObject] = None,
     upright_max_tilt_deg: Optional[float] = None,
+    release_open_deg: Optional[float] = None,
+    level_release_clear_cm: Optional[float] = None,
 ) -> DropPlan:
     """집은 물체를 5cm 색종이 중심으로 옮겨 놓는 경유점 계획을 생성한다.
 
@@ -224,6 +226,10 @@ def plan_center_drop(
     평가해 놓기 J5를 고른다. `polar_j1`도 놓인 OBB가 이웃 충돌/경계 침범이면 건너뛴다.
     생략하면 기존 동작(집기 J5 고정)과 동일하다.
     `upright_max_tilt_deg`가 주어지면 부착물의 바닥 축으로 중심·하단 여유를 맞추고 인접·적층 폴백 없이 검사한다.
+    `release_open_deg`: 놓을 때 이 각도까지 활짝 연다(구간 검사 실패 시 `open_deg`로 되돌림). 누운 물체가 40° 열림에서
+    손가락에 걸려 끌려가는 것 방지(orchestrator.json lying_release).
+    `level_release_clear_cm`: 부착물(`attached`) 최저점이 판 위 이 높이에 오도록 놓기 높이를 맞춘다(집을 때와 놓을 때
+    기울기 차이로 한쪽 끝이 먼저 닿아 밀리는 것 방지, 너무 높으면 내림).
     """
     open_j6 = gripper_open_deg(profile=profile) if open_deg is None else float(open_deg)
     cfg = load_sheets_5cm()
@@ -364,6 +370,22 @@ def plan_center_drop(
         )
         if sol is None or not _drop_floor_ok(sol.servo_deg):
             return None
+        if level_release_clear_cm is not None and attached is not None:
+            # 판 바로 위: 쥔 물체 최저점을 판 위 level_release_clear_cm에 맞춘다(2회 반복 보정).
+            for _ in range(2):
+                low = float(attached.world_pts_cm(sol.servo_deg)[:, 2].min())
+                dz = float(level_release_clear_cm) - low
+                if abs(dz) <= 0.05:
+                    break
+                z_new = round(z_try + dz, 2)
+                sol_new = solve_continuous_pitch(
+                    px, py, z_new, profile=profile, preferred_mode="auto", j5_deg=j5_try,
+                    gripper_deg=j6_deg, pitch_candidates=tilts, min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
+                    min_servo_j34_deg=min_j34, preferred_tilt_deg=grasp_tilt, also_check_open_deg=open_j6,
+                )
+                if sol_new is None or not _drop_floor_ok(sol_new.servo_deg):
+                    break
+                sol, z_try = sol_new, z_new
         if strict_obb and optimizer is not None and held_footprint is not None and choice is not None:
             actual = (sol.tip_cm[0] - TIP_CORR_CM[0], sol.tip_cm[1] - TIP_CORR_CM[1])
             actual_choice = optimizer.evaluate(
@@ -636,24 +658,38 @@ def plan_center_drop(
             if lift_sol is None or above_sol is None:
                 continue
 
-            # 열림 후 수직 후퇴 자세 (집게 열림 J6 = park_pose_deg[5])
-            retreat_q = tuple(above_sol.servo_deg[:5]) + (open_j6,)
-            drop_open_q = tuple(drop_q[:5]) + (open_j6,)
-
-            segs = [
+            carry_segs = [
                 (grasp_servo_deg, lift_sol.servo_deg),
                 (lift_sol.servo_deg, above_sol.servo_deg),
                 (above_sol.servo_deg, drop_q),
-                (drop_q, drop_open_q),  # 놓는 높이에서 집게 열기(손가락이 벌어지며 이웃·바닥 간섭 여부)
-                (drop_open_q, retreat_q),
             ]
             ok = True
-            for s0, s1 in segs:
+            for s0, s1 in carry_segs:
                 rep = check_segment(s0, s1, neighbors=neighbors, steps=31, profile=profile)
                 if not rep.ok:
                     ok = False
                     last_err = rep.reason
                     break
+            rel_j6 = open_j6
+            if ok:
+                # 열림 후 수직 후퇴 자세. 활짝 열기(release_open_deg) 먼저, 막히면 기본 열림(park_pose_deg[5]).
+                rel_opts = [float(release_open_deg)] if release_open_deg is not None else []
+                rel_opts += [open_j6] if open_j6 not in rel_opts else []
+                ok = False
+                for rel_j6 in rel_opts:
+                    retreat_q = tuple(above_sol.servo_deg[:5]) + (rel_j6,)
+                    drop_open_q = tuple(drop_q[:5]) + (rel_j6,)
+                    rel_ok = True
+                    for s0, s1 in ((drop_q, drop_open_q), (drop_open_q, retreat_q)):  # 놓는 높이에서 열기·수직 후퇴
+                        rep = check_segment(s0, s1, neighbors=neighbors, steps=31, profile=profile)
+                        if not rep.ok:
+                            rel_ok = False
+                            last_err = rep.reason
+                            break
+                    if rel_ok:
+                        ok = True
+                        break
+            segs = carry_segs
             if ok and held_sweep and attached is not None:
                 for k_seg, (s0, s1) in enumerate(segs[:3]):
                     ok_h, why_h = HeldObjectSweepChecker.check(
@@ -679,7 +715,7 @@ def plan_center_drop(
                     drop_z_cm=round(z_try, 2),
                     carry_height_cm=ch,
                     waypoints_servo=(lift_sol.servo_deg, above_sol.servo_deg, tuple(drop_q), retreat_q),
-                    gripper_open_deg=open_j6,
+                    gripper_open_deg=rel_j6,
                     drop_open_servo=drop_open_q,
                     drop_j5_real_deg=round(float(drop_j5), 2),
                     orientation=orient,
