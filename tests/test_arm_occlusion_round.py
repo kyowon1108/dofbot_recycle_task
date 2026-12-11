@@ -149,3 +149,28 @@ def test_center_inside_own_sheet_is_success_even_if_drop_target_differs() -> Non
     plan = SimpleNamespace(target=origin, drop=SimpleNamespace(target_xy_cm=(5.0, 23.4)))
     verified, reason = round_script._evaluate_after_pick(DetectionBatch([placed], {}, {}), plan, None)
     assert verified, reason
+
+
+def test_cleared_after_drop_counts_as_success() -> None:
+    """2026-12-12 사용자 결정: 놓은 뒤 사람이 치워 판 어디에도 안 보이면 성공(색종이 점유로는 표시하지 않음)."""
+    origin = _obj(1, 10.0, 18.0)
+    other = _obj(2, -8.0, 12.0, "vinyl")
+    plan = SimpleNamespace(target=origin, drop=SimpleNamespace(target_xy_cm=(-0.1, 23.4)))
+    verified, reason = round_script._evaluate_after_pick(
+        DetectionBatch([other], {}, {}), plan, DetectionBatch([origin, other], {}, {}),
+    )
+    assert verified, reason
+    assert reason.startswith(round_script.CLEARED_REASON_PREFIX)
+
+
+def test_dropped_elsewhere_on_mat_is_not_cleared_success() -> None:
+    """운반 중 매트 위 다른 곳에 떨어지면(직전 장면에 없던 새 검출) 치워짐 성공으로 치지 않는다."""
+    origin = _obj(1, 10.0, 18.0)
+    other = _obj(2, -8.0, 12.0, "vinyl")
+    fallen = _obj(7, 5.0, 14.0)
+    plan = SimpleNamespace(target=origin, drop=SimpleNamespace(target_xy_cm=(-0.1, 23.4)))
+    verified, reason = round_script._evaluate_after_pick(
+        DetectionBatch([other, fallen], {}, {}), plan, DetectionBatch([origin, other], {}, {}),
+    )
+    assert not verified, reason
+    assert "new_elsewhere" in reason

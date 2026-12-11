@@ -190,7 +190,48 @@ def _evaluate_after_pick(
     still_at_origin = _origin_still_present(v_batch, plan.target, prev_batch)
     verified = bool(at_drop and not still_at_origin)
     reason = f"at_drop={at_drop}(same={at_drop_same},{'sheet' if strict else 'radius'}),moved_away={not still_at_origin}"
+    if not verified and not still_at_origin:
+        cleared, why = _cleared_after_drop(v_batch, plan, prev_batch)
+        if cleared:
+            return True, f"{CLEARED_REASON_PREFIX}({why}),{reason}"
+        reason = f"{reason},{why}"
     return verified, reason
+
+
+CLEARED_REASON_PREFIX = "cleared_after_drop"
+
+
+def _cleared_after_drop(
+    v_batch: DetectionBatch,
+    plan: PickPlan,
+    prev_batch: Optional[DetectionBatch],
+) -> Tuple[bool, str]:
+    """원래 자리에서 사라졌는데 판 어디에도 새 물체가 없으면 놓은 뒤 사람(채점자)이 치운 것으로 본다.
+
+    2026-12-12 사용자 결정: "우리가 물체를 치웠을 때 그냥 아예 안 보이면 성공". 2차 6물체 실기 녹화에서 놓기 직후 손이
+    물체를 가져가 대기 자세 검증 사진에 색종이가 비어 6개 모두 실패로 기록됐다. 운반 중 매트 위 다른 곳에 떨어진 경우는
+    직전 장면에 없던 새 검출(저신뢰·재질 무관 포함)로 걸러 실패로 둔다. 매트 밖 낙하는 사진 한 장으로 치움과 구분할 수
+    없어 성공으로 친다(사용자 결정). 설정 orchestrator.json arrival_verify.
+    """
+    cfg = dict(load_json_config("orchestrator.json").get("arrival_verify") or {})
+    if not cfg.get("allow_cleared_as_success", False):
+        return False, "cleared_off"
+    radius = float(cfg.get("new_object_match_radius_cm", 4.0))
+    min_conf = float(cfg.get("new_object_min_conf", 0.25))
+    old = [
+        (float(o.x_cm), float(o.y_cm))
+        for o in (prev_batch.objects if prev_batch is not None else ())
+        if o.track_id != plan.target.track_id
+    ]
+    fresh = [
+        o for o in v_batch.objects
+        if (float(o.confidence) >= min_conf or o.source == "open_world")
+        and not any(math.hypot(float(o.x_cm) - px, float(o.y_cm) - py) <= radius for px, py in old)
+    ]
+    if fresh:
+        o = fresh[0]
+        return False, f"new_elsewhere={o.material}@({float(o.x_cm):.1f},{float(o.y_cm):.1f})"
+    return True, "사라짐·판 위 새 물체 없음"
 
 
 def _origin_still_present(batch: DetectionBatch, target: DetectedObject, prior: DetectionBatch | None) -> bool:
@@ -762,6 +803,7 @@ class LiveVisionSession:
         self.latest_depth: Dict[int, Dict[str, Any]] = {}
         self.depth_scene_cache: Dict[str, Any] = {"valid": False, "details": {}}
         self.occupied_sheets: Set[str] = set()
+        self.last_verify_cleared = False  # 직전 도착 검증이 '놓은 뒤 치워짐'으로 성공했는지
         self.stationary_cache = _StationaryVisionCache()
         self.grasp_center_shift_log: List[Dict[str, Any]] = []
         self.latent_shadow_log: List[Dict[str, Any]] = []
@@ -1191,6 +1233,7 @@ class LiveVisionSession:
     def after_pick_check(self, plan: PickPlan) -> bool:
         verified = False
         reason = "unverified"
+        self.last_verify_cleared = False
         self.stationary_cache.invalidate()
         v_frame = None
         v_batch = None
@@ -1222,7 +1265,9 @@ class LiveVisionSession:
         except Exception as exc:
             reason = f"verify_err:{exc}"
 
-        if verified:
+        # 치워져서 성공한 경우 색종이는 실제로 비어 있으므로 점유로 표시하지 않는다(같은 재질 두 번째 물체를 그대로 놓음).
+        self.last_verify_cleared = bool(verified and reason.startswith(CLEARED_REASON_PREFIX))
+        if verified and not self.last_verify_cleared:
             self.occupied_sheets.add(plan.target.material)
         if v_frame is not None and v_batch is not None:
             cache_batch = v_batch if detect_occupied == self.occupied_sheets else None

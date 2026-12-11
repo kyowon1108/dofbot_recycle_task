@@ -629,8 +629,11 @@ class OracleOrchestrator(PickExecutor):
                 if mem.pull_attempts[spot] >= int(pull_cfg.get("max_attempts_per_spot", 2)):
                     mem.missed_spots.add(spot)
         elif res.success:
-            mem.placed_materials.add(plan.target.material)
-            if plan.target.material in self.settings.sheet_centers_cm:
+            # 놓은 뒤 치워져서 성공한 경우(도착 검증 last_verify_cleared)는 색종이가 비어 있으므로 배치 완료 기억에 넣지 않는다.
+            cleared = bool(getattr(getattr(self.success_fn, "__self__", None), "last_verify_cleared", False))
+            if not cleared:
+                mem.placed_materials.add(plan.target.material)
+            if not cleared and plan.target.material in self.settings.sheet_centers_cm:
                 sx, sy = self.settings.sheet_centers_cm[plan.target.material]
                 dx, dy = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
                 if "adjacent" in str(plan.drop.method) or math.hypot(dx - sx, dy - sy) > 2.6:
