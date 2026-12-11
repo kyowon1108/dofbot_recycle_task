@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import math
 from types import SimpleNamespace
-from dataclasses import dataclass, replace
-from typing import Any, Callable, List, Mapping, Optional, Sequence, Set, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import get_arm_profile, load_json_config
 from .drop_orientation import HeldObjectFootprint
@@ -36,6 +36,7 @@ from .kinematics import (
     pad_center_cm,
     pad_mid_offset_cm,
     solve_continuous_pitch,
+    solution_with_gripper,
     solve_continuous_pitch_candidates,
     tcp_of,
     tip_state,
@@ -169,6 +170,7 @@ class _GraspSearch:
     regrasp_ref_j5: Optional[float] = None
     use_cosolve: bool = False
     drop_stage: Optional[str] = None  # 직전 후보의 놓기 단계 결과: None(놓기 전 실패)·"failed"·"ok"
+    approach_via: Dict[int, Servo] = field(default_factory=dict)  # id(위 대기 IKSolution) → 높은 경유 자세(이웃 쓸림 회피)
 
     @property
     def profile(self) -> str:
@@ -700,8 +702,34 @@ def _top_clear_low_z(spec: GraspTargetSpec, cand: IKSolution, gripper_deg: float
     return float(pts[over, 2].min())
 
 
+def _close_in_place(s: _GraspSearch) -> bool:
+    """팔 고정·집게만 닫기(닫기 보상 생략) 대상인지. 설정 orchestrator.json close_in_place."""
+    cfg = dict(getattr(s.settings, "close_in_place", {}) or {})
+    return bool(cfg.get("enabled", False)) and s.spec.grasp_primitive in tuple(cfg.get("primitives", ()))
+
+
+def _in_place_contact_j6(s: _GraspSearch, open_cand: IKSolution) -> float:
+    """제자리 닫기에서 손가락이 직육면체에 처음 닿는 J6(물체를 잡으면 집게는 여기서 멈춘다)."""
+    narrow, major = float(s.spec.cuboid_dims_cm[0]), float(s.spec.cuboid_dims_cm[1])
+    eff = PaperPackPolicy.fk_side_eff_width_cm(open_cand.real_deg[:5], narrow, major, float(s.spec.cuboid_yaw_deg))
+    try:
+        j6 = float(close_angle_for_width(eff, 1.0))
+    except ValueError:
+        return float(s.close_deg)
+    return min(max(j6, float(s.open_deg)), float(s.close_deg))
+
+
 def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IKSolution) -> Optional[str]:
     """열린·닫힌 집기 자세 모두 직육면체 3D 몸체(우선) 또는 세운 원통 윗면 여유를 지키는지 본다."""
+    if s.spec.cuboid_dims_cm is not None and s.spec.cuboid_yaw_deg is not None and _close_in_place(s):
+        # 제자리 닫기: 팔이 움직이지 않으므로 닫힘 몸체 검사는 손가락이 팩에 닿는 J6에서 한다(끝까지 닫힌 빈손 모양이 아니라).
+        xy = s.spec.top_clear_xy_cm or s.spec.target_xy_cm
+        j6c = _in_place_contact_j6(s, open_cand)
+        cnt = RigidCuboidBodyChecker.inside_count(
+            closed_cand.real_deg[:5], j6c, float(xy[0]), float(xy[1]),
+            float(s.spec.cuboid_yaw_deg), tuple(s.spec.cuboid_dims_cm),
+        )
+        return f"직육면체 몸체 침범(제자리 닫힘 접촉 J6 {j6c:.0f}°: 몸체 {cnt}점 충돌)" if cnt > 0 else None
     if s.spec.cuboid_dims_cm is not None and s.spec.cuboid_yaw_deg is not None:
         wide = _task1_wide_side(s.target, s.spec)
         if wide is not None and float(s.open_deg) < _GRIP_MODEL_MIN_J6 and bool(
@@ -842,6 +870,12 @@ def _general_pair(
             closed_cand,
         ), None
 
+    close_in_place = _close_in_place(s)
+
+    def _in_place_closed(open_cand: IKSolution) -> Optional[IKSolution]:
+        # 제자리 닫기: 팔은 열린 자세 그대로, 집게(J6)만 닫는다(닫기 보상으로 팔이 뒤로 빠지며 팩을 놓치는 것 방지).
+        return solution_with_gripper(open_cand, s.close_deg, min_pad_low_cm=s.min_low_pad)
+
     def _try_mode(pref_mode: str) -> Tuple[Optional[_IKPair], Optional[str]]:
         is_side = s.spec.grasp_primitive == "side_enclose"
         open_cand = solve_continuous_pitch(
@@ -860,6 +894,24 @@ def _general_pair(
         )
         if open_cand is None:
             return None, None
+        if close_in_place:
+            # 제자리 닫기: 손가락이 팩에 닿는 J6에서 패드가 목표점에 오도록 팔 자세를 풀고, 그 팔 자세로 열고 닫는다.
+            j6c = _in_place_contact_j6(s, open_cand) if s.spec.cuboid_dims_cm is not None and s.spec.cuboid_yaw_deg is not None else float(s.close_deg)
+            t_sig = _signed_tilt(open_cand)
+            contact = solve_continuous_pitch(
+                s.tx, s.ty, pad_z_cand, profile=s.profile, preferred_mode="auto" if is_side else pref_mode,
+                j5_deg=j5_deg, gripper_deg=j6c,
+                pitch_candidates=[float(round(t_sig) + dt) for dt in (0, -2, 2, -4, 4, -6, 6)],
+                pad_offset_cm=open_off, min_pad_low_cm=s.min_low_pad, min_servo_j34_deg=s.min_j34,
+                preferred_tilt_deg=t_sig,
+            )
+            if contact is None:
+                return None, None
+            open_ip = solution_with_gripper(contact, s.open_deg, min_pad_low_cm=s.min_low_pad)
+            closed_ip = _in_place_closed(contact)
+            if open_ip is None or closed_ip is None:
+                return None, None
+            return _eval_pair("auto" if is_side else pref_mode, open_ip, closed_ip, [round(t_sig)])
         t_open_signed = _signed_tilt(open_cand)
         close_tilts = (
             (side_pitches or [float(round(t_open_signed) + dt) for dt in (0, -2, 2, -4, 4, -6, 6)])
@@ -885,6 +937,8 @@ def _general_pair(
         return _eval_pair("auto" if is_side else pref_mode, open_cand, closed_cand, close_tilts)
 
     def _try_cosolve_mode(pref_mode: str) -> Tuple[Optional[_IKPair], Optional[str]]:
+        if close_in_place:
+            return _try_mode(pref_mode)  # 제자리 닫기는 닫힘 기울기를 따로 풀지 않는다
         is_side = s.spec.grasp_primitive == "side_enclose"
         open_cands = solve_continuous_pitch_candidates(
             s.tx,
@@ -1376,12 +1430,30 @@ def _check_pick_segments(
         check_fn("재파지 상승", start_servo, lift_q, s.others, s.profile)
         check_fn("재파지 열기", lift_q, pre_cand.servo_deg, s.others, s.profile)
     else:
-        check_fn("시작→위 대기", start_servo, pre_cand.servo_deg, s.others + (target_obs,), s.profile)
+        try:
+            check_fn("시작→위 대기", start_servo, pre_cand.servo_deg, s.others + (target_obs,), s.profile)
+        except PlanError as exc:
+            via = _approach_via_pose(s, pre_cand, drop_cand)
+            if via is None or "이웃" not in str(exc):
+                raise
+            # 대기→위 대기 직선 경로가 이웃(세운 팩 등)을 쓸면: 대상 위 높은 자세(들기 자세)로 먼저 간 뒤 내려간다.
+            check_fn("시작→높은 위 대기", start_servo, via, s.others + (target_obs,), s.profile)
+            check_fn("높은 위 대기→위 대기", via, pre_cand.servo_deg, s.others + (target_obs,), s.profile)
+            s.approach_via[id(pre_cand)] = via
     if pre_insert_q is not None:
         check_fn("위 대기→림 진입 대기", pre_cand.servo_deg, pre_insert_q, s.others, s.profile)
     else:
         check_fn("위 대기→집기", pre_cand.servo_deg, grasp_open_c, s.others, s.profile)
     check_fn("후퇴→대기", retreat_q_c, park, s.others + (placed_c,), s.profile)
+
+
+def _approach_via_pose(s: _GraspSearch, pre_cand: IKSolution, drop_cand: DropPlan) -> Optional[Servo]:
+    """접근 경유 자세: 이 후보의 들기 자세(집기점 위 운반 높이)에서 집게만 위 대기 열림으로. 설정 orchestrator.json approach_via_lift."""
+    cfg = dict(getattr(s.settings, "approach_via_lift", {}) or {})
+    if not cfg.get("enabled", False) or not drop_cand.waypoints_servo:
+        return None
+    lift_q = tuple(drop_cand.waypoints_servo[0])
+    return tuple(float(v) for v in lift_q[:5]) + (float(pre_cand.servo_deg[5]),)
 
 
 def _attached_for_drop(s: _GraspSearch, grasp_closed_c: Sequence[float]) -> Optional[AttachedObject]:
@@ -1614,13 +1686,16 @@ def _assemble_steps(
     park: Servo,
     regrasp_j6: Optional[float] = None,
     lying_place: Optional[Mapping[str, Any]] = None,
+    approach_via: Optional[Servo] = None,
 ) -> Tuple[MoveStep, ...]:
     """3-6: 위 대기 → (림 진입 대기) → 집기 하강 → (중간 닫기) → 닫기 → 들기 → 운반 → 놓는 높이 → 열기 → 후퇴 → 대기."""
     _tip_z0, _grasp, pregrasp, pre_insert_q, drop, grasp_closed, grasp_open, grasp_mid, _pad_z = chosen
     lift_q, above_q, drop_q, retreat_q = drop.waypoints_servo
 
     if regrasp_j6 is None:
-        approach_steps: List[MoveStep] = [MoveStep("approach", "위 대기", tuple(pregrasp.servo_deg))]
+        approach_steps: List[MoveStep] = (
+            [MoveStep("approach", "높은 위 대기", tuple(approach_via))] if approach_via is not None else []
+        ) + [MoveStep("approach", "위 대기", tuple(pregrasp.servo_deg))]
         if pre_insert_q is not None:
             approach_steps.append(MoveStep("approach", "림 진입 대기", pre_insert_q))
         approach_steps.append(MoveStep("approach", "집기 하강", grasp_open))

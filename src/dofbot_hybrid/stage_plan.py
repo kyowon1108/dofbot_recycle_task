@@ -506,6 +506,7 @@ def _plan_with_spec(
         steps=_assemble_steps(
             chosen, tuple(settings.park_pose_deg), float(start_servo[5]) if regrasp_from_grasp else None,
             lying_place=lying_place,
+            approach_via=None if regrasp_from_grasp else search.approach_via.get(id(pregrasp)),
         ),
         strategy_primitive=spec.grasp_primitive,
         requires_wrist_check=bool(spec.requires_wrist_check),

@@ -618,6 +618,47 @@ def solve_continuous_pitch_candidates(
     return scored
 
 
+def solution_with_gripper(sol: IKSolution, gripper_deg: float, *, min_pad_low_cm: float = 0.0) -> Optional[IKSolution]:
+    """팔(J1~J5)은 그대로 두고 집게(J6)만 바꾼 자세의 IKSolution. 바닥·어깨 부하 한계를 넘으면 None.
+
+    제자리 닫기(orchestrator.json close_in_place)용: 닫으며 손끝이 앞으로 나오는 만큼 팔을 뒤로 빼는 닫기 보상을 하지 않는다.
+    """
+    prof = get_arm_profile(sol.profile)
+    limits = prof["limits"]
+    load_limit = float(prof["max_shoulder_load"]) * float(prof["ik_load_ratio"])
+    safety_cfg = load_safety_config()
+    plan_body_cm = float(safety_cfg["body_floor_cm"]) + float(safety_cfg["planning_body_margin_cm"])
+    eff_pad_floor = max(float(safety_cfg["pad_floor_cm"]) + float(safety_cfg["planning_pad_margin_cm"]), float(min_pad_low_cm))
+    real = list(sol.real_deg[:5]) + [float(gripper_deg)]
+    servo = real_to_servo(real)
+    if not all(lo <= a <= hi for a, (lo, hi) in zip(servo, limits)):
+        return None
+    real_arr = np.array([real], dtype=float)
+    arm_pts, arm_dir, t_j5 = arm_geometry_batch(real_arr)
+    _, _, body_arr, pad_arr = gripper_low_points_cm_batch(real_arr, t_j5)
+    body_low, pad_low = float(body_arr[0]), float(pad_arr[0])
+    load = float(shoulder_load_batch(arm_pts)[0])
+    if body_low < plan_body_cm or pad_low < eff_pad_floor or load > load_limit:
+        return None
+    tip_m = arm_pts[0, -1]
+    d = arm_dir[0]
+    actual_tilt = math.degrees(math.atan2(math.hypot(float(d[0]), float(d[1])), -float(d[2])))
+    return IKSolution(
+        servo_deg=tuple(round(v, 3) for v in servo),
+        real_deg=tuple(round(v, 3) for v in real),
+        tilt_from_vertical_deg=round(actual_tilt, 2),
+        below_horizontal_deg=round(90.0 - actual_tilt, 2),
+        approach_class=classify_approach(actual_tilt),
+        shoulder_load=round(load, 2),
+        body_low_cm=round(body_low, 3),
+        pad_low_cm=round(pad_low, 3),
+        tip_cm=(round(float(tip_m[0]) * 100.0, 2), round(float(tip_m[1]) * 100.0, 2), round(float(tip_m[2]) * 100.0, 2)),
+        elbow_up=sol.elbow_up,
+        profile=sol.profile,
+        signed_tilt_deg=sol.signed_tilt_deg,
+    )
+
+
 def solve_continuous_pitch(
     x_cm: float,
     y_cm: float,

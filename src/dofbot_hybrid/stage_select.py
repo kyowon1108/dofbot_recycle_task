@@ -86,8 +86,25 @@ def object_obstacle(obj: DetectedObject, settings: OrchestratorSettings, *, x_cm
     )
 
 
+def _tall_neighbor_radius(obj: DetectedObject, settings: OrchestratorSettings) -> Optional[float]:
+    """세운 키 큰 이웃(넘어지기 쉬움)의 외접 원기둥 반경(cm). 대상 아님이면 None. 설정 orchestrator.json tall_neighbor_obstacle."""
+    cfg = dict(getattr(settings, "tall_neighbor_obstacle", {}) or {})
+    if not cfg.get("enabled", False) or float(obj.height_cm) < float(cfg.get("min_height_cm", 8.0)):
+        return None
+    w, l = max(float(obj.width_cm), 0.5), max(float(obj.length_cm), 0.5)
+    return 0.5 * math.hypot(w, l) + settings.obstacle_margin_cm + float(cfg.get("extra_margin_cm", 0.0))
+
+
 def object_obstacles(obj: DetectedObject, settings: OrchestratorSettings) -> Tuple[Obstacle, ...]:
-    """이웃 장애물 목록. `multi_cylinder_obstacles.enabled`(기본 꺼짐)이면 장축비 1.5 이상 물체를 2~3개 원기둥으로 나눈다(D2.1)."""
+    """이웃 장애물 목록. `multi_cylinder_obstacles.enabled`(기본 꺼짐)이면 장축비 1.5 이상 물체를 2~3개 원기둥으로 나눈다(D2.1).
+
+    세운 키 큰 이웃(`tall_neighbor_obstacle`)은 모서리까지 덮는 외접 원기둥 1개로 본다(기하평균 반경은 모서리를 못 덮음).
+    """
+    tall_r = _tall_neighbor_radius(obj, settings)
+    if tall_r is not None:
+        base = object_obstacle(obj, settings)
+        return (Obstacle(x_cm=base.x_cm, y_cm=base.y_cm, radius_cm=max(base.radius_cm, tall_r),
+                         height_cm=base.height_cm, name=base.name),)
     parts = ElongatedObstacleDecomposer.parts(obj, settings.obstacle_margin_cm)
     if not parts:
         return (object_obstacle(obj, settings),)
@@ -693,9 +710,21 @@ def select_candidates(
     ranked_snapshot = list(ranked)
     crowded = _crowded_ids(ranked_snapshot, settings, footprint_fn, notes)
     blocks_cnt, blocked_by_cnt = _meridian_blocking_graph(ranked_snapshot, settings, notes)
+    tall_cfg = dict(getattr(settings, "tall_first", {}) or {})
+    tall_min = float(tall_cfg.get("min_height_cm", 8.0)) if tall_cfg.get("enabled", False) else None
+
+    def _tall(obj: DetectedObject) -> bool:
+        return tall_min is not None and float(obj.height_cm) >= tall_min
+
+    if tall_min is not None:
+        for _, obj in ranked:
+            if _tall(obj):
+                notes.append(f"{obj.material}#{obj.track_id} 높이 {float(obj.height_cm):.1f}cm 세운 물체 → 먼저 집기(넘어뜨림 방지)")
     ranked.sort(
         key=lambda item: (
             not item[0],
+            # 세운 키 큰 물체(세운 종이팩) 먼저: 다른 물체를 옮기다 넘어뜨리지 않게(2026-12-12 실기 요플레 접근 중 넘어짐).
+            not _tall(item[1]),
             # 자기 색종이가 이미 차 있는 물체는 뒤로 미룬다(2026-12-11 실기: 종이팩이 파랑을 차지한 뒤 종이공이 바로 색종이
             # 밖 인접 놓기 → 시험 실패). 6개 세트는 재질마다 2개라 다른 재질을 먼저 옮기는 동안 채점자가 성공 물체를 치울
             # 시간이 생긴다(과제 PDF: 성공 물체를 색종이에서 제거). 놓기 점유 판정은 그때의 카메라 관측으로 다시 한다.
