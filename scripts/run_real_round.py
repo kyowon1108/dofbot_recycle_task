@@ -33,6 +33,7 @@ urllib.request.install_opener(build_opener(ProxyHandler({})))
 
 from dofbot_hybrid.collector import EpisodeRecorder
 from dofbot_hybrid.config import PACKAGE_ROOT, load_json_config, load_task_spec
+from dofbot_hybrid.placement import inside_sheet
 from dofbot_hybrid.depth_height import (
     correct_box_sidewall_geometry,
     estimate_moge2_scene_details,
@@ -44,8 +45,10 @@ from dofbot_hybrid.hw_client import HardwareClient
 from dofbot_hybrid.perception.geometry import RimPatchGate
 from dofbot_hybrid.perception import DetectorFactory, PROPOSAL_BACKENDS, SceneDetector
 from dofbot_hybrid.perception.active_peek import ActivePeekController
+from dofbot_hybrid.perception.arm_masker import ArmSilhouette, OcclusionMap, RobotArmMasker, project_object_arm_support
 from dofbot_hybrid.perception.camera_checkpoint import DetectorDriftSession, ReadArm
 from dofbot_hybrid.perception.detectors import HybridDetectionBatch
+from dofbot_hybrid.perception.nadir_geometry import VirtualNadirProjector
 from dofbot_hybrid.latent_classifier import (
     LATENT_MODES,
     build_latent_classifier,
@@ -81,7 +84,7 @@ from dofbot_hybrid.pipeline.decision_log import NullSink, RoundDecisionLog
 from dofbot_hybrid.qwen_material_classifier import QwenMaterialClassifier, TwoStageMaterialClassifier, make_two_panel_crop
 from dofbot_hybrid.safety import check_segment, is_spot_visible
 from dofbot_hybrid.stage_select import (
-    RoundVLMInputs, VLMCacheKey, VLM_OTHER_POLICIES, invalidate_vlm_cache, prune_vlm_cache,
+    RoundVLMInputs, VLMCacheKey, VLM_OTHER_POLICIES, invalidate_vlm_cache, on_sheet, prune_vlm_cache,
 )
 from dofbot_hybrid.vision_bridge import DetectedObject, VLMResult, VisionBridge
 from dofbot_hybrid.vlm_ood_router import VisualInputs
@@ -122,12 +125,12 @@ def _prior_same_xy_for(
     ]
 
 
-def _is_prior_same_neighbor(
+def _is_prior_neighbor(
     obj: DetectedObject,
     origin_xy: Tuple[float, float],
     prior_same_xy: Sequence[Tuple[float, float]],
 ) -> bool:
-    """검출 물체가 직전 프레임의 동일 재질 이웃 위치(<=2.2cm)에 해당하고 원래 목표점보다 이웃에 더 가까운지."""
+    """검출 물체가 직전 이웃 위치(<=2.2cm)에 해당하고 원래 목표점보다 그 이웃에 더 가까운지."""
     ox, oy = float(obj.x_cm), float(obj.y_cm)
     gx, gy = float(origin_xy[0]), float(origin_xy[1])
     d_origin = math.hypot(ox - gx, oy - gy)
@@ -143,12 +146,19 @@ def _evaluate_after_pick(
     plan: PickPlan,
     prev_batch: Optional[DetectionBatch],
 ) -> Tuple[bool, str]:
-    """놓기 후 목표 색종이 위 안착 및 원래 자리 이탈 여부를 판정한다(인접 동종 이웃·기존 도착점 물체 제외)."""
+    """놓기 후 자기 색종이 위 안착 및 원래 자리 이탈 여부를 판정한다(인접 동종 이웃·기존 도착점 물체 제외).
+
+    시험 성공은 물체 중심이 **자기 재질 색종이 사각형 안**(`placement.inside_sheet`)일 때만이다. 놓기 목표점(인접 놓기면
+    색종이 밖)은 기준으로 쓰지 않는다(2026-12-11 Codex 6종 검토 공통 P0). 색종이 좌표가 없는 재질만 예전 반경 판정.
+    """
     drop_objs = [o for o in v_batch.objects if float(o.confidence) >= DROP_VERIFY_MIN_CONF or o.source == "open_world"]
-    tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
-    gx, gy = float(plan.target.x_cm), float(plan.target.y_cm)
-    same_place_drop = math.hypot(tx - gx, ty - gy) <= 4.5
-    prior_same_xy = _prior_same_xy_for(prev_batch, plan.target)
+    mat = plan.target.material
+    sheets_cfg = load_json_config("sheets_5cm.json")
+    strict = mat in (sheets_cfg.get("bins") or {})
+    if strict:
+        tx, ty = (float(v) for v in sheets_cfg["bins"][mat]["center_cm"])
+    else:
+        tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
     prior_drop_xy = [
         (float(o.x_cm), float(o.y_cm))
         for o in (prev_batch.objects if prev_batch is not None else ())
@@ -157,31 +167,155 @@ def _evaluate_after_pick(
     ]
 
     def _is_preexisting_at_drop(obj: DetectedObject) -> bool:
-        if same_place_drop or not prior_drop_xy:
-            return False
         return any(math.hypot(float(obj.x_cm) - px, float(obj.y_cm) - py) <= 2.2 for px, py in prior_drop_xy)
 
-    at_drop_same = any(
-        o.material == plan.target.material
-        and not _is_preexisting_at_drop(o)
-        and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_SAME_MAT_RADIUS_CM
-        for o in drop_objs
-    )
-    at_drop_any = any(
-        not _is_preexisting_at_drop(o)
-        and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_ANY_MAT_RADIUS_CM
-        for o in drop_objs
-    )
+    if strict:
+        # 재질 라벨이 흔들려도(종이공↔기타 등) 새로 나타난 물체의 중심이 자기 색종이 사각형 안이면 안착
+        fresh = [o for o in drop_objs if not _is_preexisting_at_drop(o) and inside_sheet(mat, o.x_cm, o.y_cm, sheets_cfg=sheets_cfg)]
+        at_drop_same = any(o.material == mat for o in fresh)
+        at_drop_any = bool(fresh)
+    else:
+        at_drop_same = any(
+            o.material == plan.target.material
+            and not _is_preexisting_at_drop(o)
+            and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_SAME_MAT_RADIUS_CM
+            for o in drop_objs
+        )
+        at_drop_any = any(
+            not _is_preexisting_at_drop(o)
+            and math.hypot(o.x_cm - tx, o.y_cm - ty) <= DROP_VERIFY_ANY_MAT_RADIUS_CM
+            for o in drop_objs
+        )
     at_drop = bool(at_drop_same or at_drop_any)
-    still_at_origin = any(
-        (o.material == plan.target.material or o.material == "other")
-        and not _is_prior_same_neighbor(o, (gx, gy), prior_same_xy)
-        and math.hypot(o.x_cm - gx, o.y_cm - gy) <= 3.5
-        for o in v_batch.objects
-    )
-    verified = bool(at_drop and (not still_at_origin or same_place_drop))
-    reason = f"at_drop={at_drop}(same={at_drop_same}),moved_away={not still_at_origin}"
+    still_at_origin = _origin_still_present(v_batch, plan.target, prev_batch)
+    verified = bool(at_drop and not still_at_origin)
+    reason = f"at_drop={at_drop}(same={at_drop_same},{'sheet' if strict else 'radius'}),moved_away={not still_at_origin}"
     return verified, reason
+
+
+def _origin_still_present(batch: DetectionBatch, target: DetectedObject, prior: DetectionBatch | None) -> bool:
+    """원래 자리의 검출이 재질을 바꿔도 잔류로 본다. 직전 이웃은 자기 위치에서 제외한다."""
+    gx, gy = target.x_cm, target.y_cm
+    old = [(o.x_cm, o.y_cm) for o in prior.objects if o.track_id != target.track_id] if prior is not None else []
+    radius = float(load_json_config("arm_occlusion.json")["origin_presence_radius_cm"])
+    return any(math.hypot(o.x_cm - gx, o.y_cm - gy) <= radius
+               and not _is_prior_neighbor(o, (gx, gy), old) for o in batch.objects)
+
+
+class ParkedObservationError(RuntimeError):
+    """실측 대기 자세를 확인하지 못해 결정용 프레임을 폐기했다."""
+
+
+class ParkedObservationGate:
+    """대기 자세의 전·후 확인과 그 자세에서도 가려진 대상의 판단을 맡는다."""
+
+    def __init__(self, read_arm: ReadArm, park: Sequence[float], masker: RobotArmMasker) -> None:
+        self.read_arm = read_arm
+        self.park = np.asarray(park, dtype=float)
+        self.tolerance = float(load_json_config("camera_drift.json")["park_tolerance_deg"])
+        self.masker = masker
+        self._joints: tuple[float, ...] | None = None
+        self._scene_map = OcclusionMap()
+        self._map_snapshot = None
+
+    def require_park(self, deadline: float | None) -> None:
+        """촬영 전후 각각 모든 실측축·정지 여부·마감 조건을 검증한다."""
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ParkedObservationError("대기 자세 관측 마감")
+        actual, unavailable = self.read_arm()
+        q = np.asarray(actual, dtype=float)
+        if unavailable or q.shape != self.park.shape or not np.isfinite(q).all() or np.max(np.abs(q - self.park)) > self.tolerance:
+            raise ParkedObservationError("실측 대기 자세 아님")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ParkedObservationError("대기 자세 관측 마감")
+        self._joints = tuple(float(v) for v in q)
+
+    def hidden_tracks(self, batch: DetectionBatch, objects: Sequence[DetectedObject]) -> set[int]:
+        """직전 관절각의 실루엣과 분할/발자국이 겹치거나 시야가 없으면 판단에서 제외한다."""
+        if self._joints is None:
+            raise ParkedObservationError("프레임의 실측 대기 자세 없음")
+        projector = self.masker.projector
+        with projector.using_snapshot():
+            arm = self.masker.fk_silhouette(self._joints).core
+            return self._hidden_on_arm(batch, objects, arm)
+
+    def _hidden_on_arm(self, batch: DetectionBatch, objects: Sequence[DetectedObject], arm: np.ndarray) -> set[int]:
+        """확정된 실루엣을 쓰는 내부 가림 검사."""
+        projector = self.masker.projector
+        hidden = set()
+        for obj in objects:
+            tid = obj.track_id
+            support = project_object_arm_support(projector, batch.masks_px.get(tid, ()),
+                                                 self._footprint(batch, obj), obj.height_cm)
+            area = support.mask | support.footprint
+            if not np.any(area & projector.valid_fov_mask):
+                hidden.add(tid)
+                continue
+            n_area = int(np.count_nonzero(area))
+            ratio = float(np.count_nonzero(area & arm)) / max(1, n_area)
+            if ratio > _HIDDEN_OVERLAP_RATIO:
+                hidden.add(tid)
+            if ratio > 0.0:
+                logging.getLogger("dofbot_hybrid.run_real_round").info(
+                    "팔 실루엣 겹침 #%s: %.3f (기준 %.2f) → %s", tid, ratio, _HIDDEN_OVERLAP_RATIO,
+                    "가림 제외" if ratio > _HIDDEN_OVERLAP_RATIO else "대상 유지")
+        return hidden
+
+    @staticmethod
+    def _footprint(batch: DetectionBatch, obj: DetectedObject) -> Sequence[Sequence[float]]:
+        """발자국이 없을 때도 대상 치수·yaw로 광선 가림을 검사한다."""
+        footprint = batch.footprints_cm.get(obj.track_id)
+        if footprint is not None and len(footprint) >= 3:
+            return footprint
+        yaw = math.radians(obj.grasp_yaw_deg or 0.0)
+        l, w = obj.length_cm / 2, obj.width_cm / 2
+        return [[obj.x_cm + u * math.cos(yaw) - v * math.sin(yaw), obj.y_cm + u * math.sin(yaw) + v * math.cos(yaw)]
+                for u, v in ((-l, -w), (l, -w), (l, w), (-l, w))]
+
+    def update_map(self, batch: DetectionBatch, objects: Sequence[DetectedObject]) -> tuple[DetectionBatch, set[int], dict[int, str]]:
+        """가림 장애물에는 직전 안정 기하를 쓰되 집기 후보로는 돌려보내지 않는다."""
+        if self._joints is None:
+            raise ParkedObservationError("프레임의 실측 대기 자세 없음")
+        projector = self.masker.projector
+        observed = [dict(track_id=o.track_id, x_cm=o.x_cm, y_cm=o.y_cm, height_cm=o.height_cm, obj=o,
+                         footprint_cm=self._footprint(batch, o), mask_px=batch.masks_px.get(o.track_id, ())) for o in objects]
+        with projector.using_snapshot() as state:
+            if self._map_snapshot is not state:
+                self._scene_map.clear()
+                self._map_snapshot = state
+            arm = self.masker.fk_silhouette(self._joints).core
+            hidden = self._hidden_on_arm(batch, objects, arm)
+            mapped = self._scene_map.update(observed, projector, ArmSilhouette(arm, arm))
+        footprints = dict(batch.footprints_cm)
+        masks = dict(batch.masks_px)
+        map_objects: list[DetectedObject] = []
+        consumed: set[int] = set()
+        frozen: dict[int, str] = {}
+        for entry in mapped:
+            tid = entry["track_id"]
+            obj = entry["obj"]
+            if entry["map_frozen"]:
+                hidden.add(tid)
+                frozen[tid] = entry["map_frozen_reason"]
+                footprints[tid] = entry["footprint_cm"]
+                masks[tid] = entry["mask_px"]
+                if (observed_tid := entry.get("map_frozen_observed_track_id")) is not None:
+                    consumed.add(observed_tid)
+            else:
+                consumed.add(tid)
+            map_objects.append(replace(obj, track_id=tid) if tid != obj.track_id else obj)
+        # 처음 본 가림 검출은 고정할 기준이 없다. 불확실한 장애물로만 유지한다.
+        used = {o.track_id for o in map_objects}
+        for obj in objects:
+            if obj.track_id not in consumed and obj.track_id not in used:
+                hidden.add(obj.track_id)
+                map_objects.append(obj)
+        return replace(batch, objects=map_objects, footprints_cm=footprints, masks_px=masks), hidden, frozen
+
+
+# 2026-12-11 21:2x 실기: 녹색 색종이 옆 세운 팩(14.3,13.5, 높이 12cm)의 투영 기둥이 대기 자세 팔 실루엣에 몇 픽셀만 닿아도
+# 가림으로 빠져 "남은 대상 없음". 겹침 비율이 기준을 넘을 때만 가림으로 본다(configs/arm_occlusion.json).
+_HIDDEN_OVERLAP_RATIO = float(load_json_config("arm_occlusion.json").get("hidden_overlap_ratio", 0.0))
 
 
 class _StationaryVisionCache:
@@ -413,6 +547,27 @@ def _cup_observation_for(batch: DetectionBatch, obj: DetectedObject) -> Optional
     return batch.cup_observations.get(obj.track_id)
 
 
+def _parse_target_xy(raw: Optional[str]) -> Optional[Tuple[float, float]]:
+    """'x,y' 문자열 → (x, y) cm. 비었으면 None."""
+    if not raw:
+        return None
+    parts = [p.strip() for p in str(raw).split(",")]
+    if len(parts) != 2:
+        raise ValueError(f"--target-xy는 'x,y' 형식이어야 합니다: {raw!r}")
+    return float(parts[0]), float(parts[1])
+
+
+def _nearest_target(cands: Sequence[DetectedObject], xy: Tuple[float, float], radius_cm: float) -> List[DetectedObject]:
+    """지정 점에서 radius_cm 안의 가장 가까운 후보 1개(없으면 빈 목록 → 라운드는 '계획 가능한 대상 없음'으로 끝남)."""
+    best: Optional[DetectedObject] = None
+    best_d = float(radius_cm)
+    for c in cands:
+        d = math.hypot(float(c.x_cm) - xy[0], float(c.y_cm) - xy[1])
+        if d <= best_d:
+            best, best_d = c, d
+    return [best] if best is not None else []
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """실기 라운드 명령행 인자. `--object-card`를 주지 않으면 재질 판정은 기존 경로 그대로다."""
     ap = argparse.ArgumentParser(description="Dofbot_LKW 실기 1판 Oracle 실행 + 10Hz 녹화")
@@ -424,6 +579,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-picks", type=int, default=None,
                     help="성공 목표 수. 미지정 시 --n-objects 값(기본 3)")
     ap.add_argument("--materials", default=None, help="집기 대상 재질 목록 쉼표 구분(미지정 시 paper,vinyl,plastic 전체)")
+    ap.add_argument("--target-xy", default=None,
+                    help="지정 물체만 집기: 'x,y'(로봇 cm). 이 점에서 --target-radius 안의 가장 가까운 물체만 대상(이웃은 충돌 지도에 그대로 남김). "
+                         "2026-12-11 사용자 요청(대시보드에서 물체를 눌러 집기)")
+    ap.add_argument("--target-radius", type=float, default=5.0, help="--target-xy 일치 반경 cm(기본 5.0, 추정값)")
     ap.add_argument("--test2", action="store_true",
                     help="Test 2 모드: YOLO other·저신뢰(vision.json vlm_yolo_conf_threshold 미만) 물체는 반드시 로컬 VLM"
                          "(Qwen2.5-VL-3B)에 묻고 YOLO 고신뢰 라벨은 유지한다. VLM은 팔을 움직이기 전에 미리 적재한다")
@@ -438,8 +597,9 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="복귀/대이동 버벅임 해소를 위한 Pi /speed_config stage_policy")
     ap.add_argument("--allow-rim-pinch", action=argparse.BooleanOptionalAction, default=True,
                     help="폭 초과 컵/용기 가장자리 림 핀치 파지 허용(기본 켜짐, 끄려면 --no-allow-rim-pinch)")
-    ap.add_argument("--allow-reposition", action=argparse.BooleanOptionalAction, default=True,
-                    help="직접 파지 불가 물체 1회 사전 재배치(B) 허용(기본 켜짐, 끄려면 --no-allow-reposition)")
+    ap.add_argument("--allow-reposition", action=argparse.BooleanOptionalAction,
+                    default=bool((load_json_config("orchestrator.json").get("non_grasp_motions") or {}).get("enabled", True)),
+                    help="직접 파지 불가 물체 밀기·끌어오기·근거리 밀어내기 허용. 기본값은 orchestrator.json non_grasp_motions.enabled")
     ap.add_argument("--enable-qwen-filter", action="store_true", help="색종이 위 저신뢰 배경 오탐 차단용 Qwen 상태 판정기 활성(시작 전 사전 로드)")
     ap.add_argument("--use-depth", action="store_true", help="별도 MoGe-2 venv로 매트 크롭 깊이 높이 융합 및 림 힌트 사용")
     ap.add_argument("--strategy-json", type=Path, default=None, help="Astra 6 / 외부 VLM 전략 JSON 파일")
@@ -583,6 +743,7 @@ class LiveVisionSession:
         max_picks: int,
         use_depth: bool,
         write_state_fn: Callable[[Dict[str, Any]], None] = _write_run_state,
+        park_gate: ParkedObservationGate | None = None,
     ) -> None:
         self.detector = detector
         self.cam_url = cam_url
@@ -590,6 +751,9 @@ class LiveVisionSession:
         self.max_picks = max_picks
         self.use_depth = bool(use_depth)
         self._write_state = write_state_fn
+        self.park_gate = park_gate  # 실기 main은 필수로 주입, 오프라인 리플레이는 장치 없는 입력을 공급한다.
+        self.park_hidden_tracks: set[int] = set()
+        self.park_frozen_tracks: dict[int, str] = {}
         self.latest_batch: Optional[DetectionBatch] = None
         self.latest_frame: Optional[np.ndarray] = None
         self.camera_drift_log: list[dict] = []
@@ -649,8 +813,10 @@ class LiveVisionSession:
         batch_i = self._detect_once(frame_i, occupied_set=self.occupied_sheets)
         for k in range(self.detector.decision_frames - 1):
             try:
-                next_frame = self.detector.grab_frame(self.cam_url)
+                next_frame = self._grab_parked_frame()
                 next_batch = self._detect_once(next_frame, occupied_set=self.occupied_sheets)
+            except ParkedObservationError:
+                raise
             except Exception as exc:
                 logging.getLogger("dofbot_hybrid.run_real_round").warning(
                     "결정용 추가 프레임 %d 실패, 직전 결과 사용: %s", k + 2, exc
@@ -658,6 +824,20 @@ class LiveVisionSession:
                 break
             frame_i, batch_i = next_frame, next_batch
         return frame_i, batch_i
+
+    def _grab_parked_frame(self) -> np.ndarray:
+        """실기에서는 대기 자세를 상실하거나 타임아웃이면 프레임을 반환하지 않는다."""
+        if self.park_gate is None:
+            return self.detector.grab_frame(self.cam_url)
+        self.park_gate.require_park(self._deadline)
+        timeout_s = min(5.0, self._deadline - time.monotonic()) if self._deadline is not None else 5.0
+        if timeout_s <= 0:
+            raise ParkedObservationError("대기 자세 촬영 마감")
+        # 구형 오프라인 어댑터는 시간 인자를 받지 않는다. 전후 자세 게이트는 그대로 적용한다.
+        frame = (self.detector.grab_frame(self.cam_url, timeout_s=timeout_s)
+                 if isinstance(self.detector, SceneDetector) else self.detector.grab_frame(self.cam_url))
+        self.park_gate.require_park(self._deadline)
+        return frame
 
     def _record_latent_shadow(self, batch: DetectionBatch) -> None:
         l_notes = list(getattr(batch, "latent_notes", []) or [])
@@ -822,10 +1002,12 @@ class LiveVisionSession:
             state_judge_enabled=self.detector.state_judge_enabled,
         )
         if cached_frame is not None:
+            if self.park_gate is not None:
+                self.park_gate.require_park(self._deadline)
             frame, batch = self._stable_detect(cached_frame)
         else:
             time.sleep(0.35)
-            frame, batch = self._stable_detect(self.detector.grab_frame(self.cam_url))
+            frame, batch = self._stable_detect(self._grab_parked_frame())
         self.latest_batch = batch
         self.latest_frame = frame
         self.vision_calls += 1
@@ -835,6 +1017,11 @@ class LiveVisionSession:
         self._record_latent_shadow(batch)
         self.latest_depth.clear()
         objs_out = self._apply_depth_fusion(frame, batch)
+        if self.park_gate is not None:
+            self.latest_batch, self.park_hidden_tracks, self.park_frozen_tracks = self.park_gate.update_map(
+                self.latest_batch or batch, objs_out,
+            )
+            objs_out = self.latest_batch.objects
         if self.vlm_cache:
             prune_vlm_cache(self.vlm_cache, objs_out, batch.crops_bgr)
         try:
@@ -866,6 +1053,8 @@ class LiveVisionSession:
                 "max_picks": self.max_picks,
                 "occupied_sheets": sorted(self.occupied_sheets),
                 "detected_count": len(objs_out),
+                "map_frozen_tracks": sorted(self.park_frozen_tracks),
+                "arm_hidden_tracks": sorted(self.park_hidden_tracks),
                 "candidates": [
                     {
                         "track_id": o.track_id,
@@ -873,6 +1062,8 @@ class LiveVisionSession:
                         "confidence": o.confidence,
                         "x_cm": o.x_cm,
                         "y_cm": o.y_cm,
+                        "map_frozen": o.track_id in self.park_frozen_tracks,
+                        "map_frozen_reason": self.park_frozen_tracks.get(o.track_id),
                     }
                     for o in objs_out
                 ],
@@ -975,6 +1166,28 @@ class LiveVisionSession:
                 return False, "cup_pushed"
         return True, f"origin_cleared_j6_{actual_j6:.1f}"
 
+    def release_check(self, plan: PickPlan, q: tuple[float, ...]) -> tuple[bool, str]:
+        """누운 컵 림 놓기 뒤(빼기·수직 후퇴 자세) 컵이 목표 색종이 위에 보이는지. 목표가 팔에 가리면 판단 생략(통과)."""
+        tx, ty = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
+        if not is_spot_visible(q, (tx, ty), radius_cm=4.0):
+            return True, "occluded_skip"
+        self.stationary_cache.invalidate()
+        time.sleep(0.25)
+        r_frame = self.detector.grab_frame(self.cam_url)
+        r_batch = self._detect_once(
+            r_frame,
+            occupied_set=set(self.occupied_sheets) - {plan.target.material},
+            use_state_judge=False,
+            fast_only_override=True,
+        )
+        near = [
+            o for o in r_batch.objects
+            if o.material in (plan.target.material, "other") and math.hypot(o.x_cm - tx, o.y_cm - ty) <= 4.5
+        ]
+        if near:
+            return True, f"placed({near[0].x_cm:.1f},{near[0].y_cm:.1f})"
+        return False, "not_on_sheet"
+
     def after_pick_check(self, plan: PickPlan) -> bool:
         verified = False
         reason = "unverified"
@@ -984,14 +1197,28 @@ class LiveVisionSession:
         detect_occupied = set(self.occupied_sheets) | {plan.target.material}
         try:
             time.sleep(0.25)
-            v_frame = self.detector.grab_frame(self.cam_url)
+            v_frame = self._grab_parked_frame()
             v_batch = self._detect_once(
                 v_frame,
                 occupied_set=detect_occupied,
                 use_state_judge=False,
                 fast_only_override=True,
             )
+            if self.park_gate is not None:
+                prior = self.latest_batch or v_batch
+                if self.park_gate.hidden_tracks(prior, (plan.target,)):
+                    v_batch = None
+                    raise ParkedObservationError("원래 자리가 대기 자세에서도 팔에 가림")
             verified, reason = _evaluate_after_pick(v_batch, plan, self.latest_batch)
+            if not _origin_still_present(v_batch, plan.target, self.latest_batch):
+                # 원래 자리의 옛 객체를 남기지 않고 실제 재관측된 지도(재질 재분류 포함)로 교체한다.
+                if self.park_gate is not None:
+                    self.latest_batch, self.park_hidden_tracks, self.park_frozen_tracks = self.park_gate.update_map(
+                        v_batch, v_batch.objects,
+                    )
+                else:
+                    self.latest_batch = v_batch
+                self.latest_frame = v_frame
         except Exception as exc:
             reason = f"verify_err:{exc}"
 
@@ -1022,7 +1249,7 @@ class LiveVisionSession:
     def save_final_overlay(self, out_path: Path) -> None:
         try:
             time.sleep(0.4)
-            final_frame = self.detector.grab_frame(self.cam_url)
+            final_frame = self._grab_parked_frame()
             final_batch = self._detect_once(final_frame, occupied_set=self.occupied_sheets)
             self.detector.save_debug_overlay(final_frame, final_batch, out_path)
         except Exception:
@@ -1222,17 +1449,22 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
     )
     vision_session.decision_log = decisions
     drift_mode = args.camera_drift or load_json_config("camera_drift.json")["mode"]
+    park_state_client = HardwareClient(robot_base_url=args.robot_url, dry_run=False, timeout_s=0.8)
+
+    def _read_park_arm() -> tuple[Sequence[float | None] | None, bool]:
+        state = park_state_client.get_robot_state()
+        actual = state.get("actual_deg")
+        unavailable = any(state.get(key) for key in ("busy", "dry_run", "stop_reason", "active_attempt", "stalled_axes",
+                                                     "torque_released", "i2c_fault")) or state.get("torque_state") in ("off", "unknown")
+        return (actual[:6] if isinstance(actual, list) else None), unavailable
+
     if drift_mode != "off":
         vision_session.camera_drift = DetectorDriftSession(detector, args.cam_url, mode=drift_mode)
-        drift_state_client = HardwareClient(robot_base_url=args.robot_url, dry_run=False, timeout_s=0.8)
-
-        def _read_drift_arm() -> tuple[Sequence[float | None] | None, bool]:
-            state = drift_state_client.get_robot_state()
-            actual = state.get("actual_deg")
-            unavailable = any(state.get(key) for key in ("busy", "dry_run", "stop_reason", "active_attempt", "stalled_axes"))
-            return (actual[:6] if isinstance(actual, list) else None), unavailable
-
-        vision_session.read_drift_arm = _read_drift_arm
+        vision_session.read_drift_arm = _read_park_arm
+    get_projector = getattr(detector, "drift_projector", None)
+    park_projector = (vision_session.camera_drift.checkpoint.projector if vision_session.camera_drift is not None else
+                      get_projector() if callable(get_projector) else VirtualNadirProjector())
+    vision_session.park_gate = ParkedObservationGate(_read_park_arm, st.park_pose_deg, RobotArmMasker(park_projector))
 
     speed_cli = HardwareClient(robot_base_url=args.robot_url, dry_run=False, timeout_s=5.0)
     prev_stage_policy = "risk"
@@ -1317,7 +1549,9 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
             orch.cup_obs_fn = vision_session.cup_obs_for
             orch.pre_insert_check_fn = vision_session.pre_insert_check
             orch.test_lift_check_fn = None
-            orch.carry_check_fn = vision_session.carry_check
+            # 운반 중의 가려진 프레임은 판단에 쓰지 않는다. 놓기·후퇴 뒤 대기 자세에서 검증한다.
+            orch.carry_check_fn = None
+            orch.release_check_fn = vision_session.release_check
             orch.active_plan_hook = vision_session.publish_active_plan
             orch.allow_rim_pinch = bool(args.allow_rim_pinch)
             orch.allow_reposition = bool(args.allow_reposition)
@@ -1335,17 +1569,27 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
                     logging.getLogger("dofbot_hybrid.run_real_round").warning(
                         "현재 VLM 정책은 손목 JSON 판정을 지원하지 않아 탑뷰를 유지합니다")
             raw_mats = getattr(args, "materials", None)
-            if raw_mats:
-                allowed_mats = {m.strip().lower() for m in str(raw_mats).split(",") if m.strip()}
-                orig_rc = orch._round_candidates
+            allowed_mats = {m.strip().lower() for m in str(raw_mats or "").split(",") if m.strip()}
+            orig_rc = orch._round_candidates
+            target_xy = _parse_target_xy(getattr(args, "target_xy", None))
 
-                def _mat_rc(scene_seq: Sequence[DetectedObject], mem_obj: Any) -> Tuple[List[DetectedObject], List[DetectedObject]]:
-                    all_c, cur_c = orig_rc(scene_seq, mem_obj)
-                    f_all = [c for c in all_c if c.material in allowed_mats]
-                    f_cur = [c for c in cur_c if c.material in allowed_mats] or f_all
-                    return f_all, f_cur
+            def _parked_candidates(scene_seq: Sequence[DetectedObject], mem_obj: Any) -> Tuple[List[DetectedObject], List[DetectedObject]]:
+                # 제 재질 색종이 위(분류 완료)나 가린 객체는 집기 대상에서만 제외한다. 계획에 넘기는 충돌 지도는 원본 그대로다.
+                # 다른 재질 색종이 위의 물체는 남긴다(stage_select 우선 회수). 2026-12-11 실기: 재배치 밀기로
+                # 비닐 색종이에 걸친 플라스틱이 "남은 대상 없음"으로 빠졌다.
+                visible = [obj for obj in scene_seq if obj.track_id not in vision_session.park_hidden_tracks
+                           and on_sheet(obj, orch.settings) != obj.material]
+                all_c, cur_c = orig_rc(visible, mem_obj)
+                if target_xy is not None:
+                    picked = _nearest_target(all_c, target_xy, float(args.target_radius))
+                    return picked, picked
+                if not allowed_mats:
+                    return all_c, cur_c
+                f_all = [c for c in all_c if c.material in allowed_mats]
+                f_cur = [c for c in cur_c if c.material in allowed_mats] or f_all
+                return f_all, f_cur
 
-                orch._round_candidates = _mat_rc  # type: ignore[method-assign]
+            orch._round_candidates = _parked_candidates  # type: ignore[method-assign]
 
             result = orch.run_round(max_picks=args.max_picks)
         finally:

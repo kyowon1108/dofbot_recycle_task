@@ -21,8 +21,8 @@ class _Shared:
 
 
 def _world_to_nadir(pj: VirtualNadirProjector, x_cm: float, y_cm: float) -> tuple:
-    u = 380.0 + 540.0 * (x_cm - float(pj.c_rob[0])) / float(pj.c_rob[2])
-    v = 330.0 - 540.0 * (y_cm - float(pj.c_rob[1])) / float(pj.c_rob[2])
+    # 투영식을 복제하지 않고 projector를 쓴다(2026-12-11 가상 직하방 창이 작업판 고정으로 바뀜, 보정과 무관).
+    u, v = pj.robot_xy_to_nadir_px(np.array([[x_cm, y_cm]], dtype=float))[0]
     return int(round(u)), int(round(v))
 
 
@@ -46,6 +46,20 @@ class TestRobotArmMasker(unittest.TestCase):
         # 손끝에서 10cm 이상 떨어진 왼쪽 앞 매트는 포함되지 않는다.
         u2, v2 = _world_to_nadir(self.pj, -14.0, 20.0)
         self.assertFalse(bool(fk[v2, u2]))
+
+    def test_fisheye_gripper_projection_changes_with_finger_angle(self) -> None:
+        from dofbot_hybrid.kinematics import solve_continuous_pitch
+
+        sol = solve_continuous_pitch(0.0, 18.0, 3.0, profile="conservative", gripper_deg=120.0)
+        self.assertIsNotNone(sol)
+        q = list(sol.servo_deg)
+        pinched = self.masker.gripper_silhouette(q, fisheye=True)
+        q[-1] = load_arm_limits()["park_pose_deg"][-1]
+        opened = self.masker.gripper_silhouette(q, fisheye=True)
+        self.assertEqual(opened.core.shape, (self.pj.img_h, self.pj.img_w))
+        self.assertTrue(opened.core.any())
+        self.assertTrue(np.any(opened.core ^ pinched.core))
+        self.assertFalse(np.any(opened.core & ~opened.padded))
 
     def test_build_with_joints_reports_fk_source_and_overlap(self) -> None:
         park = [float(v) for v in load_arm_limits()["park_pose_deg"]]

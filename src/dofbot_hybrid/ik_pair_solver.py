@@ -9,31 +9,38 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from dataclasses import dataclass, replace
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .config import get_arm_profile
+from .config import get_arm_profile, load_json_config
 from .drop_orientation import HeldObjectFootprint
 from .grasp_policies import (
     AttachedObject,
     OverhaulConfig,
     PaperPackPolicy,
     RigidCuboidBodyChecker,
+    TargetApproachGuard,
     VinylSteepWristFloorPolicy,
 )
 from .grasp_strategy import GraspTargetSpec, select_grasp_strategy
 from .kinematics import (
+    OFFSETS_DEG,
+    TIP_CORR_CM,
     IKSolution,
     NEAR_INWARD_TILT_MIN_DEG,
     NEAR_RADIUS_CM,
     body_pts_m,
     fk_frames,
     grip_hull_m,
+    pad_center_cm,
     pad_mid_offset_cm,
     solve_continuous_pitch,
     solve_continuous_pitch_candidates,
     tcp_of,
+    tip_state,
 )
+from .perception.arm_masker import servo_to_real
 from .live_detector import CupObservation
 from .orch_settings import (
     CLOSE_COMP_MIDPOINT_MIN_DELTA_DEG,
@@ -223,7 +230,36 @@ def _select_spec(
         raise RepositionRequired(spec, cup_obs=cup_obs)
     if spec.grasp_primitive == "skip":
         raise PlanError(f"전략 제외(skip): {spec.reason}")
-    return spec
+    return _round_paper_j5_sweep(target, spec, settings.profile)
+
+
+def _round_paper_j5_sweep(target: DetectedObject, spec: GraspTargetSpec, profile: str) -> GraspTargetSpec:
+    """거의 둥근 종이공(mound): 기존 J5 후보 뒤에 일정 간격 J5를 덧붙인다(손가락 방향을 이웃 반대쪽으로 돌릴 여지).
+
+    2026-12-11 16:35 라운드 재현: 종이공 옆 이웃 때문에 '집기 자세(열림) 이웃 충돌'로 계획 불가였지만 J5 160·170°는
+    통과했다(기존 후보 90·45·135·4·180°에 없음). 공은 장단비가 1에 가까워 어느 J5로 잡아도 물림 폭이 거의 같다.
+    설정 `materials.paper.round_ball_j5_sweep`(enabled·step_deg·max_aspect).
+    """
+    cfg = dict((load_json_config("orchestrator.json").get("materials") or {}).get("paper", {}).get("round_ball_j5_sweep") or {})
+    if not cfg.get("enabled", False) or target.material != "paper" or target.posture not in ("mound", "mound_flat"):
+        return spec
+    if spec.grasp_primitive != "center_enclose" or spec.strict_j5:
+        return spec
+    w, l = sorted((float(target.width_cm), float(target.length_cm)))
+    if w <= 0.0 or l / w > float(cfg.get("max_aspect", 1.3)):
+        return spec
+    lo, hi = (float(v) for v in get_arm_profile(profile)["limits"][4])
+    off = float(OFFSETS_DEG[4])
+    step = max(5.0, float(cfg.get("step_deg", 10.0)))
+    extra = []
+    deg = lo + off
+    while deg - off <= hi + 1e-9:
+        if all(abs(deg - float(c)) > step / 2.0 for c in (*spec.j5_candidates, *extra)):
+            extra.append(round(deg, 2))
+        deg += step
+    if not extra:
+        return spec
+    return replace(spec, j5_candidates=tuple(spec.j5_candidates) + tuple(extra))
 
 
 def _close_deg_for(spec: GraspTargetSpec, settings: OrchestratorSettings) -> float:
@@ -254,6 +290,8 @@ def _make_search(
     mat = target.material
     profile = settings.profile
     open_deg = settings.open_deg
+    if _task1_wide_side(target, spec) is not None:
+        open_deg = _task1_wide_side(target, spec)[0]  # 세운 팩 옆잡기는 넓게 벌린다(사용자 지시)
     pad_z = spec.pad_z_cm
     j5_all = list(spec.j5_candidates)
     if spec.strict_j5:
@@ -264,7 +302,10 @@ def _make_search(
 
     is_soft = (mat in COMPRESSIBLE_MATERIALS) and (not PaperPackPolicy.is_rigid_paper_pack(target))
     soft_j5_groups = [j5_all] if is_soft else j5_groups
-    if spec.grasp_primitive == "side_enclose":
+    if spec.level_side_tolerance_cm is not None:
+        # 실제 패드 중심을 풀어야 한다. 손끝을 병 축에 맞추면 패드는 베이스 쪽에 남는다.
+        pad_tiers = ((float(settings.pad_mid_from_tip_cm),),)
+    elif spec.grasp_primitive == "side_enclose":
         pad_tiers: Tuple[Tuple[float, ...], ...] = ((0.0, 0.35),)
     else:
         pad_tiers = (
@@ -660,6 +701,18 @@ def _top_clear_low_z(spec: GraspTargetSpec, cand: IKSolution, gripper_deg: float
 def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IKSolution) -> Optional[str]:
     """열린·닫힌 집기 자세 모두 직육면체 3D 몸체(우선) 또는 세운 원통 윗면 여유를 지키는지 본다."""
     if s.spec.cuboid_dims_cm is not None and s.spec.cuboid_yaw_deg is not None:
+        wide = _task1_wide_side(s.target, s.spec)
+        if wide is not None and float(s.open_deg) < _GRIP_MODEL_MIN_J6 and bool(
+            (OverhaulConfig.section("paper_pack").get("task1_side_wide_open") or {}).get("skip_open_body_check", False)
+        ):
+            # 집게 메시(gripper_geom.npz)는 J6 30° 미만 자료가 없어 5°도 30° 모양으로 계산된다(실제보다 좁게 열림).
+            # 넓은 열림 옆잡기는 '열림' 침범 검사를 건너뛰고 '닫힘' 자세만 검사한다(2026-12-11 사용자 지시: 딱 붙어서 닫기).
+            xy = s.spec.top_clear_xy_cm or s.spec.target_xy_cm
+            cnt = RigidCuboidBodyChecker.inside_count(
+                closed_cand.real_deg[:5], s.close_deg, float(xy[0]), float(xy[1]),
+                float(s.spec.cuboid_yaw_deg), tuple(s.spec.cuboid_dims_cm),
+            )
+            return f"직육면체 몸체 침범(닫힘: 몸체 {cnt}점 충돌)" if cnt > 0 else None
         return RigidCuboidBodyChecker.violation(s.spec, open_cand, closed_cand, s.open_deg, s.close_deg)
     need = s.spec.top_clear_min_z_cm
     if need is None:
@@ -671,13 +724,31 @@ def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IK
     return None
 
 
+_GRIP_MODEL_MIN_J6 = 30.0  # gripper_geom.npz 의 최소 J6 격자(그 아래는 30° 모양으로 계산됨)
+
+
+def _task1_wide_side(target: DetectedObject, spec: GraspTargetSpec) -> Optional[Tuple[float, float]]:
+    """Task1 세운 종이팩 옆잡기면 넓은 열림 `(J6, 간격)`을, 아니면 None을 돌려준다."""
+    if (
+        spec.grasp_primitive != "side_enclose" or getattr(target, "known_object", "") != "paper_pack"
+        or target.posture not in ("standing", "upright")
+        or tuple(round(float(j), 2) for j in spec.j5_candidates) != (90.0,)  # 회전 J5 예비 후보는 보통 열림
+    ):
+        return None
+    return PaperPackPolicy.task1_side_wide_open()
+
+
 def _side_fk_width_violation(s: _GraspSearch, open_cand: IKSolution) -> Optional[str]:
     """측면 파지(직육면체)의 실제 FK 닫힘 축 유효 폭이 열림 내폭 - 여유를 넘으면 사유 문자열(J5 회전 확장 검증)."""
     if s.spec.grasp_primitive != "side_enclose" or s.spec.cuboid_dims_cm is None or s.spec.cuboid_yaw_deg is None:
         return None
     narrow, major = float(s.spec.cuboid_dims_cm[0]), float(s.spec.cuboid_dims_cm[1])
     eff = PaperPackPolicy.fk_side_eff_width_cm(open_cand.real_deg[:5], narrow, major, float(s.spec.cuboid_yaw_deg))
-    limit = finger_gap_cm(s.open_deg) - PaperPackPolicy.side_eff_margin_cm()
+    gap = finger_gap_cm(s.open_deg)
+    wide = PaperPackPolicy.task1_side_wide_open()
+    if wide is not None and abs(float(s.open_deg) - wide[0]) < 1e-6:
+        gap = max(gap, wide[1])
+    limit = gap - PaperPackPolicy.side_eff_margin_cm()
     if eff > limit + 1e-6:
         return f"측면 FK 유효 폭 {eff:.2f}cm > {limit:.2f}cm(J5={open_cand.real_deg[4]:.0f}°)"
     return None
@@ -692,6 +763,7 @@ def _general_pair(
     pad_off: float,
     *,
     plan_close_fn: Callable[..., Optional[Servo]] = _plan_close_path,
+    side_pitches: Optional[Sequence[float]] = None,
 ) -> Optional[_IKPair]:
     """3-4b 안쪽: 조합 1개 = 열린 집기 IK → 같은 기울기 근처 닫힌 보상 IK → 닫힌 손끝 여유 → 닫기 경로 → 비용 키."""
     open_off = min(float(pad_off), s.open_pad_cap)
@@ -715,6 +787,13 @@ def _general_pair(
             fdz = _finger_dz_cm(closed_cand)
             if fdz > float(s.spec.max_finger_dz_cm):
                 return None, f"두 손끝 높이차 {fdz:.2f}cm > {float(s.spec.max_finger_dz_cm):.2f}cm"
+        if s.spec.level_side_tolerance_cm is not None:
+            pitch_limit = s.spec.level_side_max_pitch_deviation_deg
+            if any(abs(q.signed_tilt_deg - 90.0) > pitch_limit for q in (open_cand, closed_cand)):
+                return None, "집게 실제 피치가 수평 허용 구간 밖"
+            x, y, z = pad_center_cm(closed_cand.real_deg, close_off)
+            if math.dist((x - TIP_CORR_CM[0], y - TIP_CORR_CM[1], z), (s.tx, s.ty, pad_z_cand)) > s.spec.level_side_tolerance_cm:
+                return None, "닫힌 패드 중앙이 병 축에서 벗어남"
         side_err = _side_fk_width_violation(s, open_cand)
         if side_err is not None:
             return None, side_err
@@ -771,7 +850,7 @@ def _general_pair(
             preferred_mode="auto" if is_side else pref_mode,
             j5_deg=j5_deg,
             gripper_deg=s.open_deg,
-            pitch_candidates=list(range(95, 34, -2)) if is_side else None,
+            pitch_candidates=(side_pitches or list(range(95, 34, -2))) if is_side else None,
             pad_offset_cm=open_off,
             min_pad_low_cm=s.min_low_pad,
             min_servo_j34_deg=s.min_j34,
@@ -781,7 +860,7 @@ def _general_pair(
             return None, None
         t_open_signed = _signed_tilt(open_cand)
         close_tilts = (
-            [float(round(t_open_signed) + dt) for dt in (0, -2, 2, -4, 4, -6, 6)]
+            (side_pitches or [float(round(t_open_signed) + dt) for dt in (0, -2, 2, -4, 4, -6, 6)])
             if is_side
             else _close_tilt_candidates(open_cand, CLOSE_TILT_TOL_DEG, math.hypot(s.tx, s.ty))
         )
@@ -907,6 +986,19 @@ def _later_tiers_cannot_rank(s: _GraspSearch, ik_pairs: Sequence[_IKPair], next_
     return ahead >= MAX_IK_CANDIDATES_TO_CHECK
 
 
+def soft_ball_pad_cap_cm(target: Any) -> Optional[float]:
+    """구긴 종이공(말랑한 mound)의 패드 높이 상한(cm). 해당 없으면 None.
+
+    2026-12-11 실기: 이웃 회피로 패드가 1.5→3.3cm로 올라가 공 윗부분만 집혀 놓치기 실패.
+    사용자 지시("과감하게 아래로")로 `configs/orchestrator.json` materials.paper.mound_max_pad_z_cm 이상은
+    올리지 않고, 못 풀면 재배치·다른 대상으로 넘긴다.
+    """
+    if str(getattr(target, "material", "")) != "paper" or PaperPackPolicy.is_rigid_paper_pack(target):
+        return None
+    cap = (load_json_config("orchestrator.json").get("materials", {}).get("paper", {}) or {}).get("mound_max_pad_z_cm")
+    return None if cap is None else float(cap)
+
+
 def _collect_general_pairs(
     s: _GraspSearch,
     ik_pairs: List[_IKPair],
@@ -919,13 +1011,30 @@ def _collect_general_pairs(
         if tier_idx > 0 and early_stop_fn(s, ik_pairs, tier_idx):
             break
         is_lying_pack = PaperPackPolicy.is_lying_pack(s.target)
+        soft_cap = soft_ball_pad_cap_cm(s.target)
         for j5_group in s.soft_j5_groups:
             for dz in s.settings.grasp_z_raise_steps_cm:
                 pad_z_cand = s.pad_z + dz
                 if is_lying_pack and pad_z_cand > float(s.target.height_cm) - 0.5:
                     continue
+                if soft_cap is not None and pad_z_cand > soft_cap:
+                    continue
                 for j5_deg in j5_group:
                     for pad_off in pad_tier:
+                        if s.spec.level_side_tolerance_cm is not None:
+                            # 기존 연속 피치 해상도를 사용한다. 서로 다른 피치는 이후 3D 놓기까지 각각 확인한다.
+                            # 입력 피치는 J1 기울기로 실제 피치와 다르다. 입력에 같은 폭의 여유를 두고 실제 FK로 제한한다.
+                            half_range = math.ceil(2 * s.spec.level_side_max_pitch_deviation_deg)
+                            for pitch in sorted(range(90 - half_range, 91 + half_range), key=lambda t: abs(t - 90)):
+                                pair = _general_pair(
+                                    s, tier_idx, dz, pad_z_cand, j5_deg, pad_off,
+                                    plan_close_fn=plan_close_fn, side_pitches=(float(pitch),),
+                                )
+                                if pair is not None:
+                                    ik_pairs.append(((dz, pitch), *pair[1:]))
+                                    if len(ik_pairs) >= MAX_IK_CANDIDATES_TO_CHECK:
+                                        break
+                            continue
                         pair = _general_pair(
                             s, tier_idx, dz, pad_z_cand, j5_deg, pad_off, plan_close_fn=plan_close_fn
                         )
@@ -937,6 +1046,74 @@ def _collect_general_pairs(
                     break
             if len(ik_pairs) >= MAX_IK_CANDIDATES_TO_CHECK * 2:
                 break
+
+
+def _axial_cfg() -> Mapping[str, Any]:
+    return dict(load_json_config("orchestrator.json").get("axial_approach") or {})
+
+
+def _line_deviation_cm(q0: Sequence[float], q1: Sequence[float], samples: int = 9) -> float:
+    """관절 보간 q0→q1 동안 손끝이 두 끝점을 잇는 직선에서 벗어나는 최대 거리(cm)."""
+    p0 = tip_state(servo_to_real(list(q0)))[0] * 100.0
+    p1 = tip_state(servo_to_real(list(q1)))[0] * 100.0
+    seg = p1 - p0
+    n2 = float(seg @ seg) or 1e-9
+    worst = 0.0
+    for k in range(1, samples):
+        t = k / samples
+        q = [a + (b - a) * t for a, b in zip(q0, q1)]
+        p = tip_state(servo_to_real(q))[0] * 100.0
+        u = min(1.0, max(0.0, float((p - p0) @ seg) / n2))
+        worst = max(worst, float(((p - p0) - u * seg) @ ((p - p0) - u * seg)) ** 0.5)
+    return worst
+
+
+def _solve_axial_pregrasp(
+    s: _GraspSearch,
+    open_cand: IKSolution,
+    j5_deg: float,
+    open_off: float,
+    pad_z_cm: Optional[float],
+) -> Optional[IKSolution]:
+    """집기 자세와 같은 기울기·J5로 집게 축을 따라 뒤로 물러난 위 대기(2026-12-11 실기).
+
+    손끝 수직 위 대기에서 기울어진 집기 자세로 관절 보간하면 손목이 13~34° 돌며 호를 그려 집게 아랫부분이
+    비닐을 먼저 쳤다(20261211_171447 vinyl 밀어냄, 171522 윗부분 겨우 집음). 같은 기울기 축 방향 후퇴점이면
+    하강이 집게 축을 따라 거의 직선이 된다. 직선 이탈이 `max_line_dev_cm` 이하인 해만 쓰고, 없으면 기존 수직 위 대기.
+    설정: `configs/orchestrator.json` axial_approach.
+    """
+    cfg = _axial_cfg()
+    if not cfg.get("enabled", False) or pad_z_cm is None:
+        return None
+    if s.spec.grasp_primitive == "taper_body_enclose" and getattr(s.spec, "cup_posture", "") == "lying":
+        return None  # 누운 컵 몸통 감싸기는 컵 바로 위에서 수직 하강(사용자 지시 2026-12-11, 인형뽑기 방식)
+    tilt = _signed_tilt(open_cand)
+    if abs(tilt) < float(cfg.get("min_tilt_deg", 12.0)):
+        return None  # 거의 수직이면 기존 수직 위 대기가 곧 축 방향이다
+    _tip, tool_dir, _t = tip_state(open_cand.real_deg)
+    min_rise = float(cfg.get("min_rise_cm", 2.5))
+    max_dev = float(cfg.get("max_line_dev_cm", 0.8))
+    for back in cfg.get("back_off_cm", (6.0, 5.0, 4.0)):
+        dx, dy, dz = (-float(back) * float(v) for v in tool_dir)
+        if dz < min_rise:
+            continue
+        cand = solve_continuous_pitch(
+            s.tx + dx,
+            s.ty + dy,
+            float(pad_z_cm) + dz,
+            profile=s.profile,
+            j5_deg=j5_deg,
+            gripper_deg=s.open_deg,
+            pitch_candidates=[float(round(tilt) + d) for d in (0, -1, 1, -2, 2, -3, 3)],
+            pad_offset_cm=open_off,
+            min_servo_j34_deg=s.min_j34,
+            preferred_tilt_deg=tilt,
+        )
+        if cand is None:
+            continue
+        if _line_deviation_cm(cand.servo_deg, open_cand.servo_deg) <= max_dev:
+            return cand
+    return None
 
 
 def _solve_pregrasp(
@@ -978,6 +1155,10 @@ def _solve_pregrasp(
             )
             if cand_pre is None:
                 continue
+            if s.spec.level_side_tolerance_cm is not None and not _level_side_path_ok(
+                s, cand_pre.servo_deg, open_cand.servo_deg, z_side,
+            ):
+                continue
             if dims is not None and yaw is not None:
                 if not RigidCuboidBodyChecker.path_clear(
                     cand_pre.servo_deg,
@@ -998,6 +1179,10 @@ def _solve_pregrasp(
                         continue
             return cand_pre
         raise PlanError(f"측면 방사 이격 대기 IK 해 없음 (z={z_side:.1f}cm, J5={j5_deg}°)")
+
+    axial = _solve_axial_pregrasp(s, open_cand, j5_deg, open_off, pad_z_cm)
+    if axial is not None:
+        return axial
 
     actual_tip_z = float(open_cand.tip_cm[2])
     pre_z = max(
@@ -1071,6 +1256,44 @@ def _solve_pregrasp(
     return pre_cand
 
 
+def _rim_insert_axial(
+    s: _GraspSearch,
+    open_cand: IKSolution,
+    closed_cand: IKSolution,
+    pad_z_cand: float,
+    j5_deg: float,
+    open_off: float,
+) -> Optional[Servo]:
+    """림 진입 대기를 집기 자세와 같은 기울기로 집게 축 뒤쪽에 둔다(2026-12-11 실기: 수평 진입이 기울기 40→48°로 바뀌며
+    집게 윗부분이 누운 요플레를 밀었다). 축 방향 진입 경로도 `check_rim_insertion_path`로 같은 검사를 한다. 없으면 None."""
+    cfg = _axial_cfg()
+    if not cfg.get("enabled", False):
+        return None
+    spec = s.spec
+    tilt = _signed_tilt(open_cand)
+    _tip, tool_dir, _t = tip_state(open_cand.real_deg)
+    for back in cfg.get("rim_back_off_cm", (3.0, 2.5, 2.0)):
+        dx, dy, dz = (-float(back) * float(v) for v in tool_dir)
+        cand = solve_continuous_pitch(
+            s.tx + dx, s.ty + dy, float(pad_z_cand) + dz,
+            profile=s.profile, j5_deg=j5_deg, gripper_deg=s.open_deg,
+            pitch_candidates=[float(round(tilt) + d) for d in (0, -1, 1, -2, 2)],
+            pad_offset_cm=open_off, min_pad_low_cm=GRASP_MIN_PAD_LOW_LOW_LOAD_CM,
+            min_servo_j34_deg=s.min_j34, preferred_tilt_deg=tilt,
+        )
+        if cand is None or _line_deviation_cm(cand.servo_deg, open_cand.servo_deg) > float(cfg.get("max_line_dev_cm", 0.8)):
+            continue
+        rep = check_rim_insertion_path(
+            cand.servo_deg, tuple(open_cand.servo_deg), tuple(closed_cand.servo_deg),
+            mouth_xy_cm=spec.mouth_xy_cm, bottom_xy_cm=spec.bottom_xy_cm,
+            cup_height_cm=float(s.target.height_cm), profile=s.profile, neighbors=s.others,
+            cup_ends_cm=spec.cup_ends_cm,
+        )
+        if rep.ok:
+            return tuple(cand.servo_deg)
+    return None
+
+
 def _plan_rim_insert(
     s: _GraspSearch,
     open_cand: IKSolution,
@@ -1089,6 +1312,9 @@ def _plan_rim_insert(
         and spec.bottom_xy_cm is not None
     ):
         return None
+    axial = _rim_insert_axial(s, open_cand, closed_cand, pad_z_cand, j5_deg, open_off)
+    if axial is not None:
+        return axial
     in_x, in_y = float(spec.insertion_dir_xy[0]), float(spec.insertion_dir_xy[1])
     pi_x, pi_y = s.tx - MIN_RELOCATE_SHIFT_CM * in_x, s.ty - MIN_RELOCATE_SHIFT_CM * in_y
     if not (9.5 <= math.hypot(pi_x, pi_y) <= 24.8):
@@ -1158,9 +1384,42 @@ def _check_pick_segments(
 
 def _attached_for_drop(s: _GraspSearch, grasp_closed_c: Sequence[float]) -> Optional[AttachedObject]:
     """D2 부착물 검사·동적 운반 높이가 하나라도 켜졌을 때만 집은 물체 표본점을 만든다(기본 None = 기존 동작)."""
+    if s.spec.upright_drop_max_tilt_deg is not None:
+        # 놓기 자세에서는 가상 부풀림이 아닌 병의 실제 규격으로 바닥을 맞춘다.
+        return AttachedObject.from_grasp(s.target, grasp_closed_c, xy_inflate_cm=0.0)
     if not (OverhaulConfig.enabled("held_object_sweep") or OverhaulConfig.enabled("dynamic_carry_height")):
         return None
     return AttachedObject.from_grasp(s.target, grasp_closed_c)
+
+
+def _level_side_path_ok(s: _GraspSearch, a: Servo, b: Servo, z: float) -> bool:
+    """열린 패드 중앙의 마지막 진입이 낮은 방사 직선에 머무는지 관절 보간 FK로 검사한다."""
+    ux, uy = s.spec.insertion_dir_xy
+    tol = s.spec.level_side_tolerance_cm
+    radius = math.hypot(s.tx, s.ty)
+    bottle_r = 0.5 * max(s.target.width_cm, s.target.length_cm)
+    previous_r = 0.0
+    for i in range(31):
+        q = tuple(q0 + (q1 - q0) * i / 30 for q0, q1 in zip(a, b))
+        x, y, pz = pad_center_cm(servo_to_real(q), s.open_pad_cap)
+        x, y = x - TIP_CORR_CM[0], y - TIP_CORR_CM[1]
+        r = x * ux + y * uy
+        if math.hypot(x * uy - y * ux, pz - z) > tol or not previous_r - tol <= r <= radius + tol:
+            return False
+        previous_r = r
+        real = servo_to_real(q)
+        _, d, tilt = tip_state(real)
+        if (float(d[0]) * ux + float(d[1]) * uy <= 0.0
+                or abs(float(d[0]) * uy - float(d[1]) * ux) * tcp_of(real[5]) * 100.0 > tol
+                or abs(tilt - 90.0) > s.spec.level_side_max_pitch_deviation_deg):
+            return False
+        frame, _ = fk_frames(real[:5])
+        # 원통 침범을 검사한다. 검출 표면 부근의 모델 오차는 경로 허용치만큼만 뺀다.
+        pts = (grip_hull_m(real[5]) @ frame[:3, :3].T + frame[:3, 3]) * 100.0
+        dx, dy = pts[:, 0] - TIP_CORR_CM[0] - s.tx, pts[:, 1] - TIP_CORR_CM[1] - s.ty
+        if ((dx**2 + dy**2 < (bottle_r - tol)**2) & (pts[:, 2] >= 0.0) & (pts[:, 2] <= s.target.height_cm)).any():
+            return False
+    return math.dist((x, y, pz), (s.tx, s.ty, z)) <= tol
 
 
 def _check_open_finger_descent(s: _GraspSearch, pre_cand: IKSolution, grasp_open_c: Sequence[float]) -> None:
@@ -1192,7 +1451,10 @@ def _evaluate_candidate(
 
     _, pad_z_cand, open_cand, mid_q_c, closed_cand = pair
     j5_deg = float(open_cand.real_deg[4])
-    open_off = min(s.open_pad_cap, max(0.0, round(pad_z_cand - float(open_cand.tip_cm[2]), 2)))
+    open_off = (
+        s.open_pad_cap if s.spec.level_side_tolerance_cm is not None
+        else min(s.open_pad_cap, max(0.0, round(pad_z_cand - float(open_cand.tip_cm[2]), 2)))
+    )
     grasp_open_c = tuple(open_cand.servo_deg)
     grasp_closed_c = tuple(closed_cand.servo_deg)
     r_cm = math.hypot(s.tx, s.ty)
@@ -1219,13 +1481,17 @@ def _evaluate_candidate(
         profile=s.profile,
         open_deg=s.open_deg,
         sheet_centers_cm=s.settings.sheet_centers_cm,
+        drop_above_grasp_tip_cm=s.settings.task1_drop_above_cm,
         held_footprint=held,
         attached=_attached_for_drop(s, grasp_closed_c),
+        **({"upright_max_tilt_deg": s.spec.upright_drop_max_tilt_deg}
+           if s.spec.upright_drop_max_tilt_deg is not None else {}),
     )
     if not drop_cand.ok:
         raise PlanError(f"놓기 계획 실패: {drop_cand.reason}")
 
     pre_insert_q = _plan_rim_insert(s, open_cand, closed_cand, pad_z_cand, j5_deg, open_off, tilts)
+    _guard_candidate_approach(s, pre_cand, pre_insert_q, grasp_open_c)
     _check_pick_segments(
         s,
         start_servo,
@@ -1248,6 +1514,33 @@ def _evaluate_candidate(
         mid_q_c,
         float(pad_z_cand),
     )
+
+
+def _guard_candidate_approach(
+    s: _GraspSearch,
+    pre_cand: IKSolution,
+    pre_insert_q: Optional[Servo],
+    grasp_open_c: Servo,
+) -> None:
+    """후보 단위 대상 접근 가드(`TargetApproachGuard`). 막히면 PlanError로 다음 IK 후보를 보게 한다.
+
+    2026-12-11 Codex 6종 검토 공통 P0: 가드가 `plan_pick` 사후에만 있어 (1) Task1 이름 경로·R12 직접 경로에는 적용되지
+    않았고 (2) 걸리면 다음 IK 후보 대신 전략 전체를 버렸다. 모든 경로가 지나는 후보 평가 안에서 검사한다.
+    재파지(제자리 다시 잡기) 단계는 접근 단계가 아니어서 사후 가드와 같게 제외한다.
+    """
+    if s.regrasp_from_grasp:
+        return
+    deep = dict((dict(getattr(s.settings, "lying_body_enclose_min_tilt", {}) or {})).get("reproduce_deep_middle") or {})
+    if (deep.get("enabled", False) and deep.get("skip_target_approach_guard", False)
+            and s.spec.grasp_primitive == "taper_body_enclose" and "깊게" in str(s.spec.reason)):
+        return  # 깊은 가운데 파지 재현 비교(2026-12-11 사용자 지시): 컵 접근 가드 없이 위에서 내려와 닫는다
+    steps = [MoveStep("approach", "위 대기", tuple(pre_cand.servo_deg))]
+    if pre_insert_q is not None:
+        steps.append(MoveStep("approach", "림 진입 대기", tuple(pre_insert_q)))
+    steps.append(MoveStep("approach", "집기 하강", tuple(grasp_open_c)))
+    why = TargetApproachGuard.violation(SimpleNamespace(steps=steps, spec=s.spec), s.target, s.spec, None)
+    if why is not None:
+        raise PlanError(f"접근 가드: {why}")
 
 
 def _choose_candidate(
@@ -1299,7 +1592,12 @@ def _choose_candidate(
     raise PlanError(s.last_err)
 
 
-def _assemble_steps(chosen: _Chosen, park: Servo, regrasp_j6: Optional[float] = None) -> Tuple[MoveStep, ...]:
+def _assemble_steps(
+    chosen: _Chosen,
+    park: Servo,
+    regrasp_j6: Optional[float] = None,
+    lying_place: Optional[Mapping[str, Any]] = None,
+) -> Tuple[MoveStep, ...]:
     """3-6: 위 대기 → (림 진입 대기) → 집기 하강 → (중간 닫기) → 닫기 → 들기 → 운반 → 놓는 높이 → 열기 → 후퇴 → 대기."""
     _tip_z0, _grasp, pregrasp, pre_insert_q, drop, grasp_closed, grasp_open, grasp_mid, _pad_z = chosen
     lift_q, above_q, drop_q, retreat_q = drop.waypoints_servo
@@ -1327,6 +1625,17 @@ def _assemble_steps(chosen: _Chosen, park: Servo, regrasp_j6: Optional[float] = 
         else (MoveStep("grasp", "집게 닫기", grasp_closed, settle=True),)
     )
 
+    if lying_place is not None:
+        # 누운 컵 림 파지: 색종이에 내려놓고(컵 최저점 바로 위) 연 뒤 집게 축 방향으로 빼서 손가락을 입구에서 뺀다.
+        return tuple(approach_steps) + grasp_seq + (
+            MoveStep("lift", "들기", tuple(lift_q)),
+            MoveStep("carry", "색종이 위 운반", tuple(lying_place["above"])),
+            MoveStep("drop", "컵 내려놓기", tuple(lying_place["place"])),
+            MoveStep("drop", "집게 열기", tuple(lying_place["open"]), settle=True),
+            MoveStep("retreat", "컵 빼기(집게 축 방향)", tuple(lying_place["withdraw"])),
+            MoveStep("retreat", "수직 후퇴", tuple(lying_place["after"])),
+            MoveStep("retreat", "대기 자세", park),
+        )
     return tuple(approach_steps) + grasp_seq + (
         MoveStep("lift", "들기", tuple(lift_q)),
         MoveStep("carry", "색종이 위 운반", tuple(above_q)),

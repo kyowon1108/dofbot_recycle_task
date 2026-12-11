@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from dofbot_hybrid.config import PACKAGE_ROOT, load_json_config
-from dofbot_hybrid.live_detector import DetectionBatch
+from dofbot_hybrid.live_detector import DetectionBatch, LiveRibbonDetector
 from dofbot_hybrid.perception import (
     PROPOSAL_BACKENDS,
     DetectorFactory,
@@ -35,17 +35,8 @@ RUN_REAL_ROUND_PATH = PACKAGE_ROOT / "scripts" / "run_real_round.py"
 class _FakeYoloScene(YoloSceneDetector):
     def __init__(self, batch: DetectionBatch) -> None:
         self._batch = batch
-        self.detector = SimpleNamespace(
-            state_judge=None,
-            latent_assist_cfg={},
-            posture_history_cfg={"decision_frames": 1},
-            k_mat=np.eye(3),
-            d_vec=np.zeros(4),
-            r_mat=np.eye(3),
-            c_rob=np.array([0.0, 18.0, 40.0]),
-            arc_center=(0.0, 0.0),
-            arc_radius_cm=32.0,
-        )
+        # 검출 결과만 모의한다. 어안 광선→바닥 투영은 실제 YOLO 어댑터 포트를 통과한다.
+        self.detector = LiveRibbonDetector(latent_mode="off")
 
     def detect(self, frame_bgr, **kwargs) -> DetectionBatch:
         return self._batch
@@ -153,9 +144,15 @@ def test_yolo_clip_pre_dedup_skips_redundant_latent_and_adds_residual_object() -
     raw_b = RawYoloeMask(mask_b, 0.72, "box", (px_b[0] - 24, px_b[1] - 24, px_b[0] + 24, px_b[1] + 24), int(mask_b.sum()))
     spy_lat = _SpyLatent(bg_fp=False)
     fake_yoloe = _FakeYoloeProposer([raw_a, raw_b])
+    fake_yolo = _FakeYoloScene(yolo_batch)
+    np.testing.assert_allclose(
+        fake_yolo.pixel_to_robot_plane(poly_a_fish, z_cm=0.0),
+        projector.nadir_pts_to_robot_xy(poly_a_nadir, z_cm=0.0),
+        atol=1e-6,
+    )
 
     det = YoloClipSceneDetector(
-        _FakeYoloScene(yolo_batch),
+        fake_yolo,
         config=YoloClipConfig(),
         projector=projector,
         yoloe_proposer=fake_yoloe,

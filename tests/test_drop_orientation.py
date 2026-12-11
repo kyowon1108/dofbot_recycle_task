@@ -61,6 +61,28 @@ class TestHeldObjectFootprint(unittest.TestCase):
         self.assertIsNone(HeldObjectFootprint.from_detected(bad, grasp_servo_deg=sol.servo_deg))
 
 
+class TestTallHoldLockJ5(unittest.TestCase):
+    """2026-12-11 실기: 서 있는 종이팩(12cm)을 기울여 쥔 뒤 놓기에서 J5를 돌리자 색종이 중심에서 3.5cm 밀려 섰다."""
+
+    # 실기 20261211_184506_paper 집기 닫힘 자세(기울기 53°, 실제 J5 90°)
+    GRASP = [69.8, 106.1, 6.4, 36.7, 86.0, 119.7]
+
+    def _pack(self, height):
+        return DetectedObject(3, "paper", 0.87, 7.07, 19.54, 3.5, 5.0, height, "yolo_v10", "standing", 144.0)
+
+    def test_tall_tilted_hold_keeps_grasp_j5_only(self) -> None:
+        h = HeldObjectFootprint.from_detected(self._pack(12.0), grasp_servo_deg=self.GRASP, grasp_xy_cm=(7.07, 19.54))
+        self.assertTrue(h.lock_j5)
+        ranked = DropOrientationOptimizer("conservative").rank(h, (-0.1, 23.4))
+        self.assertEqual({round(c.j5_real_deg, 2) for c in ranked}, {round(h.grasp_j5_real_deg, 2)})
+
+    def test_short_object_still_rotates(self) -> None:
+        h = HeldObjectFootprint.from_detected(self._pack(3.0), grasp_servo_deg=self.GRASP, grasp_xy_cm=(7.07, 19.54))
+        self.assertFalse(h.lock_j5)
+        ranked = DropOrientationOptimizer("conservative").rank(h, (-0.1, 23.4))
+        self.assertGreater(len({round(c.j5_real_deg, 2) for c in ranked}), 1)
+
+
 class TestDropOrientationOptimizer(unittest.TestCase):
     def setUp(self) -> None:
         self.opt = DropOrientationOptimizer("conservative")

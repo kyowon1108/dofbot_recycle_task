@@ -19,6 +19,11 @@ TORQUE_ON_CONFIRM = "힘 넣기"
 RESUME_CONFIRM = "재개"
 # 힘을 넣은 뒤 서버가 남기는 정지 사유(`TORQUE_ON_REASON`). 대시보드는 이때만 '이동 재개'를 연다.
 TORQUE_ON_STOP_REASON = "힘 넣음 · 이동 재개 확인 대기"
+# 옛 Pi 서버(`/torque` 404)에서 힘 토글을 거부하는 사유(대시보드는 501로 돌려준다).
+TORQUE_UNSUPPORTED_REASON = (
+    "Pi 서버가 힘 토글(/torque)을 지원하지 않습니다(새 서버로 재시작 필요). "
+    "옛 서버에서 /stop torque_off 로 힘을 빼면 재시작 전에는 다시 넣을 수 없어 대신 보내지 않습니다."
+)
 
 
 def urlopen(req: Any, timeout: Optional[float] = None):
@@ -164,11 +169,11 @@ class HardwareClient:
         return self._post_json(f"{self.robot_base_url}/speed_config", payload, timeout_s=5.0)
 
     def set_torque(self, on: bool) -> Dict[str, Any]:
-        """힘 넣기/빼기(2026-12-10, 손으로 정답 자세 보여 주기). `POST /torque`를 먼저 부른다.
+        """힘 넣기/빼기(2026-12-10, 손으로 정답 자세 보여 주기). `POST /torque`만 부른다.
 
-        옛 Pi 서버(`/torque` 없음, HTTP 404)면 빼기만 `POST /stop {"torque_off": true}`로 대신하고 응답에
-        `fallback`을 남긴다. 옛 서버는 힘을 다시 넣는 경로가 없으므로 넣기는 명확한 오류(`RobotHTTPError` 404)로 끝낸다.
-        힘을 넣어도 서버는 정지 상태로 남는다. 이동 재개는 `resume_motion()`이 따로 한다.
+        옛 Pi 서버(`/torque` 없음, HTTP 404)면 빼기·넣기 모두 `TORQUE_UNSUPPORTED_REASON` 오류(`RobotHTTPError` 404)로 끝낸다.
+        옛 서버에서 `/stop {"torque_off": true}`로 대신 빼면 서버 재시작 전에는 힘을 다시 넣을 수 없어 보내지 않는다
+        (12-10 독립 검토 지적 1). 힘을 넣어도 서버는 정지 상태로 남는다. 이동 재개는 `resume_motion()`이 따로 한다.
         """
         on = bool(on)
         payload: Dict[str, Any] = {"on": on}
@@ -176,27 +181,23 @@ class HardwareClient:
             payload["confirm"] = TORQUE_ON_CONFIRM
         url = f"{self.robot_base_url}/torque"
         try:
-            # 힘 넣기는 서버가 유지 쓰기 뒤 1초 기다려 다시 읽는다(TORQUE_ON_CHECK_S). 호출자가 timeout_s 를 그보다 넉넉히 준다.
             return self._post_json(url, payload)
         except RobotHTTPError as exc:
             if exc.code != 404:
                 raise
-            if on:
-                raise RobotHTTPError(
-                    404,
-                    url,
-                    "Pi 서버가 힘 넣기(/torque)를 지원하지 않습니다. 새 서버 파일을 배포하고 서버를 재시작해야 합니다"
-                    "(옛 서버는 재시작해야 힘이 다시 들어갑니다).",
-                    exc.body,
-                ) from exc
-        result = self._post_json(f"{self.robot_base_url}/stop", {"torque_off": True})
-        return {
-            **result,
-            "torque_released": True,
-            "fallback": "stop_torque_off",
-            "warning": "옛 Pi 서버라 /stop torque_off 로 힘을 뺐습니다. 다시 힘을 넣으려면 Pi 로봇 서버 재시작이 필요합니다.",
-        }
+            raise RobotHTTPError(404, url, TORQUE_UNSUPPORTED_REASON, exc.body) from exc
 
     def resume_motion(self) -> Dict[str, Any]:
-        """감독 모드 정지 잠김 풀기(`POST /resume {"confirm": "재개"}`). 힘이 빠져 있으면 서버가 거부한다."""
+        """감독 모드 정지 잠김만 푼다. 한계 밖 복귀 이동을 대신 요청하지 않는다."""
         return self._post_json(f"{self.robot_base_url}/resume", {"confirm": RESUME_CONFIRM})
+
+    def recover_torque_pose(self) -> Dict[str, Any]:
+        """사람이 승인한 한계 복귀만 보낸다. 응답 지연이나 옛 Pi 서버에서도 재시도·우회하지 않는다."""
+        url = f"{self.robot_base_url}/recover_torque"
+        try:
+            # Pi의 복귀 시간 상한(12초)과 최종 판독·응답 여유를 넘겨 기다린다.
+            return self._post_json(url, {"confirm": RESUME_CONFIRM}, timeout_s=max(self.timeout_s, 15.0))
+        except RobotHTTPError as exc:
+            if exc.code != 404:
+                raise
+            raise RobotHTTPError(404, url, "Pi 서버가 한계 복귀를 지원하지 않습니다(새 서버로 재시작 필요).", exc.body) from exc

@@ -284,5 +284,24 @@ def main(
         typer.echo(f"일치: {baseline}")
 
 
+
+# 2026-12-11 kindpose: DetectedObject에 기본값 kind=""가 추가돼 기존 골든과 대조할 때만 빈 kind를 뺀다.
+def legacy_shape(value: JsonValue) -> JsonValue:
+    """기존 DetectedObject 직렬화에 없던 기본 kind만 제외한다."""
+    match value:
+        case dict() as mapping:
+            detected = {"track_id", "material", "x_cm", "y_cm", "width_cm", "length_cm", "height_cm"} <= mapping.keys()
+            return {
+                key: legacy_shape(item) for key, item in mapping.items()
+                if not (detected and key == "kind" and item == "")
+            }
+        case list() as items:
+            return [legacy_shape(item) for item in items]
+        case None | bool() | int() | float() | str():
+            return value
+        case unreachable:
+            assert_never(unreachable)
+
+
 if __name__ == "__main__":
     app()

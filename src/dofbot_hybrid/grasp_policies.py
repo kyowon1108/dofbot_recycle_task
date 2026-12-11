@@ -23,11 +23,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Type
+from functools import lru_cache
+from typing import Any, Callable, ClassVar, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Type, assert_never
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 from .config import get_arm_profile, load_json_config, load_task_spec
 from .kinematics import (
@@ -52,6 +55,151 @@ def _wrap_axis_180(deg: float) -> float:
 def _min_axis_diff_deg(a_deg: float, b_deg: float) -> float:
     diff = abs((float(a_deg) - float(b_deg)) % 180.0)
     return min(diff, 180.0 - diff)
+
+
+class _GraspConfigModel(BaseModel):
+    """파지 설정의 불변 입력 계약."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+
+type GraspKind = Literal["carton", "cup", "bottle", "snack_bag", "paper_ball", "vinyl_bundle"]
+
+
+class ObjectClass(_GraspConfigModel):
+    """학습 클래스 하나의 id·이름과 계획기에 전달할 물체 속성."""
+
+    id: int = Field(ge=0)
+    name: str
+    material: Literal["paper", "plastic", "vinyl"]
+    kind: GraspKind
+    posture: str
+    basis: str = Field(alias="_basis")
+
+
+class _ObjectClasses(_GraspConfigModel):
+    classes: tuple[ObjectClass, ...]
+    basis: str = Field(alias="_basis")
+
+
+@lru_cache(maxsize=1)
+def load_object_classes() -> tuple[ObjectClass, ...]:
+    """YOLO names와 동일한 id 순서로 클래스 표를 읽는다."""
+    return _ObjectClasses.model_validate(load_json_config("object_classes.json")).classes
+
+
+class GraspMeasureRule(_GraspConfigModel):
+    """패드 높이·닫기 폭을 검출 치수나 기하 계산에서 구한다(cm)."""
+
+    mode: Literal["fixed", "height_fraction", "below_top", "width_offset", "geometry"]
+    value: float = 0.0
+    min_cm: float | None = Field(default=None, ge=0)
+    max_cm: float | None = Field(default=None, ge=0)
+
+    def resolve(self, *, height_cm: float, width_cm: float, geometry_cm: float) -> float:
+        """측정치로 규칙을 평가하고 선택적 상하한을 적용한다."""
+        match self.mode:
+            case "fixed":
+                value = self.value
+            case "height_fraction":
+                value = height_cm * self.value
+            case "below_top":
+                value = height_cm - self.value
+            case "width_offset":
+                value = width_cm + self.value
+            case "geometry":
+                if self.min_cm is None and self.max_cm is None:
+                    return geometry_cm
+                value = geometry_cm
+            case unreachable:
+                assert_never(unreachable)
+        if self.min_cm is not None:
+            value = max(self.min_cm, value)
+        if self.max_cm is not None:
+            value = min(self.max_cm, value)
+        return round(value, 2)
+
+
+class LowPouchRule(_GraspConfigModel):
+    """납작 봉지 중앙 저손끝 파지의 손끝·손목 제약."""
+
+    target_closed_tip_z_cm: float = Field(gt=0)
+    max_close_j6_deg: float
+    max_j5_dev_deg: float = Field(ge=0)
+    max_finger_dz_cm: float = Field(ge=0)
+    max_closed_tip_z_cm: float = Field(gt=0)
+    check_descent_droop: Literal[True]
+
+
+class SmallPaperRule(_GraspConfigModel):
+    """작거나 낮은 종이 뭉치의 닫기 폭 상한(cm)."""
+
+    width_below_cm: float = Field(gt=0)
+    height_below_cm: float = Field(gt=0)
+    max_close_width_cm: float = Field(gt=0)
+
+
+type GraspPrimitive = Literal[
+    "center_enclose", "side_enclose", "edge_pinch", "rim_pinch", "taper_body_enclose",
+    "lying_bottom_enclose", "inverted_body_enclose", "reposition",
+]
+
+
+class GraspRule(_GraspConfigModel):
+    """한 후보의 프리미티브와 치수·정렬 규칙."""
+
+    primitive: GraspPrimitive
+    pad_height: GraspMeasureRule
+    close_width: GraspMeasureRule
+    j5: Literal["auto_aligned", "fixed_cylinder", "strict", "exact", "carton_tight", "side_width", "neutral_then_cross"]
+    low_pouch: LowPouchRule | None = None
+    small_paper: SmallPaperRule | None = None
+    hint_pad_height: GraspMeasureRule | None = None
+    jitter_deg: tuple[float, ...] = ()
+    jitter_gap_margin_cm: float = Field(default=0.0, ge=0)
+    basis: str = Field(alias="_basis")
+
+
+class KindGraspRow(_GraspConfigModel):
+    """한 종류·자세의 후보열과 원거리 우선순위."""
+
+    kind: GraspKind
+    posture: str
+    material: Literal["paper", "plastic", "vinyl"]
+    candidates: tuple[GraspRule, ...] = Field(min_length=1)
+    side_first_min_radius_cm: float | None = Field(default=None, gt=0)
+    posture_aliases: tuple[str, ...] = ()
+
+    def ordered(self, radius_cm: float) -> tuple[GraspRule, ...]:
+        """방사 기준은 작업 호 중심이 아니라 팔 베이스 원점이다."""
+        threshold = self.side_first_min_radius_cm
+        if threshold is None or radius_cm < threshold:
+            return self.candidates
+        return tuple(sorted(self.candidates, key=lambda rule: rule.primitive != "side_enclose"))
+
+
+class GraspTable(_GraspConfigModel):
+    """종류·자세 기반 파지 표의 검증된 설정."""
+
+    rows: tuple[KindGraspRow, ...]
+    basis: str = Field(alias="_basis")
+
+    def lookup(self, obj: DetectedObject) -> KindGraspRow | None:
+        """검출 재질까지 일치하는 행만 사용한다."""
+        return next(
+            (
+                row for row in self.rows
+                if (row.kind, row.material) == (obj.kind, obj.material)
+                and obj.posture in (row.posture, *row.posture_aliases)
+            ),
+            None,
+        )
+
+
+@lru_cache(maxsize=1)
+def load_grasp_table() -> GraspTable:
+    """검출에 종류가 있을 때 사용하는 후보표를 설정에서 읽는다."""
+    return GraspTable.model_validate(load_json_config("grasp_table.json"))
 
 
 class OverhaulConfig:
@@ -280,9 +428,325 @@ class RigidCuboidBodyChecker:
         return True, "OK"
 
 
+class TargetApproachGuard:
+    """물체 근처 접근 구간(위 대기 → 림 진입 → 집기 하강) 안전 검사(2026-12-11 사용자 지시 "끄고 검사 넣기").
+
+    실기 20261211 누운 요플레 림 잡기: 손끝은 직선(이탈 0.1cm)·기울기 40° 유지였지만 집게 윗부분이 컵을 밀었다.
+    대상 물체와 집게 몸체(손가락 제외 `body_pts_m`)의 충돌, 물체 근처에서의 기울기 급변(휘두르기)을 계획 단계에서 막는다.
+    - 기울기: 끝점이 둘 다 물체 근처인 구간에서 시작·끝 기울기 차가 `max_tilt_change_deg` 이하.
+    - 몸체: `rigid_materials`(강체) 대상만. 대상 직육면체(누운 컵은 바닥→입구 축 방향) 안으로 몸체 점이 들어가면 실패.
+    설정: `configs/orchestrator.json` target_approach_guard.
+    """
+
+    @staticmethod
+    def _cfg() -> Mapping[str, Any]:
+        return dict(load_json_config("orchestrator.json").get("target_approach_guard") or {})
+
+    @staticmethod
+    def _tip_tilt(servo: Sequence[float]) -> Tuple[np.ndarray, float]:
+        real = servo_to_real(list(servo))
+        mat, _ = fk_frames(list(real[:5]))
+        d = mat[:3, 2]
+        tip = (mat[:3, 3] + tcp_of(real[5]) * d) * 100.0
+        tilt = math.degrees(math.atan2(math.hypot(float(d[0]), float(d[1])), -float(d[2])))
+        return tip, tilt
+
+    @staticmethod
+    def target_box(target: Any, spec: Any) -> Tuple[float, float, float, Tuple[float, float, float]]:
+        """(cx, cy, yaw_deg, (축 방향 길이, 가로 폭, 높이)). 누운 컵은 바닥→입구 축, 그 외는 검출 yaw·치수."""
+        w, l, h = float(target.width_cm), float(target.length_cm), float(target.height_cm)
+        mouth = getattr(spec, "mouth_xy_cm", None) if spec is not None else None
+        bottom = getattr(spec, "bottom_xy_cm", None) if spec is not None else None
+        if getattr(spec, "cup_posture", "") == "lying" and mouth is not None and bottom is not None:
+            yaw = math.degrees(math.atan2(float(mouth[1]) - float(bottom[1]), float(mouth[0]) - float(bottom[0])))
+            return float(target.x_cm), float(target.y_cm), yaw, (max(w, l), min(w, l), h)
+        yaw = float(getattr(target, "grasp_yaw_deg", 0.0) or 0.0)
+        return float(target.x_cm), float(target.y_cm), yaw, (w, l, h)
+
+    @staticmethod
+    def lying_cup_cone(target: Any, spec: Any, cup_obs: Any, cfg: Mapping[str, Any]) -> Optional[Tuple[float, ...]]:
+        """누운 컵 원뿔대 (cx, cy, ux, uy, 길이, 바닥 반지름, 입구 반지름). 축·폭을 모르면 None(상자 검사)."""
+        if getattr(spec, "cup_posture", "") != "lying":
+            return None
+        axis = getattr(cup_obs, "axis_xy", None) if cup_obs is not None else None
+        if axis is None or math.hypot(float(axis[0]), float(axis[1])) < 0.5:
+            mouth, bottom = getattr(spec, "mouth_xy_cm", None), getattr(spec, "bottom_xy_cm", None)
+            if mouth is None or bottom is None:
+                return None
+            axis = (float(mouth[0]) - float(bottom[0]), float(mouth[1]) - float(bottom[1]))
+        norm = math.hypot(float(axis[0]), float(axis[1])) or 1.0
+        ux, uy = float(axis[0]) / norm, float(axis[1]) / norm
+        mouth_w = float(getattr(cup_obs, "mouth_width_cm", 0.0) or 0.0) or min(float(target.width_cm), float(target.length_cm))
+        bottom_w = float(getattr(cup_obs, "bottom_width_cm", 0.0) or 0.0) or mouth_w * float(cfg.get("bottom_width_ratio", 0.75))
+        length = max(float(target.width_cm), float(target.length_cm))
+        return (float(target.x_cm), float(target.y_cm), ux, uy, length, 0.5 * bottom_w, 0.5 * mouth_w)
+
+    @staticmethod
+    def _cone_inside_count(
+        real_deg5: Sequence[float], j6_deg: float, cone: Tuple[float, ...], margin_cm: float, *, fingers: bool = False,
+        shell: bool = False,
+    ) -> int:
+        """집게 몸체(또는 `fingers=True`면 손가락) 점 중 누운 원뿔대(옆면이 바닥에 닿은 채 누움) 안에 든 개수."""
+        if fingers:
+            pts = np.asarray(GripperFingerModel.world_finger_pts_cm(real_deg5, j6_deg), float)
+        else:
+            pts_local = body_pts_m(float(j6_deg))
+            if len(pts_local) == 0:
+                return 0
+            mat, _ = fk_frames(list(real_deg5)[:5])
+            pts = (pts_local @ mat[:3, :3].T + mat[:3, 3]) * 100.0
+        if len(pts) == 0:
+            return 0
+        cx, cy, ux, uy, length, r_b, r_m = cone
+        dx, dy = pts[:, 0] - cx, pts[:, 1] - cy
+        u = dx * ux + dy * uy
+        v = -dx * uy + dy * ux
+        frac = np.clip((u + 0.5 * length) / max(length, 1e-6), 0.0, 1.0)
+        r = r_b + (r_m - r_b) * frac
+        rho = np.sqrt(v ** 2 + (pts[:, 2] - r) ** 2)
+        if shell:
+            # 속 빈 컵(입구 열림): 옆벽 띠 |ρ-r|<=margin, 막힌 바닥 원판 |u+L/2|<=margin(ρ<=r). 손가락이 입구로 들어가는 림 파지용.
+            wall = (np.abs(u) <= 0.5 * length) & (np.abs(rho - r) <= abs(margin_cm))
+            base = (np.abs(u + 0.5 * length) <= abs(margin_cm)) & (rho <= r)
+            return int((wall | base).sum())
+        inside = (np.abs(u) <= 0.5 * length + margin_cm) & (rho <= r + margin_cm)
+        return int(inside.sum())
+
+    @classmethod
+    def violation(cls, plan: Any, target: Any, spec: Any = None, cup_obs: Any = None) -> Optional[str]:
+        """위반 사유(한국어) 또는 None."""
+        cfg = cls._cfg()
+        if not cfg.get("enabled", False):
+            return None
+        steps = [st for st in getattr(plan, "steps", ()) if st.phase == "approach"]
+        if len(steps) < 2:
+            return None
+        h = float(target.height_cm)
+        reach = 0.5 * max(float(target.width_cm), float(target.length_cm)) + float(cfg.get("near_xy_extra_cm", 4.0))
+        z_near = h + float(cfg.get("near_z_extra_cm", 4.0))
+        max_dtilt = float(cfg.get("max_tilt_change_deg", 5.0))
+        tilt_z_extra = float(cfg.get("tilt_check_z_extra_cm", 1.0))
+        # 서 있는 물체 옆 접근은 근처 기울기 변화 12°로 실기 성공(설정 tilt_check_skip_postures 근거) → 기울기 검사 제외
+        tilt_check = str(getattr(target, "posture", "") or "") not in set(cfg.get("tilt_check_skip_postures", ()))
+        rigid = str(getattr(target, "material", "")) in set(cfg.get("rigid_materials", ("plastic",)))
+        spec = spec if spec is not None else getattr(plan, "spec", None)
+        finger_check = getattr(spec, "grasp_primitive", "") not in ("rim_pinch",)
+        box = cls.target_box(target, spec) if rigid else None
+        # 림 파지(손가락이 입구 안으로 들어감)는 벽에 손가락이 붙는 것이 정상이라 몸체 검사가 성립하지 않는다(손교시 자세도 14점 걸림).
+        # 림은 기존 림 삽입 경로 검사(check_rim_insertion_path)와 축 방향 진입·손교시 기울기에 맡긴다.
+        cone = cls.lying_cup_cone(target, spec, cup_obs, cfg) if (rigid and finger_check) else None
+        if cone is None and not cfg.get("box_check", False):
+            box = None  # 상자 모델은 세운 원통(야쿠르트)의 정상 위쪽 파지까지 막아 기본으로 끈다(2026-12-11 회귀)
+        n = int(cfg.get("samples", 11))
+        body_margin = float(cfg.get("body_xy_margin_cm", 0.3))
+        if getattr(spec, "grasp_primitive", "") == "taper_body_enclose":
+            # 누운 컵 몸통 감싸기는 컵이 손가락 안쪽까지 들어오는 것이 정상이다(친구 조 손교시 CUP_LYING, 설정 근거 참조).
+            body_margin = float(cfg.get("body_enclose_margin_cm", body_margin))
+
+        def near(tip: np.ndarray) -> bool:
+            return math.hypot(tip[0] - float(target.x_cm), tip[1] - float(target.y_cm)) <= reach and tip[2] <= z_near
+
+        for a, b in zip(steps, steps[1:]):
+            ta, tilt_a = cls._tip_tilt(a.servo_deg)
+            tb, tilt_b = cls._tip_tilt(b.servo_deg)
+            low_a = ta[2] <= h + tilt_z_extra
+            low_b = tb[2] <= h + tilt_z_extra
+            if tilt_check and near(ta) and near(tb) and low_a and low_b and abs(tilt_a - tilt_b) > max_dtilt:
+                return (f"물체 근처 기울기 급변({a.label}→{b.label}: {tilt_a:.0f}°→{tilt_b:.0f}°, "
+                        f"상한 {max_dtilt:.0f}°)")
+            if box is not None and (near(ta) or near(tb)):
+                cx, cy, yaw, dims = box
+                qa = np.asarray(a.servo_deg[:6], float)
+                qb = np.asarray(b.servo_deg[:6], float)
+                for i, alpha in enumerate(np.linspace(0.0, 1.0, max(2, n))):
+                    q = (qa + float(alpha) * (qb - qa)).tolist()
+                    real = servo_to_real(q)
+                    if cone is not None:
+                        cnt = cls._cone_inside_count(real[:5], float(q[5]), cone, body_margin)
+                        if cnt == 0 and finger_check:
+                            cnt_f = cls._cone_inside_count(
+                                real[:5], float(q[5]), cone, -float(cfg.get("finger_contact_tol_cm", 0.2)), fingers=True)
+                            if cnt_f > 0:
+                                return (f"손가락이 대상 컵 침범({a.label}→{b.label} 표본 {i}/{n - 1}: 손가락 {cnt_f}점, "
+                                        f"원뿔대 길이 {cone[4]:.1f}cm 반지름 {cone[5]:.1f}~{cone[6]:.1f}cm)")
+                    else:
+                        cnt = RigidCuboidBodyChecker.inside_count(
+                            real[:5], float(q[5]), cx, cy, yaw, dims,
+                            xy_margin_cm=float(cfg.get("body_xy_margin_cm", 0.3)),
+                            z_top_margin_cm=float(cfg.get("body_z_margin_cm", 0.3)),
+                        )
+                    if cnt > 0:
+                        shape = (f"원뿔대 길이 {cone[4]:.1f}cm 반지름 {cone[5]:.1f}~{cone[6]:.1f}cm" if cone is not None
+                                 else f"상자 {dims[0]:.1f}×{dims[1]:.1f}×{dims[2]:.1f}cm")
+                        return f"집게 몸체가 대상 물체 침범({a.label}→{b.label} 표본 {i}/{n - 1}: 몸체 {cnt}점, {shape})"
+        return None
+
+
+class LyingCupPlacePolicy:
+    """누운 컵 입구 림 파지 전용 '색종이에 내려놓고 집게 축 방향으로 빼기' 놓기.
+
+    2026-12-11 실기: 손교시 림 파지(안쪽 손가락이 입구 안)로 들기·운반은 됐지만, 색종이 위 10cm에서 집게를 열자
+    컵이 안쪽 손가락에 걸려 매달렸다. 그래서 쥔 상태의 컵(원뿔대)을 집게 프레임에 묶어 두고, 컵 중심이 목표 위에
+    오고 컵 최저점이 색종이 바로 위(`cup_low_z_cm`)가 되는 자세를 찾는다. 열고 나서는 집기 진입의 반대로
+    집게 축 방향으로 물러나 손가락을 입구에서 뺀다. 설정 `materials.plastic.lying_cup_place`.
+    """
+
+    last_reject: Dict[str, int] = {}  # 마지막 실패 진단(후보 수·단계별 탈락 수)
+
+    @staticmethod
+    def _cfg() -> Mapping[str, Any]:
+        mats = load_json_config("orchestrator.json").get("materials") or {}
+        return dict(((mats.get("plastic") or {}).get("lying_cup_place")) or {})
+
+    @staticmethod
+    def applies(spec: Any) -> bool:
+        return (
+            getattr(spec, "grasp_primitive", "") == "rim_pinch"
+            and getattr(spec, "cup_posture", "") == "lying"
+            and bool(LyingCupPlacePolicy._cfg().get("enabled", False))
+        )
+
+    @staticmethod
+    def _line_dev_cm(q0: Sequence[float], q1: Sequence[float], samples: int = 9) -> float:
+        """관절 보간 q0→q1 동안 손끝(J5 프레임 원점 기준 TCP)이 두 끝점 직선에서 벗어나는 최대 거리(cm)."""
+        from .kinematics import tip_state
+
+        p0 = tip_state(servo_to_real(list(q0)))[0] * 100.0
+        p1 = tip_state(servo_to_real(list(q1)))[0] * 100.0
+        seg = p1 - p0
+        n2 = float(seg @ seg) or 1e-9
+        worst = 0.0
+        for t in np.linspace(0.0, 1.0, samples):
+            q = [float(a) + (float(b) - float(a)) * float(t) for a, b in zip(q0, q1)]
+            p = tip_state(servo_to_real(q))[0] * 100.0
+            k = min(1.0, max(0.0, float((p - p0) @ seg) / n2))
+            worst = max(worst, float(np.linalg.norm(p - (p0 + k * seg))))
+        return worst
+
+    @staticmethod
+    def _cup_points_cm(target: Any, spec: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        cone = TargetApproachGuard.lying_cup_cone(target, spec, None, TargetApproachGuard._cfg())
+        if cone is None:
+            return None
+        cx, cy, ux, uy, length, r_b, r_m = cone
+        pts = []
+        for s_ in np.linspace(-0.5, 0.5, 9):
+            rr = r_b + (r_m - r_b) * (s_ + 0.5)
+            base = np.array([cx + s_ * length * ux, cy + s_ * length * uy, rr])
+            px = np.array([-uy, ux, 0.0])
+            for th in np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False):
+                pts.append(base + rr * (math.cos(th) * px + math.sin(th) * np.array([0.0, 0.0, 1.0])))
+        return np.asarray(pts, float), np.array([cx, cy, 0.5 * (r_b + r_m)], float)
+
+    @classmethod
+    def plan(
+        cls,
+        target: Any,
+        spec: Any,
+        closed_servo: Sequence[float],
+        goal_xy_cm: Sequence[float],
+        open_deg: float,
+        profile: str,
+    ) -> Optional[Dict[str, Any]]:
+        """(위 대기, 내려놓기, 열기, 축 방향 빼기, 빼기 뒤 위) 관절각과 진단을 돌려준다. 못 찾으면 None."""
+        from .kinematics import solve_continuous_pitch, tip_state  # 순환 import 회피
+
+        cfg = cls._cfg()
+        cup = cls._cup_points_cm(target, spec)
+        if cup is None:
+            return None
+        pts_w, ctr_w = cup
+        hold_j6 = float(closed_servo[5])
+        m0, _ = fk_frames(servo_to_real(list(closed_servo))[:5])
+        rinv = m0[:3, :3].T
+        loc = (pts_w / 100.0 - m0[:3, 3]) @ rinv.T
+        locc = (ctr_w / 100.0 - m0[:3, 3]) @ rinv.T
+        lo_z, hi_z = (float(v) for v in cfg.get("cup_low_z_cm", (0.3, 1.5)))
+        finger_min = float(cfg.get("finger_low_min_cm", 0.6))
+        span = float(cfg.get("xy_search_cm", 3.0))
+        gx, gy = float(goal_xy_cm[0]), float(goal_xy_cm[1])
+        cands = []
+        offsets = np.arange(-span, span + 0.01, 1.0)
+        for dx in offsets:
+            for dy in offsets:
+                for z in cfg.get("tip_z_cm", (3.0, 4.0, 5.0, 6.0, 7.0)):
+                    for j5 in range(0, 181, 15):
+                        c = solve_continuous_pitch(
+                            gx + float(dx), gy + float(dy), float(z), profile=profile, j5_deg=float(j5),
+                            gripper_deg=hold_j6, pitch_candidates=list(range(10, 50, 3)),
+                        )
+                        if c is None:
+                            continue
+                        mw, _ = fk_frames(c.real_deg[:5])
+                        w = (loc @ mw[:3, :3].T + mw[:3, 3]) * 100.0
+                        wc = (locc @ mw[:3, :3].T + mw[:3, 3]) * 100.0
+                        low = float(w[:, 2].min())
+                        if not (lo_z <= low <= hi_z):
+                            continue
+                        f_low = float(GripperFingerModel.world_finger_pts_cm(c.real_deg[:5], hold_j6)[:, 2].min())
+                        if f_low < finger_min:
+                            continue
+                        cands.append((math.hypot(float(wc[0]) - gx, float(wc[1]) - gy), low, c, wc))
+        cands.sort(key=lambda t: (round(t[0], 1), t[1]))
+        max_err = float(cfg.get("max_center_err_cm", 1.5))
+        why: Dict[str, int] = {"open_finger": 0, "withdraw": 0, "above": 0}
+        for err, low, c, wc in [t for t in cands if t[0] <= max_err][: int(cfg.get("max_verify", 400))]:
+            q_place = tuple(float(v) for v in c.servo_deg[:5]) + (hold_j6,)
+            q_open = q_place[:5] + (float(open_deg),)
+            if GripperFingerModel.world_finger_pts_cm(servo_to_real(list(q_open))[:5], float(open_deg))[:, 2].min() < finger_min:
+                why["open_finger"] += 1
+                continue
+            tip, tool_dir, tilt = tip_state(servo_to_real(list(q_open)))
+            tip_cm = tip * 100.0
+            j5 = float(q_place[4])
+            out = None
+            for back in cfg.get("withdraw_cm", (4.0, 3.0)):
+                p = tip_cm - float(back) * np.asarray(tool_dir, float)
+                b = solve_continuous_pitch(
+                    float(p[0]), float(p[1]), float(p[2]), profile=profile, j5_deg=j5, gripper_deg=float(open_deg),
+                    pitch_candidates=[float(round(tilt) + d) for d in (0, -1, 1, -2, 2, -3, 3, -4, 4)],
+                    preferred_tilt_deg=float(tilt),
+                )
+                if b is not None and cls._line_dev_cm(q_open, b.servo_deg) <= float(cfg.get("max_line_dev_cm", 0.8)):
+                    out = (float(back), tuple(float(v) for v in b.servo_deg))
+                    break
+            if out is None:
+                why["withdraw"] += 1
+                continue
+            up = float(cfg.get("above_extra_cm", 6.0))
+            tilt_spread = [float(round(tilt) + d) for d in (0, 3, -3, 6, -6, 10, 15, 20, 25, 30)]
+            above = None
+            for up_try in (up, up - 1.0, up - 2.0):
+                above = solve_continuous_pitch(
+                    float(tip_cm[0]), float(tip_cm[1]), float(tip_cm[2]) + up_try, profile=profile, j5_deg=j5,
+                    gripper_deg=hold_j6, pitch_candidates=tilt_spread, preferred_tilt_deg=float(tilt),
+                )
+                if above is not None:
+                    up = up_try
+                    break
+            if above is None:
+                why["above"] += 1
+                continue
+            q_above = tuple(float(v) for v in above.servo_deg[:5]) + (hold_j6,)
+            w_tip = tip_state(servo_to_real(list(out[1])))[0] * 100.0
+            after = solve_continuous_pitch(
+                float(w_tip[0]), float(w_tip[1]), float(w_tip[2]) + up, profile=profile, j5_deg=j5,
+                gripper_deg=float(open_deg), pitch_candidates=tilt_spread,
+                preferred_tilt_deg=float(tilt),
+            )
+            q_after = tuple(float(v) for v in after.servo_deg) if after is not None else q_above[:5] + (float(open_deg),)
+            return {
+                "above": q_above, "place": q_place, "open": q_open, "withdraw": out[1], "after": q_after,
+                "center_err_cm": round(err, 2), "cup_low_cm": round(low, 2), "withdraw_cm": out[0],
+                "cup_center_cm": tuple(round(float(v), 2) for v in wc),
+            }
+        cls.last_reject = dict(why, candidates=len(cands))
+        return None
+
+
 @dataclass(frozen=True)
 class PaperPackPolicy:
-    """Task 1 보라 종이팩(`paper_pack`, 3.5×5.0×12.0cm) 전용 파지 정책."""
+    """강체 종이팩 파지 정책. 종류가 비어 있을 때만 Task 1 이름을 사용한다."""
 
     lying_tight_jitter_deg: Tuple[float, ...] = (-4.0, 4.0)
     lying_min_close_cm: float = 2.6
@@ -295,6 +759,8 @@ class PaperPackPolicy:
 
     @staticmethod
     def is_rigid_paper_pack(obj: DetectedObject) -> bool:
+        if kind := getattr(obj, "kind", ""):
+            return kind == "carton"
         return str(getattr(obj, "known_object", "") or "") == "paper_pack"
 
     @classmethod
@@ -303,6 +769,8 @@ class PaperPackPolicy:
 
     @classmethod
     def is_lying_pack(cls, obj: DetectedObject) -> bool:
+        if getattr(obj, "kind", ""):
+            return cls.is_rigid_paper_pack(obj) and obj.posture == "lying"
         return cls.is_rigid_paper_pack(obj) and not cls.is_standing_pack(obj)
 
     @classmethod
@@ -315,6 +783,7 @@ class PaperPackPolicy:
         default_j5_deg: float,
         aligned_j5_fn: Callable[..., Tuple[Tuple[float, ...], int]],
         spec_cls: Type[Any],
+        rule: GraspRule | None = None,
     ) -> Optional[Any]:
         """누운 강체 종이팩: ±15° 모서리 충돌·과압착(`2.4cm`)·부유 상향을 금지하고 짧은 변 정렬만 쓴다."""
         narrow = min(float(obj.width_cm), float(obj.length_cm))
@@ -334,9 +803,9 @@ class PaperPackPolicy:
         if not candidates or len(candidates) == 1:
             base_cands = candidates or [round((base_angle(tx, ty) - yaw) % 180.0 + 180.0 * k, 2) for k in (-1, 0, 1)]
             for base_j5 in base_cands:
-                for dj in cls.lying_tight_jitter_deg:
+                for dj in (rule.jitter_deg if rule else cls.lying_tight_jitter_deg):
                     eff_w = narrow * math.cos(math.radians(abs(dj))) + major * math.sin(math.radians(abs(dj)))
-                    if eff_w > float(open_gap_cm) - 0.15:
+                    if eff_w > float(open_gap_cm) - (rule.jitter_gap_margin_cm if rule else 0.15):
                         continue
                     deg = round(base_j5 + dj, 2)
                     servo = deg - j5_off
@@ -344,8 +813,13 @@ class PaperPackPolicy:
                         candidates.append(deg)
         if not candidates:
             return None
-        close_w = round(max(cls.lying_min_close_cm, min(narrow - 0.3, cls.lying_max_close_cm)), 2)
-        pad_z = round(max(1.2, min(cls.lying_max_pad_z_cm, float(obj.height_cm) * 0.45)), 2)
+        height = float(obj.height_cm)
+        if rule is None:
+            close_w = round(max(cls.lying_min_close_cm, min(narrow - 0.3, cls.lying_max_close_cm)), 2)
+            pad_z = round(max(1.2, min(cls.lying_max_pad_z_cm, height * 0.45)), 2)
+        else:
+            close_w = rule.close_width.resolve(height_cm=height, width_cm=narrow, geometry_cm=narrow)
+            pad_z = rule.pad_height.resolve(height_cm=height, width_cm=narrow, geometry_cm=height)
         return spec_cls(
             grasp_primitive="center_enclose",
             target_xy_cm=(round(tx, 2), round(ty, 2)),
@@ -373,6 +847,7 @@ class PaperPackPolicy:
         material_cfg: Optional[Mapping[str, Any]],
         aligned_j5_fn: Callable[..., Tuple[Tuple[float, ...], int]],
         spec_cls: Type[Any],
+        rule: GraspRule | None = None,
     ) -> Optional[Any]:
         """서 있는 종이팩 1순위(수직 위 파지): 3.5cm 짧은 면을 충분한 깊이(`tip_z ~ 9.8cm`)로 집고 정확히 3D 무충돌을 검사한다."""
         narrow = min(float(obj.width_cm), float(obj.length_cm))
@@ -394,6 +869,11 @@ class PaperPackPolicy:
         # plan_pick이 close_width_ratio(0.75)를 곱하므로 3.5cm 강체 팩에 대해 close_w=narrow+0.5(=4.0cm → 실명령 3.0cm)로 두면
         # 과도한 꺾임(134.8°)으로 손끝이 위로 밀리는 현상 없이 10.47cm 깊이 파지를 안정적으로 확보한다.
         close_w = round(max(cls.lying_min_close_cm, min(narrow + 0.5, cls.lying_max_close_cm)), 2)
+        if rule is not None:
+            pad_z = rule.pad_height.resolve(height_cm=height, width_cm=narrow, geometry_cm=pad_z)
+            close_w = rule.close_width.resolve(height_cm=height, width_cm=narrow, geometry_cm=close_w)
+            if not 0.0 < pad_z <= height:
+                return None
         return spec_cls(
             grasp_primitive="center_enclose",
             target_xy_cm=(round(tx, 2), round(ty, 2)),
@@ -447,18 +927,28 @@ class PaperPackPolicy:
         aligned_opts = [round((b_deg - float(yaw_deg)) % 180.0 + 180.0 * k, 2) for k in (-1, 0, 1)]
         aligned_opts = [v for v in aligned_opts if j5_lo <= v - j5_off <= j5_hi]
         aligned = min(aligned_opts, key=lambda v: abs(v - 90.0)) if aligned_opts else 90.0
-        fracs = OverhaulConfig.section("paper_pack").get("side_j5_search_fracs", (0.0, 0.25, 0.5, 0.75, 1.0))
+        pack_cfg = OverhaulConfig.section("paper_pack")
+        fracs = pack_cfg.get("side_j5_search_fracs", (0.0, 0.25, 0.5, 0.75, 1.0))
+        # 넓은 면(장변 5cm) 정렬도 함께 탐색한다(2026-12-11 20:43 실기: (10.9,21.6) yaw 45° 세운 포도 팩이 짧은 변 정렬까지
+        # J5 72° 회전이 필요해 후보 0 → 위에서 집기로 넘어가 빈손 2회. 넓은 면 정렬은 18° 회전, 폭 5.0 < 열림 5.82−0.35).
+        targets = [aligned]
+        if bool(pack_cfg.get("side_j5_search_both_faces", True)):
+            wide_opts = [v for v in (aligned - 90.0, aligned + 90.0) if j5_lo <= v - j5_off <= j5_hi]
+            if wide_opts:
+                targets.append(min(wide_opts, key=lambda v: abs(v - 90.0)))
         out: List[Tuple[float, float, float]] = []
-        for frac in fracs:
-            j5_real = round(90.0 + float(frac) * (aligned - 90.0), 2)
-            if not (j5_lo <= j5_real - j5_off <= j5_hi):
-                continue
-            if any(abs(j5_real - o[0]) < 0.5 for o in out):
-                continue
-            jaw = _wrap_axis_180(b_deg - j5_real)
-            eff_w = cls.eff_width_cm(narrow, major, jaw, yaw_deg)
-            if eff_w <= limit + 1e-9:
-                out.append((j5_real, round(eff_w, 3), round(jaw, 2)))
+        for target in targets:
+            for frac in fracs:
+                j5_real = round(90.0 + float(frac) * (target - 90.0), 2)
+                if not (j5_lo <= j5_real - j5_off <= j5_hi):
+                    continue
+                if any(abs(j5_real - o[0]) < 0.5 for o in out):
+                    continue
+                jaw = _wrap_axis_180(b_deg - j5_real)
+                eff_w = cls.eff_width_cm(narrow, major, jaw, yaw_deg)
+                if eff_w <= limit + 1e-9:
+                    out.append((j5_real, round(eff_w, 3), round(jaw, 2)))
+        out.sort(key=lambda o: abs(o[0] - 90.0))  # 회전량이 작은 순(기존 짧은 변 정렬 단독일 때와 같은 기준)
         return out
 
     @classmethod
@@ -477,6 +967,31 @@ class PaperPackPolicy:
         pad_len = float(OverhaulConfig.section("paper_pack").get("side_pad_contact_len_cm", 1.5))
         return c_xy * cls.eff_width_cm(narrow, major, psi, narrow_yaw_deg) + abs(float(c[2])) * pad_len
 
+    _wide_open_suspended: ClassVar[bool] = False
+
+    @classmethod
+    @contextlib.contextmanager
+    def suspend_task1_side_wide_open(cls):
+        """보통 열림(J6 40°) 예비 후보를 만들 때 넓은 열림을 잠시 끈다(넓게 벌리면 몸체에 닿는 자리 대비)."""
+        prev = cls._wide_open_suspended
+        cls._wide_open_suspended = True
+        try:
+            yield
+        finally:
+            cls._wide_open_suspended = prev
+
+    @classmethod
+    def task1_side_wide_open(cls) -> Optional[Tuple[float, float]]:
+        """Task1 세운 팩 옆잡기 전용 넓은 열림 `(J6 열림 각, 손끝 간격 cm)`. 꺼져 있으면 None.
+
+        2026-12-11 사용자 지시: J6를 40°보다 더 벌리면 사선 세운 팩(수평 투영 약 6.0cm)도 수평(J5 90°)으로 잡힌다.
+        간격 값은 `grasp_tamp_overhaul.paper_pack.task1_side_wide_open.gap_cm`(사용자 확인 기반, 실측 미확인).
+        """
+        cfg = OverhaulConfig.section("paper_pack").get("task1_side_wide_open") or {}
+        if not cfg.get("enabled", False) or cls._wide_open_suspended:
+            return None
+        return float(cfg["open_deg"]), float(cfg["gap_cm"])
+
     @classmethod
     def side_first(cls, obj: DetectedObject) -> bool:
         """서 있는 팩이 반경 `side_first_min_radius_cm`(13cm) 이상이면 측면 파지를 1순위로 평가한다(P1)."""
@@ -491,6 +1006,7 @@ class PaperPackPolicy:
         open_gap_cm: float,
         profile: str,
         spec_cls: Type[Any],
+        rule: GraspRule | None = None,
     ) -> Optional[Any]:
         """서 있는 종이팩 측면 파지: `pad_z ~ 9.0cm`에서 방사 접근. J5는 중립 90°부터 짧은 변 정렬 쪽으로 회전 확장."""
         tx, ty = float(obj.x_cm), float(obj.y_cm)
@@ -506,7 +1022,16 @@ class PaperPackPolicy:
             return None
         j5_first, eff_w, jaw_tan = cands[0]
         pad_z = round(max(cls.standing_side_min_pad_z_cm, height - cls.standing_side_height_offset_cm), 2)
+        side_pad = (OverhaulConfig.section("paper_pack").get("task1_side_wide_open") or {}).get("pad_z_cm")
+        if side_pad is not None and cls.task1_side_wide_open() is not None:
+            # 2026-12-11 21:09 실기: 패드 9.0cm(꼭대기 아래 3cm) 옆잡기 빈손 → 사용자 지시로 더 아래를 잡는다
+            pad_z = round(min(height, float(side_pad)), 2)
         close_w = round(max(cls.lying_min_close_cm, min(eff_w - 0.3, cls.lying_max_close_cm)), 2)
+        if rule is not None:
+            pad_z = rule.pad_height.resolve(height_cm=height, width_cm=eff_w, geometry_cm=pad_z)
+            close_w = rule.close_width.resolve(height_cm=height, width_cm=eff_w, geometry_cm=close_w)
+            if not 0.0 < pad_z <= height:
+                return None
         ux, uy = tx / r, ty / r
         j5s = tuple(c[0] for c in cands)
         return spec_cls(
@@ -629,6 +1154,8 @@ class ChocopieCenterGraspPolicy:
 
     @staticmethod
     def is_chocopie(obj: DetectedObject) -> bool:
+        if kind := getattr(obj, "kind", ""):
+            return kind == "snack_bag"
         return str(getattr(obj, "known_object", "") or "") == "chocopie"
 
     @staticmethod
@@ -647,15 +1174,28 @@ class ChocopieCenterGraspPolicy:
         close_width_ratio: float,
         aligned_j5_fn: Callable[..., Tuple[Tuple[float, ...], int]],
         spec_cls: Type[Any],
+        rule: GraspRule | None = None,
     ) -> Optional[Any]:
-        cfg = OverhaulConfig.chocopie_low_grasp()
-        if not cls.is_chocopie(obj) or not cfg.get("enabled", False):
+        if not cls.is_chocopie(obj):
             return None
+        if rule is None:
+            cfg = OverhaulConfig.chocopie_low_grasp()
+            if not cfg.get("enabled", False):
+                return None
+        else:
+            if rule.low_pouch is None:
+                return None
+            cfg = rule.low_pouch.model_dump()
         target_tip = float(cfg.get("target_closed_tip_z_cm", 0.55))
         pad_off = float(cfg.get("pad_offset_cm", 1.1))
         j6_hi = float(get_arm_profile(profile)["limits"][5][1])
         close_j6 = min(float(cfg.get("max_close_j6_deg", j6_hi)), j6_hi)
         close_w = cls.max_close_width_cm(close_j6, close_width_ratio)
+        pad_z = round(target_tip + pad_off, 2)
+        if rule is not None:
+            narrow = min(obj.width_cm, obj.length_cm)
+            pad_z = rule.pad_height.resolve(height_cm=obj.height_cm, width_cm=narrow, geometry_cm=pad_z)
+            close_w = rule.close_width.resolve(height_cm=obj.height_cm, width_cm=narrow, geometry_cm=close_w)
         tx, ty = float(obj.x_cm), float(obj.y_cm)
         yaw = float(getattr(obj, "grasp_yaw_deg", 0.0))
         max_dev = float(cfg.get("max_j5_dev_deg", 15.0))
@@ -671,12 +1211,12 @@ class ChocopieCenterGraspPolicy:
         return spec_cls(
             grasp_primitive="center_enclose",
             target_xy_cm=(round(tx, 2), round(ty, 2)),
-            pad_z_cm=round(target_tip + pad_off, 2),
+            pad_z_cm=pad_z,
             close_width_cm=close_w,
             grasp_yaw_deg=round(_wrap_axis_180(yaw), 1),
             j5_candidates=tuple(j5s),
             recommended_j5_deg=j5s[0],
-            reason=(f"초코파이 중앙 저손끝 최대 닫힘 파지(목표 손끝 {target_tip:.2f}cm, 닫힘 J6 {close_j6:.0f}°, "
+            reason=(f"{'과자봉지' if rule is not None else '초코파이'} 중앙 저손끝 최대 닫힘 파지(목표 손끝 {target_tip:.2f}cm, 닫힘 J6 {close_j6:.0f}°, "
                     f"수직·중립 J5={j5s[0]:.0f}°±{max_dev:.0f}°)"),
             n_aligned_j5=len(j5s),
             strict_j5=True,

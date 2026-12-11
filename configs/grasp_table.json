@@ -1,0 +1,169 @@
+{
+  "_basis": "2026-12-11 종류·자세 파지표. 배열 순서가 기하 및 IK 실패 후의 우선순위다. cm·실각 J5 도. 별도 구간이 없는 행은 전 반경 같은 순서를 쓴다. geometry는 기존 기하 검사·설정의 계산값을 쓴다. 기존 바닥·관절·IK·충돌 규칙은 변경하지 않는다.",
+  "rows": [
+    {
+      "kind": "carton", "posture": "standing", "posture_aliases": ["upright"], "material": "paper",
+      "side_first_min_radius_cm": 13.0,
+      "candidates": [
+        {
+          "primitive": "center_enclose",
+          "pad_height": {"mode": "below_top", "value": 1.2},
+          "close_width": {"mode": "width_offset", "value": 0.5, "min_cm": 2.6, "max_cm": 4.4},
+          "j5": "strict",
+          "_basis": "PaperPackPolicy.build_standing_top_spec의 상단 물림 깊이·닫기 폭·단축 정렬을 사용한다. 고정 10.2cm 바닥값은 높이 12cm 보라 팩 전용이라 표에서는 제외했다. 손바닥 여유는 orchestrator.json materials.paper.standing_top_clear."
+        },
+        {
+          "primitive": "side_enclose",
+          "pad_height": {"mode": "below_top", "value": 3.0},
+          "close_width": {"mode": "width_offset", "value": -0.3, "min_cm": 2.6, "max_cm": 4.4},
+          "j5": "side_width",
+          "_basis": "PaperPackPolicy.build_standing_side_spec의 꼭대기−3.0cm와 유효폭−0.3cm. 기존 12cm 팩에서는 9.0cm 유지. 고정 8cm 하한은 짧은 팩 위로 뜰 수 있어 표에서는 제외했다. 중립→단축 회전 비율·FK 유효폭 여유와 반경 13cm 출처는 orchestrator.json grasp_tamp_overhaul.paper_pack."
+        }
+      ]
+    },
+    {
+      "kind": "carton", "posture": "lying", "material": "paper",
+      "candidates": [
+        {
+          "primitive": "center_enclose",
+          "pad_height": {"mode": "height_fraction", "value": 0.45, "min_cm": 1.2, "max_cm": 1.5},
+          "close_width": {"mode": "width_offset", "value": -0.3, "min_cm": 2.6, "max_cm": 4.4},
+          "j5": "carton_tight", "jitter_deg": [-4.0, 4.0], "jitter_gap_margin_cm": 0.15,
+          "_basis": "PaperPackPolicy.build_lying_spec. 단축 정렬·유효 폭을 지키는 ±4°만 허용한다. 실패 시 연질 종이·림 경로로 넘기지 않는다."
+        }
+      ]
+    },
+    {
+      "kind": "snack_bag", "posture": "flat_pouch", "posture_aliases": ["flat"], "material": "vinyl",
+      "candidates": [
+        {
+          "primitive": "center_enclose",
+          "pad_height": {"mode": "fixed", "value": 1.65},
+          "close_width": {"mode": "geometry"},
+          "j5": "neutral_then_cross",
+          "low_pouch": {
+            "target_closed_tip_z_cm": 0.55, "max_close_j6_deg": 165.0, "max_j5_dev_deg": 90.0,
+            "max_finger_dz_cm": 0.3, "max_closed_tip_z_cm": 1.2, "check_descent_droop": true
+          },
+          "_basis": "task_spec.json task1_known_objects.chocopie.center_low_grasp와 ChocopieCenterGraspPolicy. 1.65cm=목표 닫힌 손끝 0.55+패드 오프셋 1.1. 닫기 폭은 J6 한계에서 메시 내폭/close_width_ratio로 변환. 열림은 기존 계획기 설정, J5는 중립→단축 정렬·직교."
+        },
+        {
+          "primitive": "edge_pinch",
+          "pad_height": {"mode": "geometry", "max_cm": 1.2},
+          "close_width": {"mode": "fixed", "value": 1.4},
+          "j5": "exact",
+          "_basis": "orchestrator.json flat_pouch_edge_pinch. 기존 활성/재질/현 길이 한계·띠는 그대로 두고 패드·폭은 표에 명시했다. 이름만 있는 초코파이의 중앙 우선/모서리 미실행과 달리, 명시 종류 과자봉지만 중앙 실패 후 모서리를 계획한다. 실기 미확인."
+        }
+      ]
+    },
+    {
+      "kind": "cup", "posture": "standing", "posture_aliases": ["upright"], "material": "plastic",
+      "candidates": [
+        {
+          "primitive": "rim_pinch",
+          "pad_height": {"mode": "height_fraction", "value": 0.68, "min_cm": 2.5, "max_cm": 4.8},
+          "hint_pad_height": {"mode": "height_fraction", "value": 0.72, "min_cm": 2.2, "max_cm": 5.5},
+          "close_width": {"mode": "fixed", "value": 0.25}, "j5": "strict",
+          "_basis": "grasp_strategy._pick_upright_straight_rim_target의 직선 림과 높이, 기존 _pick_rim_pinch_target의 깊이 힌트 높이. allow_rim_pinch를 준 호출에서만 사용한다."
+        },
+        {
+          "primitive": "reposition",
+          "pad_height": {"mode": "height_fraction", "value": 0.45, "min_cm": 2.3, "max_cm": 3.2},
+          "close_width": {"mode": "fixed", "value": 1.0}, "j5": "auto_aligned",
+          "_basis": "그대로 집지 못할 때 기존 _reposition_spec. allow_reposition 필요."
+        }
+      ]
+    },
+    {
+      "kind": "cup", "posture": "lying", "material": "plastic",
+      "candidates": [
+        {
+          "primitive": "taper_body_enclose",
+          "pad_height": {"mode": "height_fraction", "value": 0.52, "min_cm": 2.6, "max_cm": 3.3},
+          "close_width": {"mode": "geometry"}, "j5": "strict",
+          "_basis": "grasp_strategy._pick_taper_body_target의 국소 몸통 폭(최소 2.2cm, 열림−0.35cm 이내)과 테이퍼 단면 정렬."
+        },
+        {
+          "primitive": "rim_pinch",
+          "pad_height": {"mode": "height_fraction", "value": 0.60, "min_cm": 2.6, "max_cm": 4.0},
+          "hint_pad_height": {"mode": "height_fraction", "value": 0.50, "min_cm": 2.2, "max_cm": 3.0},
+          "close_width": {"mode": "fixed", "value": 0.25}, "j5": "strict",
+          "_basis": "grasp_strategy._pick_verified_lying_rim_target 또는 기존 유효 깊이 힌트. 클래스만으로 입구 방향을 가정하지 않는다."
+        },
+        {
+          "primitive": "lying_bottom_enclose",
+          "pad_height": {"mode": "geometry"}, "close_width": {"mode": "geometry"}, "j5": "exact",
+          "_basis": "orchestrator.json materials.plastic.lying_bottom_enclose의 폭·진입·손바닥·적도 제약으로 패드 높이를 정하고 5.35cm 닫힘 간격을 기존 비율로 환산한다(추정 규칙)."
+        },
+        {
+          "primitive": "reposition",
+          "pad_height": {"mode": "height_fraction", "value": 0.45, "min_cm": 2.3, "max_cm": 3.2},
+          "close_width": {"mode": "fixed", "value": 1.0}, "j5": "auto_aligned",
+          "_basis": "입구 근거 없는 림은 시도하지 않는다. 기존 _reposition_spec, allow_reposition 필요."
+        }
+      ]
+    },
+    {
+      "kind": "cup", "posture": "inverted", "material": "plastic",
+      "candidates": [
+        {
+          "primitive": "inverted_body_enclose",
+          "pad_height": {"mode": "height_fraction", "value": 0.65, "min_cm": 3.4, "max_cm": 4.3},
+          "close_width": {"mode": "geometry"}, "j5": "auto_aligned",
+          "_basis": "grasp_strategy 뒤집힌 컵 분기. 노출 상단 폭 또는 플랜지 폭×0.79 근사, 최소 닫기 2.6cm, 열린 간격−0.35cm 이내. 등방성이면 중립 우선, 길쭉하면 단축 strict."
+        }
+      ]
+    },
+    {
+      "kind": "bottle", "posture": "standing", "posture_aliases": ["upright"], "material": "plastic",
+      "candidates": [
+        {
+          "primitive": "center_enclose",
+          "pad_height": {"mode": "height_fraction", "value": 0.42},
+          "close_width": {"mode": "width_offset", "value": 0.0}, "j5": "fixed_cylinder",
+          "_basis": "orchestrator.json materials.plastic의 높이 0.42배와 standing_top_clear, standing_cylinder_fixed_j5_deg(중립 90°). 기존 목 구간 닫기 폭 보정 및 윗면 충돌 검사 유지."
+        }
+      ]
+    },
+    {
+      "kind": "bottle", "posture": "lying", "material": "plastic",
+      "candidates": [
+        {
+          "primitive": "center_enclose",
+          "pad_height": {"mode": "height_fraction", "value": 0.42},
+          "close_width": {"mode": "width_offset", "value": 0.0}, "j5": "auto_aligned",
+          "_basis": "orchestrator.json materials.plastic과 일반 원기둥 파지. 닫기는 실측 단축, 길쭉한 물체 단축 strict. 폭이 안 맞아도 컵 림은 사용하지 않는다."
+        }
+      ]
+    },
+    {
+      "kind": "paper_ball", "posture": "mound", "material": "paper",
+      "candidates": [
+        {
+          "primitive": "center_enclose",
+          "pad_height": {"mode": "fixed", "value": 1.5},
+          "close_width": {"mode": "width_offset", "value": 0.0, "max_cm": 3.2}, "j5": "auto_aligned",
+          "small_paper": {"width_below_cm": 3.5, "height_below_cm": 2.5, "max_close_width_cm": 1.25},
+          "_basis": "orchestrator.json materials.paper 및 grasp_strategy 연질 종이. 등방성 중립 J5, 아니면 단축. 폭이 큰 연질 종이는 가능한 국소 현으로 집는다."
+        },
+        {
+          "primitive": "reposition",
+          "pad_height": {"mode": "height_fraction", "value": 0.45, "min_cm": 2.3, "max_cm": 3.2},
+          "close_width": {"mode": "fixed", "value": 1.0}, "j5": "auto_aligned",
+          "_basis": "기존 재배치 및 끌어오기 계약, allow_reposition 필요."
+        }
+      ]
+    },
+    {
+      "kind": "vinyl_bundle", "posture": "mound", "posture_aliases": ["flat", "flat_pouch"], "material": "vinyl",
+      "candidates": [
+        {
+          "primitive": "center_enclose",
+          "pad_height": {"mode": "fixed", "value": 1.5},
+          "close_width": {"mode": "fixed", "value": 1.4}, "j5": "auto_aligned",
+          "_basis": "orchestrator.json materials.vinyl의 저점 압축. 단축 우선 후 중립 등 기존 J5 폴백, 저점·허공 파지 검사 유지."
+        }
+      ]
+    }
+  ]
+}

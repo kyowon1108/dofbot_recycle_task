@@ -21,8 +21,8 @@ def _pj() -> VirtualNadirProjector:
 
 
 def _uv(pj, x_cm, y_cm):
-    u = 380.0 + 540.0 * (x_cm - float(pj.c_rob[0])) / float(pj.c_rob[2])
-    v = 330.0 - 540.0 * (y_cm - float(pj.c_rob[1])) / float(pj.c_rob[2])
+    # 투영식을 복제하지 않고 projector를 쓴다(2026-12-11 가상 직하방 창이 작업판 고정으로 바뀜, 보정과 무관).
+    u, v = pj.robot_xy_to_nadir_px(np.array([[x_cm, y_cm]], dtype=float))[0]
     return int(round(u)), int(round(v))
 
 

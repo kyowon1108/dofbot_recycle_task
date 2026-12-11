@@ -4,14 +4,21 @@
 그 자세를 라벨로 남긴다. 대시보드에서 로봇에 명령을 보내는 경로는 이 모듈뿐이다(나머지는 읽기 전용).
 
 엔드포인트(POST, JSON):
-  - /api/robot/torque      {"on": bool}          힘 빼기/넣기. 넣어도 이동 재개는 하지 않는다(resume_needed 로 알림)
-  - /api/robot/resume      {"confirm": "재개"}    힘을 넣은 뒤 정지 잠김 풀기(Pi /resume)
+  - /api/robot/torque      {"on": false, "confirm": "힘 빼기"} | {"on": true}
+                           힘 빼기/넣기. 넣어도 이동 재개는 하지 않는다(resume_needed 로 알림).
+                           옛 Pi 서버(/torque 없음)면 501 — /stop torque_off 로 대신 빼지 않는다(되돌릴 수 없어서).
+  - /api/robot/resume      {"confirm": "재개"}    Pi 상태에 따라 잠김만 풀거나 한계 밖 관절을 복귀시킨다.
   - /api/robot/pose_label  {"note": str, "target": str?}  관절·FK·집게 간격·탑뷰 1장·직전 비전 물체를 한 묶음으로 저장
+  - /api/robot/pick        {"x_cm": float, "y_cm": float, "label": str?}  그 점 가장 가까운 물체 1개만 실기로 집어 색종이에 옮김
+                           (scripts/run_real_round.py --target-xy 를 별도 프로세스로 띄움. 판 진행 중·이미 실행 중이면 거부)
+  - /api/robot/pick_stop   {}  대시보드가 띄운 pick 프로세스 그룹에 SIGINT(실행기가 정지·안전 복귀 처리)
 
 안전 규칙:
   - 실기 판 진행 중(live_run_state 활성 단계, 신선) 또는 로봇 서버 busy 면 힘·재개 요청을 409로 거부한다.
   - 기본으로 이 맥(127.0.0.1·::1)에서 온 요청만 받는다(configs/pose_label.json robot_control.allow_remote_clients).
-    다른 출처(Origin)의 브라우저 요청과 JSON 이 아닌 요청은 받지 않는다.
+    이때 Host·Origin 도 127.0.0.1/localhost/[::1]:<대시보드 포트> 만 받는다(DNS 재바인딩 차단, 12-10 검토 지적 5).
+    JSON 이 아닌 요청은 받지 않는다.
+  - Pi 응답이 ok 가 아니거나 torque_released 가 요청과 다르면 409 와 서버 사유를 그대로 돌려준다(12-10 검토 지적 2).
   - 관절 각도가 하나라도 None 이면 저장하지 않는다. 카메라(5558)는 GET 한 장만 읽는다(HEAD 금지).
 실행 환경: Mac Python 3.12.
 """
@@ -20,19 +27,27 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import signal
+import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.parse import urlparse
 
 from ..config import PACKAGE_ROOT, load_json_config
-from ..hw_client import RESUME_CONFIRM, HardwareClient, RobotHTTPError
+from ..hw_client import RESUME_CONFIRM, TORQUE_ON_STOP_REASON, HardwareClient, RobotHTTPError
 from ..kinematics import arm_points, pad_center_cm, servo_to_real, shoulder_load, tip_state
 from ..orch_settings import finger_gap_cm
 from .camera_proxy import fetch_frame_jpeg
 from .state_provider import fetch_robot_state
 
-ROBOT_POST_PATHS = ("/api/robot/torque", "/api/robot/resume", "/api/robot/pose_label")
+ROBOT_POST_PATHS = ("/api/robot/torque", "/api/robot/resume", "/api/robot/pose_label",
+                    "/api/robot/pick", "/api/robot/pick_stop")
+# 힘 빼기 확인 문구(대시보드 API 전용, app.js 확인 대화상자가 보낸다). Pi /torque {on:false} 는 확인 문구를 받지 않는다.
+TORQUE_OFF_CONFIRM = "힘 빼기"
 LABEL_SCHEMA = "dofbot_grasp_label_v1"
 _LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 Result = Tuple[int, Dict[str, Any]]
@@ -42,15 +57,32 @@ def load_pose_label_config() -> Dict[str, Any]:
     return load_json_config("pose_label.json")
 
 
-def request_block_reason(client_ip: str, headers: Mapping[str, str], cfg: Mapping[str, Any]) -> Optional[Tuple[int, str]]:
-    """요청 출처 검사. 막아야 하면 (HTTP 코드, 한국어 사유), 받으면 None."""
-    if not cfg["allow_remote_clients"] and client_ip not in _LOOPBACK:
-        return 403, (
-            f"이 맥(127.0.0.1)에서 연 대시보드에서만 로봇을 제어합니다(요청 주소 {client_ip}). "
-            "다른 기기에서 쓰려면 configs/pose_label.json robot_control.allow_remote_clients 를 true 로 바꾸고 대시보드를 다시 시작하세요."
-        )
+def local_hosts(server_port: int) -> Tuple[str, ...]:
+    """원격 허용이 꺼졌을 때 받는 Host 값(=브라우저 주소창의 호스트:포트)."""
+    return (f"127.0.0.1:{server_port}", f"localhost:{server_port}", f"[::1]:{server_port}")
+
+
+def request_block_reason(client_ip: str, headers: Mapping[str, str], cfg: Mapping[str, Any],
+                         server_port: int) -> Optional[Tuple[int, str]]:
+    """요청 출처 검사. 막아야 하면 (HTTP 코드, 한국어 사유), 받으면 None.
+    원격 허용이 꺼져 있으면 접속 주소뿐 아니라 Host·Origin 도 이 맥 주소로 제한한다. 루프백 접속이라도 Host 가
+    다른 이름이면 그 이름이 127.0.0.1 로 풀린 것(DNS 재바인딩)이라 거부한다."""
     origin = headers.get("Origin")
-    if origin and urlparse(origin).netloc != headers.get("Host", ""):
+    if not cfg["allow_remote_clients"]:
+        if client_ip not in _LOOPBACK:
+            return 403, (
+                f"이 맥(127.0.0.1)에서 연 대시보드에서만 로봇을 제어합니다(요청 주소 {client_ip}). "
+                "다른 기기에서 쓰려면 configs/pose_label.json robot_control.allow_remote_clients 를 true 로 바꾸고 대시보드를 다시 시작하세요."
+            )
+        allowed = local_hosts(server_port)
+        host = str(headers.get("Host") or "").strip().lower()
+        if host not in allowed:
+            return 403, f"Host 가 이 맥 주소가 아닌 로봇 제어 요청은 받지 않습니다(Host {host or '없음'}; 허용 {', '.join(allowed)})."
+        if origin:
+            parsed = urlparse(origin)
+            if parsed.scheme != "http" or parsed.netloc.lower() not in allowed:
+                return 403, f"다른 사이트에서 보낸 로봇 제어 요청은 받지 않습니다(Origin {origin})."
+    elif origin and urlparse(origin).netloc != headers.get("Host", ""):
         return 403, "다른 사이트에서 보낸 로봇 제어 요청은 받지 않습니다."
     ctype = str(headers.get("Content-Type") or "").split(";")[0].strip().lower()
     if ctype != "application/json":
@@ -105,26 +137,46 @@ def torque_action(robot_base_url: str, run_state: Optional[Mapping[str, Any]], b
     on = body.get("on")
     if type(on) is not bool:
         return 400, {"ok": False, "reason": "on 은 true/false 여야 합니다."}
+    if not on and body.get("confirm") != TORQUE_OFF_CONFIRM:
+        return 400, {"ok": False, "reason": f'힘 빼기는 confirm 에 "{TORQUE_OFF_CONFIRM}" 가 필요합니다(팔을 손으로 받친 뒤 확인).'}
     pre = _robot_precheck(robot_base_url, run_state, cfg)
     if pre:
         return pre
     status, result = _robot_call(lambda: _client(robot_base_url, cfg).set_torque(on))
     if status != 200:
         return status, result
+    want_released = not on
+    if result.get("ok") is not True or result.get("torque_released") is not want_released:
+        reason = str(result.get("reason") or result.get("status") or "사유 없음")
+        if result.get("ok") is True:
+            reason = (f"로봇 서버가 힘 {'넣기' if on else '빼기'}를 확인하지 않았습니다"
+                      f"(torque_released={result.get('torque_released')!r}, 서버 사유: {reason}).")
+        return 409, {"ok": False, "reason": reason, "robot": result}
     if on:
         drift = result.get("drift_max_deg")
-        drift_txt = f" 힘 넣은 뒤 1초 사이 최대 변화 {drift}°." if drift is not None else ""
-        message = f"힘을 넣었습니다. 팔은 정지 상태로 유지됩니다.{drift_txt} 이동을 다시 허용하려면 '이동 재개'를 누르세요."
+        drift_txt = (f" 넣은 뒤 {result.get('check_after_s')}초 확인: 최대 변화 {drift}°(기준 {result.get('drift_limit_deg')}°)."
+                     if drift is not None else "")
+        message = (f"힘을 넣었습니다.{drift_txt} 천천히 손을 떼며 팔이 처지는지 확인하세요. "
+                   "팔은 정지 상태로 유지되며, 이동을 다시 허용하려면 '이동 재개'를 누르세요.")
+        if result.get("recovery_needed") is True:
+            message = (f"한계 밖 자세에서 움직이지 않고 힘을 넣었습니다.{drift_txt} "
+                       "팔 주변을 비운 뒤 '이동 재개'를 누르면 한계 밖 관절이 천천히 움직입니다. "
+                       "경로 검사와 한계 안 도착 확인을 통과해야 일반 이동이 열립니다.")
     else:
         message = "힘을 뺐습니다. 손으로 팔을 받친 채 정답 자세를 잡고 '정답 자세 저장'을 누르세요."
+        held = result.get("hold_released")
+        if held:
+            message += f" 쥔 물체 감시를 해제했습니다(쥔 각도 {held.get('held_deg')}°)."
     out: Dict[str, Any] = {
         "ok": True,
-        "torque_released": not on,
+        "torque_released": result["torque_released"],
+        "torque_state": result.get("torque_state"),
         "resume_needed": on,
+        "recovery_needed": result.get("recovery_needed") is True,
         "message": message,
         "robot": result,
     }
-    for key in ("fallback", "warning", "drift_max_deg"):
+    for key in ("drift_max_deg", "hold_released"):
         if result.get(key) is not None:
             out[key] = result[key]
     return 200, out
@@ -137,16 +189,22 @@ def resume_action(robot_base_url: str, run_state: Optional[Mapping[str, Any]], b
     pre = _robot_precheck(robot_base_url, run_state, cfg)
     if pre:
         return pre
-    robot = fetch_robot_state(robot_base_url)
-    if not robot.get("resume_needed"):
-        return 409, {
-            "ok": False,
-            "reason": f"힘을 넣은 뒤에만 이동 재개를 합니다(지금 정지 사유: {robot.get('stop_reason') or '없음'}).",
-        }
-    status, result = _robot_call(lambda: _client(robot_base_url, cfg).resume_motion())
+    client = _client(robot_base_url, cfg)
+    status, raw = _robot_call(client.get_robot_state)
+    if status != 200:
+        return status, raw
+    stop_reason = raw.get("stop_reason")
+    if raw.get("torque_released") is not False or raw.get("torque_state") != "on" or stop_reason != TORQUE_ON_STOP_REASON:
+        return 409, {"ok": False, "reason": f"힘을 넣은 뒤에만 이동 재개를 합니다(지금 정지 사유: {stop_reason or '없음'})."}
+    recover = raw.get("recovery_needed") is True
+    status, result = _robot_call(client.recover_torque_pose if recover else client.resume_motion)
     if status != 200:
         return status, result
-    return 200, {"ok": True, "resume_needed": False, "message": "이동 재개를 허용했습니다(정지 잠김 해제).", "robot": result}
+    if result.get("ok") is not True:
+        return 409, {"ok": False, "reason": result.get("reason") or "로봇 서버가 재개를 확인하지 않았습니다.", "robot": result}
+    message = ("한계 안 복귀를 확인했습니다. 이제 일반 이동을 할 수 있습니다." if recover
+               else "이동 재개를 허용했습니다(정지 잠김 해제).")
+    return 200, {"ok": True, "resume_needed": False, "recovery_needed": False, "message": message, "robot": result}
 
 
 def pose_fk(servo_deg: Any) -> Dict[str, Any]:
@@ -293,6 +351,87 @@ def save_pose_label(
     }
 
 
+# 대시보드가 띄운 pick 프로세스(대시보드 프로세스당 하나). 값: {"proc", "pid", "log", "label", "xy"}
+_PICK: Dict[str, Any] = {}
+_PICK_LOCK = threading.Lock()
+
+
+def _pick_alive() -> bool:
+    proc = _PICK.get("proc")
+    return proc is not None and proc.poll() is None
+
+
+def pick_action(run_state: Optional[Mapping[str, Any]], body: Mapping[str, Any], cfg: Mapping[str, Any]) -> Result:
+    """눌린 물체 하나만 집는 실행기 프로세스를 띄운다. 로봇 서버에는 직접 요청하지 않는다(실행기가 한다)."""
+    pcfg = cfg["pick_control"]
+    x, y, label = body.get("x_cm"), body.get("y_cm"), body.get("label")
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in (x, y)):
+        return 400, {"ok": False, "reason": "x_cm, y_cm 는 유한한 숫자여야 합니다."}
+    if label is not None and not isinstance(label, str):
+        return 400, {"ok": False, "reason": "label 은 문자열이어야 합니다."}
+    arc = load_json_config("task_spec.json")["workspace_arc"]
+    cx, cy = (float(v) for v in arc["center_cm"])
+    limit = float(arc["radius_cm"]) + float(pcfg["workspace_margin_cm"])
+    dist = math.hypot(float(x) - cx, float(y) - cy)
+    if dist > limit:
+        return 400, {"ok": False, "reason": (
+            f"({x}, {y})cm 는 작업 범위 밖입니다(중심 ({cx}, {cy}) 에서 {dist:.1f}cm > {limit:.1f}cm = 반경 {arc['radius_cm']} + 여유 {pcfg['workspace_margin_cm']})."
+        )}
+    with _PICK_LOCK:
+        if _pick_alive():
+            return 409, {"ok": False, "reason": f"이미 집기를 실행 중입니다(pid {_PICK['pid']}, 로그 {_PICK['log']}). 끝나거나 '집기 정지' 뒤에 다시 누르세요.",
+                         "pid": _PICK["pid"], "log": _PICK["log"]}
+        block = round_block_reason(run_state, cfg["robot_control"])
+        if block:
+            return 409, {"ok": False, "reason": block}
+        py = str(sys.executable)
+        cmd = [py, "-u", str(PACKAGE_ROOT / pcfg["script"]), "--approved", "--n-objects", str(int(pcfg["n_objects"])),
+               "--target-xy", f"{float(x)},{float(y)}"]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(PACKAGE_ROOT / "src")
+        for key, val in pcfg["env"].items():
+            env[key] = str(PACKAGE_ROOT / val) if key == "HF_HOME" else str(val)
+        log_dir = PACKAGE_ROOT / pcfg["log_dir"]
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / (time.strftime(pcfg["log_time_format"], time.localtime()) + ".log")
+        try:
+            with open(log_path, "ab") as log_fh:
+                proc = subprocess.Popen(cmd, cwd=str(PACKAGE_ROOT), env=env, stdout=log_fh, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            return 500, {"ok": False, "reason": f"집기 프로세스를 시작하지 못했습니다: {type(exc).__name__}: {exc}"}
+        try:
+            shown_log = str(log_path.relative_to(PACKAGE_ROOT))
+        except ValueError:
+            shown_log = str(log_path)
+        _PICK.update(proc=proc, pid=proc.pid, log=shown_log, label=label, xy=[float(x), float(y)])
+    name = label or f"({float(x):.1f}, {float(y):.1f})"
+    return 200, {"ok": True, "pid": proc.pid, "log": shown_log, "command": cmd,
+                 "message": f"{name} 집기를 시작했습니다(pid {proc.pid}). 로그: {shown_log}"}
+
+
+def pick_stop_action(cfg: Mapping[str, Any]) -> Result:
+    """대시보드가 띄운 pick 프로세스 그룹에 SIGINT. 실행기가 정지·안전 복귀를 처리한다."""
+    with _PICK_LOCK:
+        if not _pick_alive():
+            return 409, {"ok": False, "reason": "대시보드가 띄운 실행 중인 집기가 없습니다."}
+        pid = int(_PICK["pid"])
+        sig = getattr(signal, str(cfg["pick_control"]["stop_signal"]))
+        try:
+            os.killpg(os.getpgid(pid), sig)
+        except ProcessLookupError:
+            return 409, {"ok": False, "reason": "집기 프로세스가 이미 끝났습니다."}
+        except OSError as exc:
+            return 500, {"ok": False, "reason": f"정지 신호를 보내지 못했습니다: {type(exc).__name__}: {exc}"}
+    return 200, {"ok": True, "pid": pid, "message": f"집기 정지 신호({cfg['pick_control']['stop_signal']})를 보냈습니다. 실행기가 정지·안전 복귀를 처리합니다."}
+
+
+def pick_status() -> Dict[str, Any]:
+    """화면용 pick 실행 상태(읽기 전용)."""
+    alive = _pick_alive()
+    return {"running": alive, "pid": _PICK.get("pid") if alive else None, "log": _PICK.get("log"), "label": _PICK.get("label")}
+
+
 def dispatch(
     path: str,
     body: Mapping[str, Any],
@@ -319,4 +458,8 @@ def dispatch(
             root=label_root,
             cfg=cfg,
         )
+    if path == "/api/robot/pick":
+        return pick_action(run_state, body, cfg)
+    if path == "/api/robot/pick_stop":
+        return pick_stop_action(cfg)
     return 404, {"ok": False, "reason": f"없는 경로입니다: {path}"}

@@ -20,6 +20,11 @@ from dofbot_hybrid.config import FALLBACK_YOLO_WEIGHTS, PACKAGE_ROOT
 from dofbot_hybrid.live_detector import CupObservation, LiveRibbonDetector
 from dofbot_hybrid.vision_bridge import DetectedObject
 
+from _ribbon_pose_pin import old_nadir_pose
+
+# 고정 사진(2026-12-08 15:16)은 옛 직하방 보정 시절 사진이라 그 보정으로 푼다(2026-12-10 23:54 비스듬 재보정 이전).
+OLD_POSE = old_nadir_pose()
+
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "topview_20261208_1516.jpg"
 NAMES = {0: "paper", 1: "vinyl", 2: "plastic", 3: "other"}
 
@@ -51,6 +56,7 @@ class TestSceneFixture1516(unittest.TestCase):
         # 색종이 필터(R1·R2)가 실제로 걸러내는지 보는 고정 회귀라, 빈 색종이를 원시 검출하던 v10 가중치로 고정한다.
         # 기본 가중치(v12)는 원시 단계에서 이미 빈 색종이를 잡지 않으므로 아래 TestSceneFixture1516DefaultWeights에서 따로 본다.
         cls.det = LiveRibbonDetector(model_path=PACKAGE_ROOT / FALLBACK_YOLO_WEIGHTS)
+        cls.det.reload_pose(OLD_POSE)
         cls.batch = cls.det.detect_frame(cls.img, occupied_sheets=set(), use_state_judge=False)
 
     def test_five_real_objects_and_no_empty_sheet_hits(self):
@@ -95,6 +101,7 @@ class TestSceneFixture1516DefaultWeights(unittest.TestCase):
     def test_default_weights_keep_five_objects_and_no_empty_sheet_hits(self):
         img = cv2.imread(str(FIXTURE))
         det = LiveRibbonDetector()
+        det.reload_pose(OLD_POSE)
         objs = det.detect_frame(img, occupied_sheets=set(), use_state_judge=False).objects
         self.assertEqual(len(objs), 5, [(o.material, o.x_cm, o.y_cm) for o in objs])
         for mat in ("vinyl", "plastic"):
@@ -235,6 +242,9 @@ class TestPostureHistory(unittest.TestCase):
 
     def test_detect_frame_holds_single_frame_flip(self):
         det = LiveRibbonDetector()
+        # 이력 기제만 보는 모의 장면이라 직하방 시점에 고정한다. 비스듬 보정(2026-12-10)에서는 같은 윗면 사각형만으로
+        # 누운 야쿠르트형도 standing 8.4cm로 풀려 기제와 무관하게 순서가 바뀐다(experiments/20261210_claude_view_audit 6절).
+        det.reload_pose(OLD_POSE)
         frame = np.full((972, 1296, 3), 128, dtype=np.uint8)
         cx, cy = -6.0, 18.0
         lying_px = _rect_px(det, cx - 2.2, cx + 2.2, cy - 4.6, cy + 4.6, z=2.25)  # 누운 야쿠르트형(폭 4.4, 길이 9.2)

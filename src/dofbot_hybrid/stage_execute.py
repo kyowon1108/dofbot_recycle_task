@@ -127,6 +127,9 @@ class PickResult:
     regrasps: int = 0  # 빈손 닫힘 뒤 실행한 제자리 재파지 수
 
 
+RELEASE_WIGGLE_DEG = 35.0  # 놓기 뒤 컵 걸림 시 손목(J5) 흔들기 폭(°). 실측 전 추정값
+
+
 class PickAbort(RuntimeError):
     """물체 1개 실행 중단 신호. fatal=True면 판 중단(라), 아니면 그 물체만 포기."""
 
@@ -493,6 +496,8 @@ class PickExecutor:
     pre_insert_check_fn: Optional[Callable[[PickPlan, Tuple[Optional[bytes], Optional[bytes]]], Tuple[bool, str]]]
     test_lift_check_fn: Optional[Callable[[PickPlan, float, Tuple[Optional[bytes], Optional[bytes]]], Tuple[bool, str]]]
     carry_check_fn: Optional[Callable[[PickPlan, Tuple[float, ...], float], Tuple[bool, str]]]
+    # 놓기 뒤 컵 걸림 확인(누운 컵 림 파지 전용): (계획, 현재 자세) → (놓였음, 사유). None이면 확인 안 함.
+    release_check_fn: Optional[Callable[[PickPlan, Tuple[float, ...]], Tuple[bool, str]]] = None
     sleep: Callable[[float], None]
     clock: Callable[[], float]
     stop_event: threading.Event
@@ -999,5 +1004,31 @@ class PickExecutor:
         run.gripper(drop_open, drop_open.servo_deg, tol=COARSE_MOVE_TOL_DEG)  # 집게 열기
 
     def _fast_retreat(self, run: _StepRunner, retreat_steps: Sequence[MoveStep]) -> None:
-        """후퇴 → 대기(/stream 동일 phase 연쇄, 거부되면 한 점씩)."""
-        run.chain([(s, s.servo_deg, COARSE_MOVE_TOL_DEG) for s in retreat_steps])
+        """후퇴 → 대기(/stream 동일 phase 연쇄, 거부되면 한 점씩).
+
+        누운 컵 림 파지('컵 빼기' 단계가 있음)는 빼기·수직 후퇴 뒤 대기 자세 전에 컵이 집게에 걸렸는지 본다.
+        걸렸으면 손목을 좌우로 한 번 흔들고 다시 본다. 그래도 걸렸으면 대기 자세로 가지 않고 판을 멈춘다
+        (2026-12-11 실기: 걸린 컵을 단 채 대기 자세로 가 카메라를 가렸다)."""
+        steps = list(retreat_steps)
+        unhook = bool(steps) and steps[0].label.startswith("컵 빼기")
+        check = self.release_check_fn
+        if not (unhook and check is not None and len(steps) >= 3):
+            run.chain([(s, s.servo_deg, COARSE_MOVE_TOL_DEG) for s in steps])
+            return
+        run.chain([(s, s.servo_deg, COARSE_MOVE_TOL_DEG) for s in steps[:-1]])
+        up = tuple(float(v) for v in steps[-2].servo_deg)
+        ok, why = _guarded_check(lambda: check(run.plan, up), "컵 걸림 확인 콜백 예외(계속 진행): %s", "release_err")
+        if not ok:
+            run.res.warnings.append(f"놓기 뒤 컵 걸림 의심({why}) → 손목 흔들기")
+            amp = float(RELEASE_WIGGLE_DEG)
+            lo, hi = run._limits[4]
+            j5 = float(up[4])
+            a = up[:4] + (min(hi, j5 + amp),) + up[5:]
+            b = up[:4] + (max(lo, j5 - amp),) + up[5:]
+            wig = MoveStep("retreat", "컵 빼기(손목 흔들기)", a)
+            run.chain([(wig, a, COARSE_MOVE_TOL_DEG), (wig, b, COARSE_MOVE_TOL_DEG), (wig, up, COARSE_MOVE_TOL_DEG)])
+            ok, why = _guarded_check(lambda: check(run.plan, up), "컵 걸림 확인 콜백 예외(계속 진행): %s", "release_err")
+            if not ok:
+                run.res.failure_mode = "cup_hung"
+                raise PickAbort(f"놓기 뒤 컵이 집게에 걸림({why}) → 카메라 가림 방지로 대기 자세 복귀 중단", fatal=True)
+        run.chain([(steps[-1], steps[-1].servo_deg, COARSE_MOVE_TOL_DEG)])

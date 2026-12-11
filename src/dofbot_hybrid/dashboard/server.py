@@ -52,16 +52,19 @@ from ..orchestrator import (
     select_candidates as _select_candidates,
 )
 from ..perception import DetectorFactory, SceneDetector
+from ..perception.arm_masker import OcclusionMap, RobotArmMasker
 from ..perception.camera_checkpoint import DetectorDriftSession
 from ..perception.ghost_filter import RunStateTrustPolicy
+from ..perception.nadir_geometry import VirtualNadirProjector
 from ..perception.tuning import dataclass_from_mapping, section as _tuning_section
 from ..siglip2_judge import build_siglip2_material_judge
 from ..vision_bridge import DetectedObject
 from .camera_proxy import ALLOWED_CAMERAS, fetch_frame_jpeg, stream_mjpeg
 from .active_plan import ActivePlanOverlay
 from .ik_worker import BackgroundIKWorker
-from .robot_control import ROBOT_POST_PATHS, dispatch as robot_dispatch, load_pose_label_config, request_block_reason
-from .state_provider import collect_dashboard_status, fetch_robot_state, read_experiment_markdown
+from .display_stabilizer import DisplayStabilizer
+from .robot_control import ROBOT_POST_PATHS, dispatch as robot_dispatch, pick_status, load_pose_label_config, request_block_reason
+from .state_provider import collect_dashboard_status, fetch_robot_state, joint_sample_matches_frame, read_experiment_markdown
 from .twin_model import BODY_DIR, GRIPPER_DIR, build_scene_config, compute_ik_preview, compute_robot_geometry
 from .vision_projector import DashboardVisionProjector
 
@@ -260,21 +263,65 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _arm_state_for_vision(srv: DashboardHTTPServer) -> Dict[str, Any]:
-        """비전 추론용 로봇 상태(관절각·busy). 오프라인이면 관절각 None(시각 보조 팔 마스크만 사용)."""
+        """비전 추론용 실측 관절각과 손 교시 여부를 읽는다."""
+        requested_at = time.monotonic()
         try:
             robot = fetch_robot_state(srv.robot_base_url)
         except Exception as exc:  # 상태 조회 실패가 비전 추론을 막으면 안 된다.
-            return {"online": False, "arm_joints_deg": None, "arm_busy": False, "error": str(exc)}
+            return {"online": False, "arm_joints_deg": None, "arm_busy": False,
+                    "hand_teaching": False, "error": str(exc),
+                    "requested_at": requested_at, "arm_mask_reason": "joint_state_unavailable"}
         actual = robot.get("actual_deg")
+        teaching = robot.get("hand_teaching", robot.get("torque_released") is True or robot.get("torque_state") == "off")
         joints: Optional[List[float]] = None
-        if (
-            robot.get("online")
-            and isinstance(actual, list)
+        if teaching:
+            reason = "hand_teaching"
+        elif not robot.get("online"):
+            reason = "joint_state_unavailable"
+        elif robot.get("dry_run"):
+            reason = "joint_state_simulated"
+        elif (
+            isinstance(actual, list)
             and len(actual) >= 6
-            and all(v is not None for v in actual[:6])
+            and all(type(v) in (int, float) and math.isfinite(v) for v in actual[:6])
         ):
             joints = [float(v) for v in actual[:6]]
-        return {"online": bool(robot.get("online")), "arm_joints_deg": joints, "arm_busy": bool(robot.get("busy", False))}
+            reason = "fk_ready"
+        else:
+            reason = "joint_sample_missing_or_expired"
+        return {"online": bool(robot.get("online")), "arm_joints_deg": joints,
+                "arm_busy": bool(robot.get("busy", False)),
+                "hand_teaching": teaching, "requested_at": requested_at, "arm_mask_reason": reason}
+
+    @staticmethod
+    def _apply_occlusion_map(
+        srv: DashboardHTTPServer, objects: List[Dict[str, Any]], arm_state: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """비전 잠금 안에서만 마지막 비가림 프레임의 표시 지도를 갱신한다."""
+        occlusion_map = getattr(srv, "_occlusion_map", None)
+        joints = arm_state["arm_joints_deg"]
+        if arm_state["hand_teaching"] or joints is None:
+            if occlusion_map is not None:
+                occlusion_map.clear()
+            return [dict(o, map_frozen=False, map_frozen_reason=None) for o in objects]
+        detector = srv._detector
+        drift = getattr(srv, "_camera_drift", None)
+        key = (detector, drift)
+        if getattr(srv, "_occlusion_source", None) != key:
+            get_projector = getattr(detector, "drift_projector", None)
+            projector = drift.checkpoint.projector if drift is not None else get_projector() if callable(get_projector) else None
+            srv._occlusion_source = key
+            srv._occlusion_masker = RobotArmMasker(projector) if isinstance(projector, VirtualNadirProjector) else None
+            srv._occlusion_map = occlusion_map = OcclusionMap()
+            srv._occlusion_snapshot = None
+        masker = getattr(srv, "_occlusion_masker", None)
+        if masker is None or occlusion_map is None:
+            return [dict(o, map_frozen=False, map_frozen_reason=None) for o in objects]
+        with masker.projector.using_snapshot() as state:
+            if srv._occlusion_snapshot is not state:
+                occlusion_map.clear()
+                srv._occlusion_snapshot = state
+            return occlusion_map.update(objects, masker.projector, masker.fk_silhouette(joints))
 
     def _vision_payload(self, srv: DashboardHTTPServer, *, force: bool = False) -> Dict[str, Any]:
         run_state = self._read_live_run_state()
@@ -386,8 +433,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     occ_trusted, occ_reason = policy.trust_reason(run_state)
                     occ_sheets = policy.occupied_sheets(run_state) if occ_trusted else None
                     frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
+                    if arm_state["arm_joints_deg"] is not None and not joint_sample_matches_frame(
+                        arm_state["requested_at"], time.monotonic(),
+                    ):
+                        arm_state.update(arm_joints_deg=None, arm_mask_reason="joint_frame_window_expired")
                     drift_status = getattr(srv, "_drift_last_status", None)
                     drift = getattr(srv, "_camera_drift", None)
+                    if (drift is not None and drift.detector is not srv._detector):
+                        drift = srv._camera_drift = None
+                        drift_status = None
                     if (drift is None and callable(getattr(srv._detector, "drift_projector", None))
                             and load_json_config("camera_drift.json")["mode"] != "off"):
                         # HTTP 요청은 팔 소유권이 없으므로 검증 후보만 계산하고 파일은 라운드 소유자만 교체한다.
@@ -401,7 +455,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 state = self._arm_state_for_vision(srv)
                                 return state["arm_joints_deg"], state["arm_busy"] or not state["online"]
 
-                            observe_flag = not occ_trusted and arm_state["online"] and not arm_state["arm_busy"]
+                            observe_flag = (not occ_trusted and arm_state["online"] and not arm_state["arm_busy"]
+                                            and not arm_state["hand_teaching"])
                             drift_res = drift.run(_read_drift_arm, observe=observe_flag, first_frame=frame)
                             drift_status = asdict(drift_res)
                             try:
@@ -681,6 +736,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 "known_object": known_obj,
                                 "known_object_ko": KNOWN_OBJECT_KO.get(known_obj, ""),
                                 "posture": eff_posture,
+                                "object_yaw_deg": obj.grasp_yaw_deg,
                                 "grasp_yaw_deg": eff_yaw_deg,
                                 "grasp_primitive": grasp_primitive,
                                 "grasp_xy_cm": [round(float(gx), 2), round(float(gy), 2)],
@@ -699,6 +755,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 "source": obj.source,
                                 "box_px": box_list,
                                 "mask_px": poly_px,
+                                "arm_mask_subtracted": obj.track_id in getattr(batch, "arm_occluded_ids", ()),
                                 "footprint_cm": footprint_cm,
                                 "grasp_axis_px": grasp_axis_px,
                                 "center_px": center_px,
@@ -719,12 +776,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             }
                         )
 
+                    objects_out = self._apply_occlusion_map(srv, objects_out, arm_state)
+                    # 화면 표시 전용 흔들림 억제(2026-12-11 사용자 지적). 로봇 계획 값은 그대로.
+                    if getattr(srv, "_display_stabilizer", None) is None:
+                        srv._display_stabilizer = DisplayStabilizer()
+                    objects_out = srv._display_stabilizer.apply(objects_out)
+                    frozen_count = sum(o["map_frozen"] for o in objects_out)
                     ordered_ids = {o.track_id: idx for idx, o in enumerate(ordered_objs)}
 
                     candidates = [
                         o
                         for o in objects_out
-                        if (o["track_id"] in ordered_ids) and (not o["on_target_sheet"]) and o["material"] in ("paper", "vinyl", "plastic")
+                        if (not o["map_frozen"]) and (o["track_id"] in ordered_ids)
+                        and (not o["on_target_sheet"]) and o["material"] in ("paper", "vinyl", "plastic")
                     ]
                     decision: Optional[Dict[str, Any]] = None
                     if candidates:
@@ -767,7 +831,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "next_track_id": None,
                             "material": None,
                             "ik_ok": False,
-                            "reason": "분류 대상(paper/vinyl/plastic) 미분류 물체가 없거나 모두 해당 색종이 위에 있습니다.",
+                            "reason": ("팔에 가린 물체는 다음 집기 후보에서 제외했습니다." if frozen_count else
+                                       "분류 대상(paper/vinyl/plastic) 미분류 물체가 없거나 모두 해당 색종이 위에 있습니다."),
                         }
                     else:
                         decision = {
@@ -777,6 +842,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             "reason": "작업판 위에서 검출된 물체가 없습니다.",
                         }
 
+                    mask_capable = getattr(srv._detector, "supports_arm_mask", False)
+                    backend = getattr(srv._detector, "name", "yolo")
+                    mask_reason = arm_state["arm_mask_reason"]
+                    if not mask_capable:
+                        mask_mode, mask_reason = "off", "backend_unsupported"
+                    elif backend == "yolo":
+                        if mask_reason == "fk_ready":
+                            mask_reason = getattr(batch, "arm_mask_reason", None) or mask_reason
+                        mask_mode = "fk" if mask_reason == "fk_ready" else "off"
+                    else:
+                        mask_mode = "fk+visual" if arm_state["arm_joints_deg"] is not None else "visual"
+
                     payload: Dict[str, Any] = {
                         "ok": True,
                         "live": True,
@@ -784,7 +861,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "updated_at": time.strftime("%H:%M:%S"),
                         "count": len(objects_out),
                         "vision_mode": vision_mode,
-                        "proposal_backend": getattr(srv._detector, "name", "yolo"),
+                        "proposal_backend": backend,
                         "clip_model": clip_model,
                         "detect_ms": detect_ms,
                         "clip_ms": round(clip_total_ms, 1),
@@ -799,12 +876,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "decision": decision,
                         "run_state": run_state,
                         "arm_busy": bool(arm_state["arm_busy"]),
+                        "hand_teaching": arm_state["hand_teaching"],
+                        "map_frozen": bool(frozen_count),
+                        "map_frozen_count": frozen_count,
                         "camera_drift": drift_status,
-                        "arm_mask_mode": (
-                            ("fk+visual" if arm_state["arm_joints_deg"] is not None else "visual")
-                            if getattr(srv._detector, "supports_arm_mask", False)
-                            else "off"
-                        ),
+                        "arm_mask_mode": mask_mode,
+                        "arm_mask_reason": mask_reason,
                         "occupied_sheets_used": sorted(occ_sheets) if occ_sheets else [],
                         "occupied_sheets_trust": occ_reason,
                     }
@@ -935,6 +1012,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 robot_base_url=srv.robot_base_url,
                 port=srv.listen_port,
             )
+            payload["pick"] = pick_status()  # '이 물체 집기' 실행 여부(화면 버튼 비활성화·정지 버튼용)
             self._send_json(payload)
             return
         if path.startswith("/api/experiment/"):
@@ -986,7 +1064,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _robot_post(self, srv: DashboardHTTPServer, path: str) -> None:
         """손 교시 제어 POST(힘 빼기/넣기·이동 재개·정답 자세 저장). 규칙은 robot_control 모듈 docstring."""
-        blocked = request_block_reason(self.client_address[0], self.headers, load_pose_label_config()["robot_control"])
+        blocked = request_block_reason(
+            self.client_address[0], self.headers, load_pose_label_config()["robot_control"], int(srv.server_address[1])
+        )
         if blocked:
             self.close_connection = True  # 본문을 읽지 않고 끝내므로 연결을 재사용하지 않는다
             self._send_json({"ok": False, "reason": blocked[1]}, status=blocked[0])
@@ -1018,6 +1098,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             vision_age_s=(time.monotonic() - srv._vision_ts) if cache is not None else None,
             label_root=srv.pose_label_root,
         )
+        if path == "/api/robot/torque":
+            with srv._vision_lock:
+                srv._vision_cache = None
+                if (occlusion_map := getattr(srv, "_occlusion_map", None)) is not None:
+                    occlusion_map.clear()
         self._send_json(payload, status=status)
 
     def do_POST(self) -> None:  # noqa: N802

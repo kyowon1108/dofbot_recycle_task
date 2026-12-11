@@ -164,7 +164,8 @@ class TestRepositionRound(OrchestratorTestBase):
 
         orch.execute = wrapped_exec  # type: ignore[method-assign]
         res = orch.run_round(max_picks=3)
-        self.assertEqual([p.plan.strategy_primitive for p in res.picks], ["reposition", "taper_body_enclose"])
+        # 2026-12-11 사용자 규칙(lying_cup_orientation): 재배치 뒤 입구가 팔 쪽이면 림 잡기부터 시도한다.
+        self.assertEqual([p.plan.strategy_primitive for p in res.picks], ["reposition", "rim_pinch"])
         self.assertEqual(res.n_success, 1)
 
         # 개선되지 않으면 같은 방향 반복 밀기 금지 (딱 1회만 실행 후 종료)

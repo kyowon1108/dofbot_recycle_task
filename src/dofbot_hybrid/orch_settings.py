@@ -100,9 +100,12 @@ class OrchestratorSettings:
     j2_gravity_droop_deg: float = J2_GRAVITY_DROOP_DEG  # 열린 집기 자세 J2 처짐(닫기 경로 검사 시작점)
     gravity_droop_j234_deg: Tuple[float, float, float] = (-0.94, -0.64, -0.66)  # 고부하(load>=gravity_droop_j234_min_load) J2~J4 복합 처짐 벡터(deg)
     gravity_droop_j234_min_load: float = 64.0  # J3·J4 복합 처짐을 적용할 최소 어깨 부하(실측 load_65 기준)
+    task1_drop_above_cm: Optional[float] = None
     profile_fallbacks: Tuple[str, ...] = ()  # 기본 프로필 계획이 IK 해 없음 계열로 실패했을 때 순서대로 다시 계획할 프로필
     profile_fallback_on_reasons: Tuple[str, ...] = ()  # 폴백을 허용하는 실패 사유 문구(부분 일치)
     profile_fallback_server_check_profile: Optional[str] = None  # 폴백 계획의 실행 구간을 다시 검사할 서버 등가 프로필(None = 안 함)
+    lying_body_enclose_min_tilt: Mapping[str, Any] = field(default_factory=dict)  # 누운 컵 몸통 감싸기 최소 기울기 우선 탐색
+    lying_body_enclose_pad_raise_cm: Tuple[float, ...] = ()  # 누운 컵 몸통 감싸기가 접근 검사에 걸릴 때 패드를 올려 다시 볼 값(cm)
     regrasp_max_attempts: int = 0  # 빈손 닫힘 뒤 제자리 재파지 횟수(물체당)
     regrasp_variants: Tuple[Mapping[str, Any], ...] = ()  # 재파지 변형(순서대로 계획을 시도, 처음 통과한 것 1개)
     regrasp_object_time_budget_s: Optional[float] = None  # 물체당 시간 예산: 경과+추정이 넘으면 재파지 생략(None = 안 봄)
@@ -190,6 +193,8 @@ def load_orchestrator_settings(profile: str = "conservative", n_objects: Optiona
             float(v) for v in orch.get("gravity_droop_j234_deg", (orch["j2_gravity_droop_deg"], -0.64, -0.66))
         ),  # type: ignore[arg-type]
         gravity_droop_j234_min_load=float(orch.get("gravity_droop_j234_min_load", 64.0)),
+        lying_body_enclose_min_tilt=dict(orch.get("lying_body_enclose_min_tilt") or {}),
+        lying_body_enclose_pad_raise_cm=tuple(float(v) for v in orch.get("lying_body_enclose_pad_raise_cm") or ()),
         profile_fallbacks=tuple(str(p) for p in orch.get("profile_fallbacks") or ()),
         profile_fallback_on_reasons=tuple(str(r) for r in orch.get("profile_fallback_on_reasons") or ()),
         profile_fallback_server_check_profile=(

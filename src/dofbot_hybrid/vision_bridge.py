@@ -50,6 +50,7 @@ class DetectedObject:
     posture: str = "unknown"  # "standing" | "lying" | "inverted" | "mound" | "flat" | "flat_pouch"(넓은 납작 봉지) | "unknown"
     grasp_yaw_deg: float = 0.0
     known_object: str = ""  # Task1 규격으로 확인한 신규 물체 이름(configs/task_spec.json task1_known_objects), 없으면 ""
+    kind: str = ""  # 종류+자세 모델의 물체 종류. 빈 값은 기존 재질·이름 기반 동작을 유지한다.
 
 
 class SmolVLM2Classifier(LocalVLMClassifier):
@@ -222,6 +223,8 @@ class VisionBridge:
                     source=str(data.get("source", "yolo_v10")),
                     posture=str(obj.get("posture", "unknown")),
                     grasp_yaw_deg=float(obj.get("grasp_yaw_deg", 0.0)),
+                    known_object=str(obj.get("known_object") or ""),
+                    kind=str(obj.get("kind") or ""),
                 )
             )
         return out

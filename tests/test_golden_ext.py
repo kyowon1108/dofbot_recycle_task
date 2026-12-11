@@ -10,7 +10,7 @@ from scripts import golden_ext, golden_snapshot
 
 
 def test_extended_hardware_decisions_match_the_pre_refactor_golden() -> None:
-    assert (diff := golden_snapshot.compare(golden_ext.BASELINE, golden_ext.snapshot())) is None, diff
+    assert (diff := golden_snapshot.compare(golden_ext.BASELINE, golden_snapshot.legacy_shape(golden_ext.snapshot()))) is None, diff
 
 
 @pytest.mark.parametrize(("case", "success", "failure", "regrasps", "rereads"), [

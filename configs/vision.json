@@ -1,6 +1,37 @@
 {
-  "yolo_weights": "models/yolo/seg26m_v12_task1_best.pt",
-  "_yolo_weights_basis": "2026-12-10 Task1 신규 2종(보라 종이팩=paper, 초코파이=vinyl) 보강 v12(v11에서 T4 20epoch 미세조정, freeze 10, 탑뷰 52장 x4 + 오려붙이기 240장). 신규 미학습 8장(experiments/20261210_yolo_new_objects/eval_cmp_v10_v11_v12.json, 라벨 오류 3건 육안 확인 후): 종이팩 8/8 평균 0.96·최저 0.94, 초코파이 8/8(v10은 0/8 재질 오답), 기존 3종 전부 정답. 검증 27장 seg mAP50-95 v10 0.774 / v11 0.904 / v12 0.911. 롤백: models/yolo/seg26m_v10_best.pt",
+  "dashboard_display_hold": {
+    "enabled": true,
+    "hold_xy_cm": 1.0,
+    "hold_yaw_deg": 10.0,
+    "confirm_frames": 3,
+    "match_cm": 3.0,
+    "_basis": "2026-12-11 대시보드 3D 지도 흔들림(팔 정지 8회 실측: 중심 0.2~0.7cm, 누운 팩 높이 5.0↔3.5cm, 방향 156↔162°). 표시값만 붙잡음(dashboard/display_stabilizer.py). 값은 실측 흔들림보다 약간 큰 추정값"
+  },
+  "yolo_weights": "models/yolo/seg26m_v14_kindpose_best.pt",
+  "_yolo_weights_basis": "2026-12-11 사용자 결정으로 v14c를 기본으로 설정. 새 비스듬 시점 평가 20장(conf 0.55): v13과 v14c 모두 120/120 재질 100%, 마스크 IoU 0.922→0.956, v14c 11클래스 98.3%(세운 팩 2개 누움 오판). 옛 직하방 검출은 109/110→107/110. 출처 experiments/20261211_yolo_kindpose/README.md. 이 키에 _yolo_weights_v13_rollback 값을 넣으면 기존 재질 전용 모델로 복귀한다. 실기 미확인.",
+  "_yolo_weights_v13_rollback": "models/yolo/seg26m_v13_oblique_best.pt",
+  "_yolo_weights_v13_basis": "새 비스듬 시점 v13: v12에서 Colab L4 30epoch(freeze 10, lr0 0.002, 새 시점 34장×5 + 기존 435장). 평가 20장 v12 118/120·중복 2·seg mAP50-95 0.913 → v13 120/120·중복 0·0.926. 옛 직하방 v12 108/110→v13 109/110. 이전 모델: models/yolo/seg26m_v12_task1_best.pt (2026-12-10 종이팩·초코파이 보강)와 models/yolo/seg26m_v10_best.pt.",
+  "kindpose_geometry": {
+    "min_iou": 0.75,
+    "max_hidden_frac": 0.18,
+    "min_pose_iou_margin": 0.025,
+    "min_cuboid_iou_margin": 0.05,
+    "carton_standing_min_ratio": 1.15,
+    "carton_lying_max_ratio": 0.75
+  },
+  "_kindpose_geometry_basis": "강한 형상 이견에서만 YOLO 자세를 덮어쓴다. 최소 IoU 0.75와 가림 18%는 기존 일반 맞춤 0.55·22%보다 보수적인 초깃값(추정). IoU 차 0.025는 oblique_view.json의 컵 자세 근거, 고정 직육면체 0.05는 fit_cuboid_postures_3d의 이견 동률 범위. 팩 높이/발자국 장변 비는 기존 세움 1.15를 채택하고, 누움은 규격 3.5~5/12보다 여유 있는 0.75까지 인정한다(추정). 두 문턱 사이와 높이 후보 범위가 문턱을 넘나들 때는 YOLO 유지.",
+  "kindpose_duplicate_mask_iou": 0.85,
+  "_kindpose_duplicate_mask_iou_basis": "평가 img_0004·img_0006에서 같은 팩·병에 서로 다른 자세 검출이 중복되어 파지 시 유령 장애물이 될 수 있다. 같은 종류의 서로 다른 클래스에서 실제 두 마스크가 IoU 0.85 이상일 때만 고신뢰 하나를 유지한다. 독립 물체 오합침 위험은 실기 미확인.",
+  "standing_box_pouch_guard": {
+    "enabled": true,
+    "min_footprint_aspect": 1.75,
+    "min_box_height_cm": 7.0,
+    "min_box_iou": 0.8,
+    "reinterpret_class": "carton_standing",
+    "test2_defer_to_material_judge": true,
+    "_test2_basis": "2026-12-11 사용자 방향 지시: Test2는 처음 보는 물체의 재질을 CLIP이 정하고, Task1 물체로 확인된 것만 YOLO 종류·이름 규칙을 쓴다. Test2(DetectorFactory yolo_clip이 LiveRibbonDetector.pouch_guard_defer_to_judge=True로 켬)에서는 YOLO snack_bag(초코파이) 검출의 1차 투영 길이/폭 비가 min_footprint_aspect 이상이면 Task1 물체로 인정하지 않고 재질 other·종류/규격 이름 없음으로 넘겨 yolo_clip CLIP 판정(대시보드 Task2도 other에 CLIP 실행)을 받게 한다. 종이로 강제하지 않는다. 세운 상자 조건(min_box_height_cm·min_box_iou)은 Test2에서는 판정이 아니라 높이·자세 기하에만 쓴다. Task1(yolo)은 종전처럼 세운 상자까지 확인될 때만 reinterpret_class로 바꾼다. false면 Test2도 Task1과 같다.",
+    "_basis": "2026-12-11 사용자 실기 보고: 세운 빨강·흰 'Picnic' 종이팩(Task2 처음 보는 물체)을 v14가 snack_bag(비닐 0.96)로 보고 초코파이 색 규칙이 flat_pouch 4.5cm를 덮어씀. 재현(.omc/research/picnic_vinyl/REPORT.md): 실측 Picnic 화소를 매트에 붙인 8장 모두 snack_bag_back 0.56~0.96, carton_standing은 0.10~0.19로만 나옴(학습 라벨이 '빨강 많은 비닐=snack_bag'). live_detector._StandingBoxPouchGuard가 YOLO snack_bag(종전 모델은 초코파이 색 규칙)에만, 1차 투영(z=1.2cm) 길이/폭 비 ≥ min_footprint_aspect이고 자유 3D 직육면체 맞춤이 서 있음(tall)·높이 후보 하한 ≥ min_box_height_cm·IoU ≥ min_box_iou·가림 < oblique_view.json max_hidden_frac일 때 reinterpret_class(종이/carton/standing)로 바꾼다. 문턱 근거(비스듬 시점 실사진 experiments/20261211_yolo_oblique/raw 61장 + 20261211_yolo_kindpose/raw_extra 6장, YOLO v14 클래스를 정답 대용): snack_bag 59개 길이/폭 비 1.06~1.55(초코파이 규격 12/8.5=1.41) → 1.75는 최댓값보다 약 13% 여유. 세운 보라 팩 26개 자유 상자 높이 후보 하한 11.0~13.3cm, IoU 0.92~0.98 → 7.0cm는 초코파이 부푼 높이 약 5cm(사용자 관찰)·비닐 실측 4.5cm보다 2cm 이상 높게, IoU 0.80은 붙여넣은 Picnic 0.84~0.89보다 낮은 정상성 하한(추정). 실사진 snack_bag 59개 중 이 규칙에 걸린 것 0개. 한계(미확인): 카메라 직하점 근처의 세운 상자는 길이/폭 비가 1.07~1.68이라 못 잡고, 누운 빨강 팩·접은 초코파이는 검증 자료가 없다. 끄려면 enabled=false."
+  },
   "proposal_backend": "yolo",
   "_proposal_backend_basis": "2026-12-10 Task1 기본 초고속 경로 전환: YOLO v12 + Latent v3.1(assist) + task1_known_objects 규격 보정(~0.66s/프레임, VLM/MoGe-2/SAM2 미사용). 롤백: 'hybrid'.",
   "test2_proposal_backend": "yolo_clip",
@@ -240,7 +271,7 @@
       "_small_noise_basis": "stage_select._resolve_materials 소형 잡음 기준(최대 변<3.0cm 그리고 높이<2.6cm)과 같다. 이 크기의 YOLOE 잔여는 재질을 붙이지 않는다(붙이면 stage_select 잡음 필터를 우회하므로).",
       "task1_known_objects_enabled": false,
       "task1_known_objects_keep": [],
-      "_task1_known_objects_basis": "task_spec.json task1_known_objects(종이팩·초코파이 색 규칙 덮어쓰기)를 Test2에서는 기본으로 끈다(다른 조 물체의 보라·빨강 부분을 오인할 수 있음, 추정). keep에 이름(예: paper_pack)을 넣으면 그 규칙만 남긴다. 끄면 서 있는 12cm 종이팩이 paper mound 규칙 높이(최대 4.8cm)로 잡힌다(추정 위험)."
+      "_task1_known_objects_basis": "Test2에서는 종이팩·초코파이·야쿠르트 색 규칙을 기본으로 끈다(타 조 유사 색 오인 방지). keep에 이름을 넣으면 허용한 기존 색 규칙만 남긴다. v14 bottle은 야쿠르트 규격을 쓰지 않고 task_spec.json의 미확인 병 축 상한만 적용한다."
     }
   },
   "open_world_perception": {
@@ -286,6 +317,14 @@
       ],
       "max_age_s": 120.0
     }
+  },
+  "virtual_nadir": {
+    "width_px": 760,
+    "height_px": 440,
+    "px_per_cm_z0": 13.46275,
+    "x_left_cm": -29.99058,
+    "y_top_cm": 33.94845,
+    "_basis": "2026-12-11 Claude 시점 점검(experiments/20261210_claude_view_audit/README.md 1절). 가상 직하방 화면을 카메라 바로 밑(주점 380,330 고정)이 아니라 작업판 고정 창(z=0에서 u=(x-x_left)·s, v=(y_top-y)·s)으로 정한다. 가상 초점 fx=fy=s·카메라높이, 주점 cx=s·(Cx-x_left), cy=s·(y_top-Cy)는 보정마다 계산(nadir_geometry._NadirState). 값은 종전 직하방 보정(configs/calib/ribbon_pose_nadir_20261207.json, c_rob z=40.1107cm)에서 쓰던 760x440·fx=fy=540·주점(380,330)과 z=0에서 같은 창이 되도록 역산했다(s=540/40.1107, x_left=Cx-380/s, y_top=Cy+330/s). 창 범위 x -29.99~26.46cm, y 1.27~33.95cm로 작업 호(중심 (0,4.8) 반지름 23cm) 전부를 담는다. 종전 방식으로 새 비스듬 보정(카메라 x -10.6, y 1.8, 높이 36.1cm)을 쓰면 창이 x -36.0~14.8, y -5.5~23.9cm로 밀려 작업 호 면적의 20.1%(x>14.8 또는 y>23.9, 종이 색종이 위쪽 포함)가 화면 밖이었다(실측 계산). 화소 단위 임계값(min_area_nadir_px 등)은 z=0에서 종전과 같은 cm 의미를 유지한다."
   },
   "projection_correction": {
     "reproject_on_posture_change": false,

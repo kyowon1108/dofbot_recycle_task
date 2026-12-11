@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .config import get_arm_profile
+from .config import get_arm_profile, load_json_config
 from .kinematics import OFFSETS_DEG, base_angle, servo_to_real, tip_state
 
 
@@ -91,6 +91,10 @@ class HeldObjectFootprint:
     grasp_j5_real_deg: float  # 집기 자세 실제 J5각
     center_xy_cm: Optional[Tuple[float, float]] = None  # 물체 중심(없으면 집기점과 동일)
     name: str = "held"
+    # 키 큰 물체를 기울어진 집게로 쥐었으면 놓기 J5를 집기 J5로 고정한다(`sheets_5cm.json` tall_hold_lock_j5).
+    # 2026-12-11 실기: 서 있는 종이팩(높이 12cm)을 기울기 53°로 쥔 뒤 색종이 정렬용으로 J5를 16° 돌리자
+    # 팩이 기울어 바닥이 옆으로 밀려 색종이 중심에서 3.5cm 벗어나 섰다.
+    lock_j5: bool = False
 
     @property
     def grasp_jaw_raw_deg(self) -> float:
@@ -175,6 +179,14 @@ class HeldObjectFootprint:
             if grasp_xy_cm is None:
                 tip_m, _, _ = tip_state(real)
                 grasp_xy_cm = (float(tip_m[0]) * 100.0, float(tip_m[1]) * 100.0)
+            lock_cfg = load_json_config("sheets_5cm.json").get("tall_hold_lock_j5") or {}
+            height = float(getattr(obj, "height_cm", 0.0) or 0.0)
+            _tip, _dir, grasp_tilt = tip_state(real)
+            lock = bool(
+                lock_cfg.get("enabled", False)
+                and height >= float(lock_cfg.get("min_height_ratio", 1.5)) * max(length, width)
+                and abs(float(grasp_tilt)) >= float(lock_cfg.get("min_tilt_deg", 20.0))
+            )
             return cls(
                 length_cm=max(length, width),
                 width_cm=min(length, width),
@@ -183,6 +195,7 @@ class HeldObjectFootprint:
                 grasp_j5_real_deg=float(real[4]),
                 center_xy_cm=(float(getattr(obj, "x_cm")), float(getattr(obj, "y_cm"))),
                 name=f"{getattr(obj, 'material', 'obj')}#{getattr(obj, 'track_id', '?')}",
+                lock_j5=lock,
             )
         except (TypeError, ValueError, AttributeError):
             return None
@@ -202,6 +215,10 @@ class DropOrientationConfig:
     base_keepout_cm: float = 7.2  # nadir_geometry arm_zone 반경(베이스 위에 걸치지 않게)
     align_quantum_deg: float = 5.0  # 색종이 정렬 오차 비교 해상도
     edge_sample_cm: float = 0.5
+    # 집게를 열 때 손가락이 놓기점에서 집게 닫힘 축(jaw) 양쪽으로 나가는 거리(cm) = 최대 열림 반간격 2.91 + 손가락 두께 약 0.8.
+    # 2026-12-11 실기: 종이팩을 파랑 색종이에 놓을 때 물체 외곽 여유 1.09cm로 통과했지만, 집게 축이 옆 요플레를 향해
+    # 열면서 요플레를 밀었다(추정: 손가락 접촉). 손가락 끝점도 이웃 여유 계산에 넣는다. 0이면 끈다.
+    open_finger_reach_cm: float = 3.7
 
 
 @dataclass(frozen=True)
@@ -301,8 +318,17 @@ class DropOrientationOptimizer:
         cfg = self.config
         box = held.placed_box(drop_xy, j5_real_deg)
         clearance = float("inf")
+        reach = float(cfg.open_finger_reach_cm)
+        jaw = math.radians(base_angle(float(drop_xy[0]), float(drop_xy[1])) - float(j5_real_deg))
+        fingers = (
+            [(float(drop_xy[0]) + sgn * reach * math.cos(jaw), float(drop_xy[1]) + sgn * reach * math.sin(jaw))
+             for sgn in (-1.0, 1.0)]
+            if reach > 0.0 else []
+        )
         for o in neighbors:
             d = box.distance_to_point(float(o.x_cm), float(o.y_cm)) - float(o.radius_cm)
+            for fx, fy in fingers:
+                d = min(d, math.hypot(fx - float(o.x_cm), fy - float(o.y_cm)) - float(o.radius_cm))
             clearance = min(clearance, d)
         if not math.isfinite(clearance):
             clearance = cfg.clearance_saturate_cm * 10.0
@@ -347,7 +373,10 @@ class DropOrientationOptimizer:
         if self.j5_servo_lo <= grasp_real - self.j5_offset <= self.j5_servo_hi:
             seen.setdefault(round(grasp_real, 2), []).append("keep_grasp_j5")
         rel_major = 90.0  # 물체 장축은 단축(grasp_yaw)에서 +90°
-        for major, tag in self.candidate_major_axes(drop_xy, sheet_yaw_deg=sheet_yaw_deg, neighbors=neighbors):
+        axes = self.candidate_major_axes(drop_xy, sheet_yaw_deg=sheet_yaw_deg, neighbors=neighbors)
+        if held.lock_j5 and seen:
+            axes = []  # 키 큰 물체를 기울여 쥠: 집기 J5만(돌리면 물체가 기울어 놓는 위치가 밀린다)
+        for major, tag in axes:
             # 원하는 장축 → 원하는 단축 → 집게 축(단축 - rel_yaw)
             minor = major - rel_major
             jaw = minor - held.rel_yaw_deg

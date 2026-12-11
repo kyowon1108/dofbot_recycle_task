@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .config import get_arm_profile, load_arm_limits, load_sheets_5cm, load_task_spec
@@ -82,7 +82,7 @@ class DropPlan:
 
     ok: bool
     material: str
-    method: str  # polar_j1 | center_continuous_ik | adjacent_occupied_sheet | adjacent_collision_fallback | none
+    method: str  # polar_j1 | center_continuous_ik | center_upright_ik | adjacent_occupied_sheet | adjacent_collision_fallback | none
     reason: str
     target_xy_cm: Tuple[float, float]
     drop_z_cm: float
@@ -122,6 +122,82 @@ def _polar_j1_candidate(
     return tuple(cand)
 
 
+def _plan_stack_on_same_material(
+    material: str,
+    grasp_servo_deg: Sequence[float],
+    neighbors: Sequence[Obstacle],
+    cx: float,
+    cy: float,
+    above_cm: float,
+    *,
+    profile: str,
+    open_deg: Optional[float],
+    sheet_centers_cm: Optional[Mapping[str, Tuple[float, float]]],
+    attached: Optional[AttachedObject],
+) -> Optional[DropPlan]:
+    """같은 재질 물체가 색종이를 점유해 중심·인접 놓기가 모두 막히면, 말랑한 재질만 그 위에 얹어 놓는다.
+
+    2026-12-11 실기: 비닐 색종이에 걸친 투명 비닐(약 16cm) 때문에 초코파이 놓기가 '놓기 IK 해 없음'으로 반복 실패.
+    시험은 물체를 해당 색종이 위로 옮기는 것이라 같은 재질 두 개는 겹칠 수밖에 없다(5×5cm 색종이, 물체가 더 큼).
+    허용 재질·여유는 `configs/sheets_5cm.json` stack_on_same_material. 점유 물체는 충돌 지도에서 빼고, 놓는 높이를
+    점유 물체 높이 + 여유만큼 올린다. 다른 재질 이웃은 그대로 검사한다.
+    """
+    rule = load_sheets_5cm().get("stack_on_same_material") or {}
+    if material not in tuple(rule.get("materials", ())):
+        return None
+    occ = [
+        obs for obs in neighbors
+        if obs.name.startswith(f"{material}#") and math.hypot(obs.x_cm - cx, obs.y_cm - cy) <= OCCUPIED_SHEET_RADIUS_CM
+    ]
+    if not occ:
+        return None
+    occ_h = max(float(obs.height_cm) for obs in occ)
+    # 높은 점유 물체(세운 종이팩 12cm 등) 위에 얹으면 꼭대기 면이 좁아 굴러 떨어진다(2026-12-11 실기 장면: 파랑 위 세운 팩).
+    if occ_h > float(rule.get("max_occupant_height_cm", 99.0)):
+        return None
+    rest = tuple(obs for obs in neighbors if obs not in occ)
+    plan = plan_center_drop(
+        material, grasp_servo_deg, rest,
+        profile=profile,
+        drop_above_grasp_tip_cm=float(above_cm) + occ_h + float(rule.get("extra_clear_cm", 0.5)),
+        open_deg=open_deg,
+        sheet_centers_cm=sheet_centers_cm,
+        attached=attached,
+    )
+    if not plan.ok:
+        return None
+    return replace(plan, method="stack_on_same_material", reason=f"OK(같은 재질 {len(occ)}개 위에 얹기, 높이 +{occ_h:.1f}cm)")
+
+
+def sheet_local_offset_cm(material: str, x_cm: float, y_cm: float,
+                          sheets_cfg: Optional[Mapping[str, Any]] = None) -> Optional[Tuple[float, float]]:
+    """점(x,y)을 `material` 색종이 좌표계(중심 원점, 색종이 yaw 반영)로 옮긴 (u, v). 모르는 재질이면 None."""
+    cfg = sheets_cfg if sheets_cfg is not None else load_sheets_5cm()
+    b = (cfg.get("bins") or {}).get(material)
+    if b is None:
+        return None
+    cx, cy = float(b["center_cm"][0]), float(b["center_cm"][1])
+    yaw = math.radians(float(b.get("yaw_deg", 0.0)))
+    dx, dy = float(x_cm) - cx, float(y_cm) - cy
+    return (dx * math.cos(yaw) + dy * math.sin(yaw), -dx * math.sin(yaw) + dy * math.cos(yaw))
+
+
+def inside_sheet(material: str, x_cm: float, y_cm: float, margin_cm: Optional[float] = None,
+                 sheets_cfg: Optional[Mapping[str, Any]] = None) -> bool:
+    """물체 중심이 자기 색종이 사각형(반변 + 여유) 안인지. 시험 성공 판정용(작업 호 안 판정 `inside`와 다르다).
+
+    여유 기본값은 `sheets_5cm.json` success_on_sheet_margin_cm.
+    """
+    cfg = sheets_cfg if sheets_cfg is not None else load_sheets_5cm()
+    uv = sheet_local_offset_cm(material, x_cm, y_cm, cfg)
+    if uv is None:
+        return False
+    b = cfg["bins"][material]
+    hx, hy = float(b["size_cm"][0]) / 2.0, float(b["size_cm"][1]) / 2.0
+    m = float(cfg.get("success_on_sheet_margin_cm", 0.5) if margin_cm is None else margin_cm)
+    return abs(uv[0]) <= hx + m and abs(uv[1]) <= hy + m
+
+
 def plan_center_drop(
     material: str,
     grasp_servo_deg: Sequence[float],
@@ -135,6 +211,7 @@ def plan_center_drop(
     orientation_optimizer: Optional[DropOrientationOptimizer] = None,
     allow_relaxed_edge_drop: bool = False,
     attached: Optional[AttachedObject] = None,
+    upright_max_tilt_deg: Optional[float] = None,
 ) -> DropPlan:
     """집은 물체를 5cm 색종이 중심으로 옮겨 놓는 경유점 계획을 생성한다.
 
@@ -146,6 +223,7 @@ def plan_center_drop(
     `held_footprint`를 주면 `DropOrientationOptimizer`로 놓인 뒤 OBB(이웃 여유·경계·색종이 정렬·J5 회전량)를
     평가해 놓기 J5를 고른다. `polar_j1`도 놓인 OBB가 이웃 충돌/경계 침범이면 건너뛴다.
     생략하면 기존 동작(집기 J5 고정)과 동일하다.
+    `upright_max_tilt_deg`가 주어지면 부착물의 바닥 축으로 중심·하단 여유를 맞추고 인접·적층 폴백 없이 검사한다.
     """
     open_j6 = gripper_open_deg(profile=profile) if open_deg is None else float(open_deg)
     cfg = load_sheets_5cm()
@@ -304,7 +382,49 @@ def plan_center_drop(
             choice = actual_choice
         return method, (px, py), z_try, sol.servo_deg, j5_try, choice
 
-    if not occupied_same_mat:
+    if upright_max_tilt_deg is not None:
+        # 기존 평면 편심 보정은 피치가 바뀌어 생기는 바닥축 이동을 보지 못한다.
+        # 원래 색종이 중심에서 병 바닥을 풀고 인접점·높은 투하는 후보에 넣지 않는다.
+        choice = (
+            optimizer.evaluate(held_footprint, (cx, cy), j5_deg, neighbors=neighbors, sheet_yaw_deg=sheet_yaw)
+            if optimizer is not None and held_footprint is not None and not occupied_same_mat else None
+        )
+        if choice is not None and (not _in_workspace(cx, cy) or not optimizer.acceptable(choice)):
+            choice = None
+        if attached is None or held_footprint is None or choice is None:
+            return DropPlan(False, material, "none", "병 바닥 중심 놓기 자리 점유 또는 이웃 간섭",
+                            (cx, cy), drop_z_cm, 0.0, (), open_j6)
+        for pitch in tilts:
+            # 초기 손끝은 기존 중심 목표. 이후 부착 모델의 바닥 중심·최저점 오차만큼 수정한다.
+            px, py, pz = cx, cy, drop_z_cm
+            for _ in range(3):
+                sol = solve_continuous_pitch(
+                    px, py, pz, profile=profile, preferred_mode="auto", j5_deg=j5_deg,
+                    gripper_deg=j6_deg, pitch_candidates=(pitch,), min_pad_low_cm=DROP_MIN_PAD_LOW_CM,
+                    min_servo_j34_deg=min_j34, also_check_open_deg=open_j6,
+                )
+                if sol is None or not _drop_floor_ok(sol.servo_deg) or not _in_workspace(px, py):
+                    break
+                # 부착물의 3×3 수직선에서 바닥·꼭지 중심과 가장 낮은 바닥점을 얻는다.
+                pts = attached.world_pts_cm(sol.servo_deg).reshape(-1, 3, 3)
+                bottom = pts[:, 0, :].mean(axis=0)
+                axis = pts[:, 2, :].mean(axis=0) - bottom
+                tilt = math.degrees(math.atan2(math.hypot(*axis[:2]), axis[2]))
+                if tilt > upright_max_tilt_deg:
+                    break
+                bottom_z = float(pts[:, 0, 2].min())
+                dx, dy, dz = cx - bottom[0], cy - bottom[1], above - bottom_z
+                # 연속 IK의 FK 목표 정밀도(~0.01cm)보다 넓고 색종이 여유보다 좁은 수렴 문턱.
+                if math.dist((dx, dy, dz), (0.0, 0.0, 0.0)) <= 0.03:
+                    drop_candidates.append(("center_upright_ik", (float(px), float(py)), float(sol.tip_cm[2]),
+                                            sol.servo_deg, j5_deg, choice))
+                    break
+                px, py, pz = px + dx, py + dy, pz + dz
+        if not drop_candidates:
+            return DropPlan(False, material, "none", "병 바닥 중심·직립 놓기 IK 해 없음",
+                            (cx, cy), drop_z_cm, 0.0, (), open_j6)
+
+    if upright_max_tilt_deg is None and not occupied_same_mat:
         if not compensate and abs(grasp_r - target_r) <= POLAR_RADIUS_MATCH_TOL_CM:
             polar_q = _polar_j1_candidate(grasp_servo_deg, cx, cy, drop_z_cm, offset)
             polar_ok = polar_q is not None and _drop_floor_ok(polar_q)
@@ -335,7 +455,7 @@ def plan_center_drop(
                                 break
                     if found:
                         break
-    center_blocked = held_footprint is not None and not occupied_same_mat and not center_free
+    center_blocked = upright_max_tilt_deg is None and held_footprint is not None and not occupied_same_mat and not center_free
     if center_blocked:
         # 중심 주변이 막히면 가장자리 여유를 뺀 색종이 내부부터 탐색한다. OBB는 줄이지 않는다.
         size = cfg["bins"].get(material, {}).get("size_cm")
@@ -434,6 +554,14 @@ def plan_center_drop(
             if drop_candidates:
                 break
 
+    if not drop_candidates and occupied_same_mat:
+        stacked = _plan_stack_on_same_material(
+            material, grasp_servo_deg, neighbors, cx, cy, above,
+            profile=profile, open_deg=open_deg, sheet_centers_cm=sheet_centers_cm, attached=attached,
+        )
+        if stacked is not None:
+            return stacked
+
     if not drop_candidates:
         if saw_collision_reject and not saw_ik_attempt:
             fail_detail = "이웃 충돌로 중심·인접 놓기 불가"
@@ -453,7 +581,7 @@ def plan_center_drop(
     if DEFAULT_EXTRA_CARRY_HEIGHT_CM not in carry_heights:
         carry_heights.append(DEFAULT_EXTRA_CARRY_HEIGHT_CM)
     carry_heights, _carry_note = CarryHeightPolicy.ordered_heights(carry_heights, attached, neighbors, grasp_servo_deg)
-    held_sweep = attached is not None and OverhaulConfig.enabled("held_object_sweep")
+    held_sweep = attached is not None and (upright_max_tilt_deg is not None or OverhaulConfig.enabled("held_object_sweep"))
     last_err = "운반 경로 안전 검사 실패"
     prof_reach_max = reach_max
 

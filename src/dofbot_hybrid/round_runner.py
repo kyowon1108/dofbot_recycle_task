@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -120,6 +121,34 @@ class _RoundMemory:
     plan_failures: Dict[_SpotKey, int] = field(default_factory=dict)
     # TEMP_BUFFER 임시 대피 기록(위치 키 → 대피 횟수)과 이번 판 대피 총 횟수
     buffer_evicted: Dict[_SpotKey, int] = field(default_factory=dict)
+    # 다른 물체 계획을 '이웃 X 충돌'로 막은 물체의 위치 키(다음 스캔에서 먼저 시도). 성공 배치되면 장면에서 사라진다.
+    blocker_spots: Set[_SpotKey] = field(default_factory=set)
+
+
+_NEIGHBOR_NAME_RE = re.compile(r"이웃 '([a-z_]+)#(\d+)'")
+
+
+def _blocker_first_enabled() -> bool:
+    """`grasp_tamp_overhaul.blocker_first.enabled`(기본 켜짐)."""
+    return OverhaulConfig.enabled("blocker_first", True)
+
+
+def _named_blockers(message: str, pool: Sequence[DetectedObject]) -> List[DetectedObject]:
+    """계획 실패 문구의 '이웃 'mat#id'' 를 `pool` 물체로 되돌린다(이름 순서 유지, 중복 제거)."""
+    out: List[DetectedObject] = []
+    for mat, tid in _NEIGHBOR_NAME_RE.findall(str(message)):
+        for o in pool:
+            if str(o.material) == mat and int(o.track_id) == int(tid) and all(o is not x for x in out):
+                out.append(o)
+    return out
+
+
+def _blocker_first_order(cands: Sequence[DetectedObject], blocker_spots: Set[_SpotKey]) -> List[DetectedObject]:
+    """이전 스캔에서 다른 물체를 막았던 위치의 후보를 앞으로(나머지 상대 순서는 유지)."""
+    if not blocker_spots:
+        return list(cands)
+    first = [c for c in cands if _spot_key(c) in blocker_spots]
+    return first + [c for c in cands if _spot_key(c) not in blocker_spots]
 
 
 _REPOS_UNCAPPED = 10 ** 6
@@ -426,7 +455,15 @@ class OracleOrchestrator(PickExecutor):
         repos_max, repos_radius = _repos_cfg(self.settings)
         plan: Optional[PickPlan] = None
         decisions = self.decision_log.active()
-        for rank, c in enumerate(cands, 1):
+        # 막은 물체 먼저(2026-12-11 다물체 MuJoCo 재생: 붙은 무리에서 집는 순서가 성공 수를 바꿈, crowd/CROWD_REPORT.md).
+        # 이웃 충돌 거부는 물리상 근거가 있어 완화하지 않고, 대신 막고 있는 물체를 먼저 시도한다.
+        blocker_first = _blocker_first_enabled()
+        order = _blocker_first_order(cands, mem.blocker_spots) if blocker_first else list(cands)
+        idx = 0
+        while idx < len(order):
+            c = order[idx]
+            idx += 1
+            rank = idx
             spot = _spot_key(c)
             repos_done = _repos_count(mem, c, repos_radius)
             repos_left = repos_done < repos_max
@@ -518,6 +555,14 @@ class OracleOrchestrator(PickExecutor):
                 self._note(f"계획 불가: {c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f}): {exc}")
                 if decisions is not None:
                     decisions.failure(STRATEGY, str(exc), "다음 대상")
+                if blocker_first:
+                    for b in _named_blockers(str(exc), scene):
+                        mem.blocker_spots.add(_spot_key(b))
+                        rest = order[idx:]
+                        if any(b is r for r in rest) and order[idx] is not b:
+                            order.remove(b)
+                            order.insert(idx, b)
+                            self._note(f"막은 물체 먼저: {b.material}#{b.track_id} ← {c.material}#{c.track_id} 계획을 막음")
         if plan is None and decisions is not None:
             decisions.end_attempt()
         return plan

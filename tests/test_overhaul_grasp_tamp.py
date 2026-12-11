@@ -112,7 +112,9 @@ def test_paper_pack_side_search_rotates_j5_past_attempt13_width() -> None:
     plan = plan_pick_with_fallback(pack, [pack], PARK, SETTINGS, allow_rim_pinch=True)
     assert plan.strategy_primitive == "side_enclose"
     eff_fk = PaperPackPolicy.fk_side_eff_width_cm(plan.grasp.real_deg[:5], narrow, major, yaw)
-    assert eff_fk <= gap - PaperPackPolicy.side_eff_margin_cm() + 1e-6
+    wide = PaperPackPolicy.task1_side_wide_open()  # 2026-12-11 사용자 지시: 세운 팩 옆잡기는 넓게 벌린다
+    limit_gap = max(gap, wide[1]) if wide is not None else gap
+    assert eff_fk <= limit_gap - PaperPackPolicy.side_eff_margin_cm() + 1e-6
 
 
 def test_shallow_top_paper_pack_plan_is_not_returned_by_default() -> None:
@@ -259,6 +261,7 @@ def test_carry_height_policy_raises_for_tall_protrusion_only_when_enabled(overha
     pack, plan = _pack_grasp()
     att = AttachedObject.from_grasp(pack, plan.grasp.servo_deg)
     base = [12.0, 14.0]
+    overhaul("dynamic_carry_height", enabled=False)
     same, note = CarryHeightPolicy.ordered_heights(base, att, (), plan.grasp.servo_deg)
     assert same == base and note == ""
     overhaul("dynamic_carry_height", enabled=True)
@@ -422,7 +425,10 @@ def test_yoplait_on_sheet_stays_upright_in_real_frames(frame: str) -> None:
     clf = build_latent_classifier(load_json_config("vision.json"), mode="assist")
     if clf is None:
         pytest.skip("잠재 분류기 가중치 없음")
+    from _ribbon_pose_pin import old_nadir_pose
+
     det = LiveRibbonDetector(state_judge=None, latent_classifier=clf, latent_mode="assist")
+    det.reload_pose(old_nadir_pose())  # 22:54 사진은 2026-12-10 23:54 비스듬 재보정 이전(옛 직하방 보정) 사진
     batch = det.detect_frame(cv2.imread(str(_YOPLAIT_DIR / frame)), occupied_sheets=set(), use_state_judge=False)
     cups = [batch.cup_observations.get(o.track_id) for o in batch.objects if o.material == "plastic"]
     cups = [c for c in cups if c is not None and c.is_cup_like]
@@ -430,7 +436,9 @@ def test_yoplait_on_sheet_stays_upright_in_real_frames(frame: str) -> None:
 
 
 def test_overhaul_flags_default_off_where_review_required() -> None:
-    for name in ("held_object_sweep", "multi_cylinder_obstacles", "dynamic_carry_height", "temp_buffer",
-                 "vinyl_steep_wrist"):
+    for name in ("held_object_sweep", "multi_cylinder_obstacles", "temp_buffer", "vinyl_steep_wrist"):
         assert OverhaulConfig.enabled(name) is False, name
+    # 2026-12-11 실기(야쿠르트 옆잡기 운반 중 세운 팩 충돌) 후 켬: 동적 운반 높이만.
+    # 부착물 경로 검사는 같은 색종이 두 번째 플라스틱 인접 놓기까지 막아(test_grasp_strategy 다중 플라스틱) 다시 끔.
+    assert OverhaulConfig.enabled("dynamic_carry_height") is True
     assert OverhaulConfig.enabled("finger_path_check") is True

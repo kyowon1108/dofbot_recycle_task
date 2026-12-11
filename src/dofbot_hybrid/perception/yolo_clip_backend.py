@@ -34,6 +34,8 @@ from ..live_detector import (
     analyze_cup_observation,
     estimate_height_and_posture,
 )
+from ..oblique_observer import FitContext, ShapeVisibility, detected_height_posture, fit_mask_geometry
+from ..oblique_shape import ObliqueShapeFitter, ShapeFit, load_oblique_view_config, oblique_mode_active
 from ..vision_bridge import DetectedObject
 from .arm_masker import ArmMaskConfig, RobotArmMasker
 from .base import SceneDetector
@@ -341,6 +343,9 @@ class YoloClipSceneDetector(SceneDetector):
 
         work = self.projector.work_mask.copy()
         clip_mask = work & (~arm_mask)
+        oblique_cfg = load_oblique_view_config()
+        if oblique_mode_active(self.projector.r_mat, oblique_cfg):
+            extra_fields["oblique_residual"] = {}
         try:
             raw_masks: List[RawYoloeMask]
             raw_masks, yoloe_ms = yoloe.propose(
@@ -529,6 +534,8 @@ class YoloClipSceneDetector(SceneDetector):
             extra_fields["crops_bgr"][tid] = crop
             extra_fields["masks_px"][tid] = fish_poly
             extra_fields["footprints_cm"][tid] = rob_pts
+            if "oblique_residual" in extra_fields:
+                extra_fields["oblique_residual"][tid] = (rob_pts, clip_mask)
             if shift_cm is not None:
                 extra_fields["grasp_center_shifts"][tid] = shift_cm
             extra_fields["raw_material_evidence"][tid] = ("other", float(ry.confidence))
@@ -554,7 +561,7 @@ class YoloClipSceneDetector(SceneDetector):
         out: List[DetectedObject] = []
         notes: List[str] = []
         for obj in kept_yolo:
-            if getattr(obj, "known_object", ""):
+            if obj.kind or getattr(obj, "known_object", ""):
                 out.append(obj)
                 continue
             tid = int(obj.track_id)
@@ -586,7 +593,7 @@ class YoloClipSceneDetector(SceneDetector):
         fields: Dict[str, Dict[int, Any]],
         residual_ids: frozenset,
     ) -> Tuple[List[DetectedObject], List[str], Set[int]]:
-        """Test2 재질을 CLIP 판정기 하나로 정한다(YOLO는 위치·마스크 제안에만 쓴다).
+        """Test2 재질을 CLIP으로 판정한다. 종류·자세가 확인된 YOLO 주 검출은 그대로 둔다.
 
         - 수용(`siglip2_accept`, lse ≥ tau_accept): 그 재질, 신뢰도 max(원래, accept_confidence_min).
         - 애매(argmax): 최고 점수 재질, 신뢰도 low_confidence(< 0.55라 선정 순위가 뒤로 간다).
@@ -614,6 +621,10 @@ class YoloClipSceneDetector(SceneDetector):
             tag = f"#{tid} {obj.material}"
             crop = fields["crops_bgr"].get(tid)
             is_residual = tid in residual_ids
+            if obj.kind:
+                notes.append(f"CLIP 재질 판정 생략 {tag}: 검증된 YOLO 종류({obj.kind})")
+                out.append(obj)
+                continue
             if getattr(obj, "known_object", ""):
                 notes.append(f"CLIP 재질 판정 생략 {tag}: Task1 규격 물체({obj.known_object})")
                 out.append(obj)
@@ -720,6 +731,7 @@ class YoloClipSceneDetector(SceneDetector):
             frame_bgr,
             occupied_sheets=occupied_sheets,
             use_state_judge=use_state_judge,
+            arm_joints_deg=arm_joints_deg,
         )
         kept_yolo = [
             obj
@@ -744,9 +756,17 @@ class YoloClipSceneDetector(SceneDetector):
         )
 
         next_id = 1
+        arm_occluded_ids: set[int] = set()
+        oblique_fits: dict[int, ShapeFit] = {}
+        residual_inputs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for obj in escalated:
             old_id = int(obj.track_id)
             merged_objects.append(replace(obj, track_id=next_id))
+            if old_id in yolo_batch.arm_occluded_ids:
+                arm_occluded_ids.add(next_id)
+            primary_fit = yolo_batch.oblique_fits.get(old_id)
+            if primary_fit is not None:
+                oblique_fits[next_id] = primary_fit
             for fname in _BATCH_ITEM_FIELDS:
                 src_map = getattr(yolo_batch, fname)
                 if old_id in src_map:
@@ -756,6 +776,8 @@ class YoloClipSceneDetector(SceneDetector):
         for obj in residual_objs:
             old_id = int(obj.track_id)
             merged_objects.append(replace(obj, track_id=next_id))
+            if old_id in res_fields.get("oblique_residual", {}):
+                residual_inputs[next_id] = res_fields["oblique_residual"][old_id]
             for fname in _BATCH_ITEM_FIELDS:
                 if old_id in res_fields[fname]:
                     merged_fields[fname][next_id] = res_fields[fname][old_id]
@@ -763,6 +785,55 @@ class YoloClipSceneDetector(SceneDetector):
 
         residual_ids = frozenset(range(len(escalated) + 1, next_id))
         merged_objects, judge_notes, judged_ids = self._judge_materials(merged_objects, merged_fields, residual_ids)
+        if residual_inputs:
+            cfg = load_oblique_view_config()
+            fitter = ObliqueShapeFitter(self.projector.c_rob, cfg)
+            # OOD 재질 확정 후에 한 번만 맞춘다. 마스크에 잘린 팔·작업창은 음성 증거가 아니다.
+            shadows = {
+                tid: self.yolo.pixel_to_robot_plane(np.asarray(poly, dtype=float), z_cm=0.0)
+                for tid, poly in merged_fields["masks_px"].items()
+                if len(poly) >= 3 and tid not in residual_inputs
+            }
+            shadows.update({tid: data[0] for tid, data in residual_inputs.items()})
+            for i, obj in enumerate(merged_objects):
+                tid = int(obj.track_id)
+                if tid not in residual_inputs:
+                    continue
+                sil, valid = residual_inputs[tid]
+
+                def outside(floor: np.ndarray, mask: np.ndarray = valid) -> np.ndarray:
+                    px = np.rint(self.projector.robot_xy_to_nadir_px(floor)).astype(int)
+                    u, v = px.T
+                    inside = (u >= 0) & (v >= 0) & (u < mask.shape[1]) & (v < mask.shape[0])
+                    observed = np.zeros(len(px), dtype=bool)
+                    observed[inside] = mask[v[inside], u[inside]]
+                    return ~observed
+
+                context = FitContext(obj.material, obj.posture, obj.height_cm)
+                visibility = ShapeVisibility(tuple(p for key, p in shadows.items() if key != tid), outside)
+                fit = fit_mask_geometry(fitter, sil, (context, visibility))
+                cup = merged_fields["cup_observations"].get(tid)
+                if fit is None or fit.occluded_frac >= cfg.max_hidden_frac or not self._in_workspace_xy(fit.cx_cm, fit.cy_cm):
+                    if cup is not None and cup.is_cup_like:
+                        merged_fields["cup_observations"][tid] = replace(
+                            cup, shape_untrusted=True, mouth_facing_approach=False, mouth_confidence=0.0,
+                        )
+                    res_lat_notes.append(f"#{tid} 잔여 사선3D 근거 부족: 기존 높이·자세·기하 사용")
+                    continue
+                posture, height_cm = detected_height_posture(fit, context, cfg)
+                corrected = replace(
+                    obj, x_cm=fit.cx_cm, y_cm=fit.cy_cm, width_cm=fit.width_cm, length_cm=fit.length_cm,
+                    height_cm=height_cm, posture=posture, grasp_yaw_deg=fit.yaw_deg,
+                )
+                merged_objects[i] = corrected
+                merged_fields["footprints_cm"][tid] = [list(p) for p in fit.footprint_cm]
+                merged_fields["grasp_center_shifts"].pop(tid, None)
+                merged_fields["cup_observations"][tid] = analyze_cup_observation(corrected, oblique_fit=fit)
+                oblique_fits[tid] = fit
+                res_lat_notes.append(
+                    f"#{tid} 잔여 사선3D {fit.profile or fit.family} IoU={fit.iou:.3f} "
+                    f"높이후보={fit.height_range_cm}cm 가림={fit.occluded_frac:.1%} 모호={fit.ambiguous} {fit.elapsed_ms:.2f}ms"
+                )
         # CLIP이 재질을 정한 물체는 latent 강등 표시를 지운다(source도 yolo_v10이 아니게 되어 stage_select 강등 분기와 무관).
         demoted_ids = frozenset(demoted_ids - judged_ids)
 
@@ -792,5 +863,8 @@ class YoloClipSceneDetector(SceneDetector):
             sheet_filter_notes=list(yolo_batch.sheet_filter_notes) + res_sheet_notes,
             rim_hints_cm=merged_fields["rim_hints_cm"],
             raw_material_evidence=merged_fields["raw_material_evidence"],
+            arm_mask_reason=yolo_batch.arm_mask_reason,
+            arm_occluded_ids=frozenset(arm_occluded_ids),
             latent_demoted_ids=demoted_ids,
+            oblique_fits=oblique_fits,
         )

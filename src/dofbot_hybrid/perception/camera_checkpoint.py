@@ -38,7 +38,7 @@ class CameraDriftCheckpoint:
         if self.mode not in ("off", "shadow", "auto"):
             raise ValueError(f"지원하지 않는 카메라 보정 모드: {self.mode}")
         self.store = store or PoseStore(CONFIG_DIR / self.cfg["pose_path"])
-        self.monitor = CameraDriftMonitor(MarkerBoard(projector), self.cfg)
+        self.monitor = CameraDriftMonitor(MarkerBoard(projector, config=self.cfg), self.cfg)
         self.calibrator = OnlineExtrinsicCalibrator(self.monitor)
         self._pose_bytes: bytes | None = None
 

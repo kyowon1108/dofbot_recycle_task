@@ -169,7 +169,8 @@ class TestAstraP0Fixes(unittest.TestCase):
         self.assertEqual(args_default.proposal_backend, "yolo")
         self.assertFalse(args_default.open_world_fast)
         self.assertTrue(args_default.allow_rim_pinch)
-        self.assertTrue(args_default.allow_reposition)
+        # 2026-12-11 사용자 지시: 밀기·끌어오기 기본 꺼짐(orchestrator.json non_grasp_motions.enabled=false)
+        self.assertFalse(args_default.allow_reposition)
 
         args_yolo = _RRR._parse_args(
             [

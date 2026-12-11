@@ -45,9 +45,10 @@ class ParkObservation:
 class MarkerBoard:
     """마커 지도·검출기·재투영을 공유한다. 코너는 원본 어안 픽셀 기준이다."""
 
-    def __init__(self, projector: VirtualNadirProjector, marker_map: Mapping | None = None) -> None:
+    def __init__(self, projector: VirtualNadirProjector, marker_map: Mapping | None = None, *,
+                 config: Mapping | None = None) -> None:
         self.projector = projector
-        cfg = load_json_config("camera_drift.json")
+        cfg = load_json_config("camera_drift.json") if config is None else config
         marker_map = load_json_config(cfg["marker_map"]) if marker_map is None else marker_map
         self.points: dict[int, np.ndarray] = {
             int(key): np.array(value, dtype=float).reshape(4, 3) for key, value in marker_map.items() if key.isdigit()
@@ -60,11 +61,18 @@ class MarkerBoard:
         params.minMarkerPerimeterRate = 0.005
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.detector = cv2.aruco.ArucoDetector(dictionary, params)
+        # 비스듬한 시점에서 먼 보드 조각이 작고 어두워 1회 검출이 2~6개만 찾는다. 근거는 camera_drift.json `_basis_20261211`.
+        clip = float(cfg.get("detect_clahe_clip", 0.0))
+        tile = int(cfg.get("detect_clahe_tile", 8))
+        self.clahe = cv2.createCLAHE(clip, (tile, tile)) if clip > 0 else None
 
     def detect(self, frame: np.ndarray) -> Corners:
         if frame.shape[:2] != (self.projector.img_h, self.projector.img_w):
             return {}
-        corners, ids, _ = self.detector.detectMarkers(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self.clahe is not None:
+            gray = self.clahe.apply(gray)
+        corners, ids, _ = self.detector.detectMarkers(gray)
         if ids is None:
             return {}
         return {int(mid): c.reshape(4, 2).astype(float)

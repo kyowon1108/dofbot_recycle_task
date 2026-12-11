@@ -107,6 +107,8 @@ def _calib_dict_from(detector: LiveRibbonDetector) -> Dict[str, Any]:
 class YoloSceneDetector(SceneDetector):
     """기존 `LiveRibbonDetector`(YOLO26m-seg + 빈 색종이 3단 필터) 어댑터."""
 
+    supports_arm_mask: bool = True
+
     def __init__(self, detector: Optional[LiveRibbonDetector] = None) -> None:
         self.detector = detector or LiveRibbonDetector()
 
@@ -153,12 +155,12 @@ class YoloSceneDetector(SceneDetector):
         arm_joints_deg: Optional[Sequence[Optional[float]]] = None,
         arm_busy: bool = False,
     ) -> DetectionBatch:
-        del fast_only  # YOLO 경로는 단일 추론 경로만 사용한다.
-        del arm_joints_deg, arm_busy  # YOLO 경로는 팔 마스킹 미지원(기존 동작 유지).
+        del fast_only, arm_busy  # 단일 추론 경로. 호출자가 해당 프레임의 관절각을 검증한다.
         return self.detector.detect_frame(
             frame_bgr,
             occupied_sheets=occupied_sheets,
             use_state_judge=use_state_judge,
+            **({"arm_joints_deg": arm_joints_deg} if arm_joints_deg is not None else {}),
         )
 
     def reset_history(self) -> None:
@@ -400,6 +402,7 @@ class HybridSceneDetector(SceneDetector):
             frame_bgr,
             occupied_sheets=occupied_sheets,
             use_state_judge=use_state_judge,
+            arm_joints_deg=arm_joints_deg,
         )
         kept_yolo = [
             obj
@@ -496,7 +499,7 @@ class HybridSceneDetector(SceneDetector):
         out: List[Any] = []
         notes: List[str] = []
         for obj in kept_yolo:
-            if getattr(obj, "known_object", ""):
+            if getattr(obj, "kind", "") or getattr(obj, "known_object", ""):
                 out.append(obj)
                 continue
             tid = int(obj.track_id)
@@ -531,10 +534,13 @@ class HybridSceneDetector(SceneDetector):
     ) -> HybridDetectionBatch:
         merged_objects: List[Any] = []
         merged_fields: Dict[str, Dict[int, Any]] = {name: {} for name in _BATCH_ITEM_FIELDS}
+        arm_occluded_ids: set[int] = set()
         sources = [(yolo_batch, obj) for obj in kept_yolo] + [(ow_batch, obj) for obj in kept_ow]
         for new_id, (src_batch, obj) in enumerate(sources, start=1):
             old_id = int(obj.track_id)
             merged_objects.append(replace(obj, track_id=new_id))
+            if old_id in src_batch.arm_occluded_ids:
+                arm_occluded_ids.add(new_id)
             for field_name in _BATCH_ITEM_FIELDS:
                 src_map = getattr(src_batch, field_name)
                 if old_id in src_map:
@@ -566,6 +572,8 @@ class HybridSceneDetector(SceneDetector):
             sheet_filter_notes=sheet_filter_notes,
             rim_hints_cm=merged_fields["rim_hints_cm"],
             raw_material_evidence=merged_fields["raw_material_evidence"],
+            arm_mask_reason=yolo_batch.arm_mask_reason,
+            arm_occluded_ids=frozenset(arm_occluded_ids),
             latent_demoted_ids=latent_demoted_ids,
         )
 
@@ -643,6 +651,9 @@ class DetectorFactory:
                 keep = set(judge_cfg.task1_known_objects_keep)
                 kept_known = {k: v for k, v in dict(getattr(yolo_det, "task1_known_cfg", {}) or {}).items() if k in keep}
                 yolo_det.task1_known_cfg = kept_known
+            # Test2: 납작 봉지(snack_bag)로 나왔지만 형상이 맞지 않는 처음 보는 물체는 종류·이름 없이 other로 넘겨 CLIP이 재질을 정한다
+            # (configs/vision.json standing_box_pouch_guard.test2_defer_to_material_judge).
+            yolo_det.pouch_guard_defer_to_judge = True
             escalation = dict(vision_cfg.get("latent_vlm_escalation") or {})
             escalation.setdefault("plastic_enabled", True)
             return YoloClipSceneDetector(

@@ -1,0 +1,129 @@
+{
+  "_source": "2026-12-11 MuJoCo R12 동결안(experiments/20261211_mujoco/tuning/R12_policy_frozen.json) 중 사용자 지시로 실기에 가져갈 규칙만 남김. 근거: experiments/20261211_mujoco/REAL_TAKEAWAYS.md 3절",
+  "enabled": true,
+  "round_id": "R12_selected_for_real",
+  "fallback_to_working_on_plan_reject": true,
+  "repeats": 5,
+  "by_shape": {
+    "pack_lying_narrow": [
+      {
+        "id": "center_fb_z20_c28",
+        "primitive": "center_enclose",
+        "pad_height": {
+          "rule": "absolute_cm",
+          "value": 2.0
+        },
+        "j5": {
+          "rule": "object_aligned",
+          "value": 0.0
+        },
+        "close_width_cm": 2.8,
+        "approach": "top",
+        "allow_z_raise": true,
+        "profile_fallback": true,
+        "drop_above_grasp_tip_cm": 0.3
+      }
+    ],
+    "yakult_standing": [
+      {
+        "id": "side_rad_center_z425",
+        "primitive": "side_enclose",
+        "pad_height": {
+          "rule": "absolute_cm",
+          "value": 4.25
+        },
+        "j5": {
+          "rule": "horizontal"
+        },
+        "close_width_cm": 2.8,
+        "approach": "radial",
+        "radial_shift_cm": 0.0,
+        "allow_z_raise": false,
+        "profile_fallback": true,
+        "level_side_tolerance_cm": 0.3,
+        "level_side_max_pitch_deviation_deg": 90.0,
+        "max_closed_tip_z_cm": 99.0,
+        "upright_drop_max_tilt_deg": 12.0,
+        "drop_above_grasp_tip_cm": 0.3,
+        "_basis": "12-11 21:05 실기 TCP 6.60cm와 중심 외 이탈, 20:59 상단 빈손 두 번. 규격 8.5cm의 절반 4.25cm에서 시작하며 TCP 5.9cm 상한·패드 상향 금지. 보간 수평/방사 오차 0.3cm는 5cm 종이와 지름 4.2cm의 한쪽 여유 0.4cm 이내인 설계값. 실제 피치 수평 ±5°는 기존 대상 접근 가드의 5° 기준 크기를 적용한 설계값으로, 가파른 손바닥이 병을 미는 후보는 허용하지 않는다. 2.8cm 닫힘 폭·0.3cm 놓기 하단 여유는 R12 계승. 놓기 시 축 12° 상한은 바닥점과 상단 축으로 계산하며 병 반경 2.1cm 기준 하단 중심↔가장자리 높이 차가 0.44cm 미만인 임시 설계값. 실기 미확인.",
+        "_relax_basis_20261211": "21:41 6물체 실기: 수평 ±5°·TCP 5.9cm 상한 때문에 (2.2,16.3) 야쿠르트 집기 IK 해 없음 → 포기, 이웃 놓기까지 막음. 사용자 지시로 두 조건 해제(패드 4.25/3.85cm·중심 겨눔·패드 상향 금지는 유지)"
+      },
+      {
+        "id": "side_rad_center_z385",
+        "primitive": "side_enclose",
+        "pad_height": {
+          "rule": "absolute_cm",
+          "value": 3.85
+        },
+        "j5": {
+          "rule": "horizontal"
+        },
+        "close_width_cm": 2.8,
+        "approach": "radial",
+        "allow_z_raise": false,
+        "profile_fallback": true,
+        "level_side_tolerance_cm": 0.3,
+        "level_side_max_pitch_deviation_deg": 90.0,
+        "max_closed_tip_z_cm": 99.0,
+        "upright_drop_max_tilt_deg": 12.0,
+        "drop_above_grasp_tip_cm": 0.3,
+        "_basis": "중앙 4.25cm가 막힐 때 기존 grasp_z_raise_steps_cm의 0.4cm 간격을 반대로 적용한 하향 전용 후보. 나머지 한계는 side_rad_center_z425와 동일.",
+        "_relax_basis_20261211": "21:41 6물체 실기: 수평 ±5°·TCP 5.9cm 상한 때문에 (2.2,16.3) 야쿠르트 집기 IK 해 없음 → 포기, 이웃 놓기까지 막음. 사용자 지시로 두 조건 해제(패드 4.25/3.85cm·중심 겨눔·패드 상향 금지는 유지)"
+      }
+    ],
+    "yakult_lying": [
+      {
+        "id": "lying_low_z15_c30",
+        "primitive": "center_enclose",
+        "pad_height": {
+          "rule": "absolute_cm",
+          "value": 1.5
+        },
+        "j5": {
+          "rule": "object_aligned",
+          "value": 0.0
+        },
+        "close_width_cm": 3.0,
+        "approach": "top",
+        "allow_z_raise": true,
+        "profile_fallback": true,
+        "drop_above_grasp_tip_cm": 0.3
+      }
+    ]
+  },
+  "selection": {},
+  "_yakult_standing_basis": "서 있는 병은 정상/거꾸로와 반경에 무관하게 저상 정면 후보만 쓴다. 두 후보가 실패하면 기존 상단 파지로 폴백하지 않는다. 별도 실험 정책 enabled 토글은 이 안전 분기에 적용하지 않는다.",
+  "yakult_standing_legacy_fallback": true,
+  "_yakult_standing_legacy_fallback_basis": "2026-12-11 21:41 6물체 실기: (2.2,16.3) 세운 야쿠르트가 저상 후보 전부 IK 해 없음으로 포기, 이웃 종이팩 놓기도 막음. 사용자: '그 조건 풀어버리고 진행'. 저상 후보 실패 시 기존 규칙으로 재계획",
+  "yakult_standing_slant": {
+    "enabled": true,
+    "near_radius_cm": 0.0,
+    "pad_z_cm": [
+      6.0,
+      5.5,
+      6.5,
+      5.0
+    ],
+    "past_axis_cm": [
+      0.5,
+      0.0,
+      1.0
+    ],
+    "tilt_hints_deg": [
+      43.0,
+      40.0,
+      36.0,
+      32.0,
+      28.0,
+      24.0,
+      20.0,
+      17.0,
+      46.0,
+      50.0
+    ],
+    "close_width_cm": 2.8,
+    "_basis": "2026-12-11 22시 사용자: 규칙은 위치(반경)에 따라 달라야 함, 가까운 야쿠르트를 먼 거리 규칙으로 잡으려다 불가. 상대 조 pick_place_calib.py yakult 손교시(손끝 축+2.25cm, 높이 4.9cm, 수평 기준 피치 47°=수직 기준 43°, 집게 축이 병 꼭대기에서 교차)와 UPRIGHT_NEAR(손끝 3.7cm, 2.6cm, 피치 59.5°)를 우리 패드 중심 기준으로 환산(패드=손끝-1.6cm·공구축 → 축+1.2cm, z≈6.1cm). 전수 탐색: (-0.2,12.3)에서 수직 20~45° 감싸기 자세 616개 존재. near_radius 16cm·패드 z·축 이동·기울기 목록은 설계값(실기 미확인).",
+    "_tilt_basis": "Pi 서버 한계(서보 J3·J4>=0) 안 전수 탐색: r12.3 감싸기 자세 기울기 15~34°, r14 15~36°, r16.4 17~41° → 근거리는 더 가파르게(상대 조도 근거리에서 피치를 가파르게 바꿈). r9.2(-4,8.3)는 Pi 한계 안 자세 0개.",
+    "_near_radius_basis": "2026-12-11 22시 사용자: J3·J4 하한을 푼 뒤 가까운 야쿠르트도 기존 규칙(저상 수평 옆잡기→기존 규칙)으로 잡히는지 시험. 비스듬 감싸기는 실패 시 예비로만."
+  }
+}

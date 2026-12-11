@@ -222,6 +222,12 @@ function renderRibbonOverlay() {
 
 function renderVision(data) {
   STATE.vision = data || null;
+  const mapFrozen = Boolean(data?.live && data.map_frozen && !data.hand_teaching);
+  for (const overlayBadge of document.querySelectorAll("[data-map-frozen-badge]")) {
+    overlayBadge.hidden = !mapFrozen;
+    const label = mapFrozen ? `팔 가림 — 지도 고정 (${data.map_frozen_count}개)` : "";
+    if (overlayBadge.textContent !== label) overlayBadge.textContent = label;
+  }
   const badge = document.getElementById("badge-vision");
   const decBox = document.getElementById("live-decision-box");
   const list = document.getElementById("live-objects-list");
@@ -317,15 +323,16 @@ function renderVision(data) {
       const ikBadge = o.on_target_sheet ? "ok" : o.width_ok === false ? "warn" : o.ik_ok ? "info" : "err";
       const badgeLbl = isTarget ? "1순위" : o.width_ok === false ? "폭 초과" : o.ik_ok ? (isRim ? "림 가능" : isTaper ? "몸통 가능" : "가능") : "제외";
       const pTxt = postureKo[o.posture] || o.posture || "";
-      return `<li><button type="button" class="vision-row${isTarget ? " is-target" : ""}" data-track-id="${o.track_id}">
+      return `<li class="vision-item"><button type="button" class="vision-row${isTarget ? " is-target" : ""}" data-track-id="${o.track_id}">
         <span class="vision-row-main">
           <span class="vision-row-title"><span class="mat-dot is-${escapeHtml(o.material)}"></span>#${o.track_id} ${escapeHtml(matKo[o.material] || o.material)}(${escapeHtml(pTxt)})${knownChip}${confirmedChip} · ${confPct}%</span>
           <span class="vision-row-sub num">h=${Number(o.height_cm).toFixed(1)} · w=${Number(o.width_cm).toFixed(1)} · (${Number(o.x_cm).toFixed(1)}, ${Number(o.y_cm).toFixed(1)})cm · ${escapeHtml(ikTxt)}${escapeHtml(crowdTxt)}${escapeHtml(clipTxt)}</span>
         </span>
         <span class="badge badge-${ikBadge}">${badgeLbl}</span>
-      </button></li>`;
+      </button><button type="button" class="btn btn-sm btn-pick" data-pick-track-id="${o.track_id}">집기</button></li>`;
     })
     .join("");
+  renderPickControls();
 
   window.DOFBOT_TWIN?.updateObjects(objs, dec, showObjects);
   renderRibbonOverlay();
@@ -422,22 +429,63 @@ function renderTeach(robot) {
   if (!badge || !btnTorque || !btnResume || !btnSave) return;
   const online = !!robot?.online;
   const released = robot?.torque_released;
+  // 옛 Pi 서버(/torque 없음)는 torque_released 가 없다. /stop torque_off 로 대신 빼면 되돌릴 수 없어 토글을 끈다.
+  const unsupported = online && released !== true && released !== false;
+  const unknown = online && (robot?.torque_state === "unknown" || robot?.i2c_fault === true);
   if (!online) {
     setBadge(badge, "err", "로봇 꺼짐");
+  } else if (unsupported) {
+    setBadge(badge, "warn", "힘 토글 미지원 · 새 서버 배포·재시작 필요");
+  } else if (unknown) {
+    setBadge(badge, "err", "힘 상태 미확인 · 팔을 받치세요");
   } else if (released === true) {
     setBadge(badge, "warn", "힘 빠짐");
-  } else if (released === false) {
-    setBadge(badge, robot.resume_needed ? "warn" : "ok", robot.resume_needed ? "힘 들어감 · 재개 대기" : "힘 들어감");
   } else {
-    setBadge(badge, "info", "힘 상태 알 수 없음");
+    setBadge(badge, robot.resume_needed ? "warn" : "ok", robot.resume_needed ? "힘 들어감 · 재개 대기" : "힘 들어감");
   }
   btnTorque.textContent = released === true ? "힘 넣기" : "힘 빼기";
   btnTorque.setAttribute("aria-pressed", String(released === true));
   const blocked = STATE.teachBusy || !!robot?.busy;
-  btnTorque.disabled = !online || blocked;
-  btnTorque.title = robot?.busy ? "로봇이 이동 명령을 처리 중입니다" : "";
+  btnTorque.disabled = !online || unsupported || blocked || robot?.i2c_fault === true;
+  btnTorque.title = unsupported
+    ? "Pi 로봇 서버가 힘 토글(/torque)을 지원하지 않습니다. 새 서버 배포·재시작 필요"
+    : robot?.i2c_fault === true
+      ? "I2C 쓰기 실패 잠금: 현장 확인 뒤 Pi 로봇 서버 재시작 필요"
+      : robot?.busy
+        ? "로봇이 이동 명령을 처리 중입니다"
+        : "";
   btnResume.disabled = !online || blocked || !robot?.resume_needed;
   btnSave.disabled = !online || STATE.teachBusy;
+  renderTeachLimits(online && released === true ? robot?.joint_limits : null);
+}
+
+// 힘이 빠진 동안 관절별 명령 한계 안/밖(Pi /state limits_deg). 한계 밖이면 서보각을 어느 쪽으로 얼마나 옮길지 붙인다.
+function renderTeachLimits(rows) {
+  const list = document.getElementById("teach-limits");
+  if (!list) return;
+  if (!Array.isArray(rows) || !rows.length) {
+    list.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  const items = rows.map((r) => {
+    const li = document.createElement("li");
+    const range = `${r.lo}~${r.hi}`;
+    if (r.status === "in") {
+      li.className = "teach-limit";
+      li.textContent = `${r.joint} ${Number(r.deg).toFixed(1)}° 안`;
+    } else if (r.status === "below" || r.status === "above") {
+      li.className = "teach-limit is-out";
+      const way = r.status === "below" ? "키우기" : "줄이기";
+      li.textContent = `${r.joint} ${Number(r.deg).toFixed(1)}° 한계 밖 → ${r.need_deg}° 이상 ${way}(${range})`;
+    } else {
+      li.className = "teach-limit is-unread";
+      li.textContent = `${r.joint} 읽기 실패`;
+    }
+    return li;
+  });
+  list.replaceChildren(...items);
+  list.hidden = false;
 }
 
 function setTeachMsg(kind, text) {
@@ -500,16 +548,20 @@ async function runTeachAction(pendingText, action) {
 async function onTorqueClick(ev) {
   const trigger = ev.currentTarget;
   const turnOn = STATE.robot?.torque_released === true;
+  const holding = STATE.robot?.held_deg != null || STATE.robot?.hold_watch != null;
   const ok = await confirmTeach(
     turnOn ? "힘 넣기" : "힘 빼기",
     turnOn
-      ? "지금 자세 그대로 힘을 넣습니다. 관절이 한계 밖이면 서버가 거부합니다. 넣은 뒤에도 팔은 멈춰 있고, '이동 재개'를 눌러야 다시 움직일 수 있습니다."
-      : "팔이 중력으로 떨어질 수 있으니 손으로 받친 뒤 누르세요.",
+      ? "지금 자세 그대로 힘을 넣습니다. 관절이 한계 밖이면 서버가 거부합니다. 넣은 뒤 천천히 손을 떼며 팔이 처지는지 확인하세요. 팔은 멈춰 있고, '이동 재개'를 눌러야 다시 움직일 수 있습니다."
+      : "팔이 중력으로 떨어질 수 있으니 손으로 받친 뒤 누르세요." +
+          (holding ? " 쥔 물체가 떨어집니다(쥠 감시도 해제됩니다)." : ""),
     turnOn ? "힘 넣기" : "힘 빼기",
     trigger
   );
   if (!ok) return;
-  await runTeachAction(turnOn ? "힘 넣는 중..." : "힘 빼는 중...", () => postRobot("/api/robot/torque", { on: turnOn }));
+  await runTeachAction(turnOn ? "힘 넣는 중..." : "힘 빼는 중...", () =>
+    postRobot("/api/robot/torque", turnOn ? { on: true } : { on: false, confirm: "힘 빼기" })
+  );
 }
 
 async function onResumeClick(ev) {
@@ -521,6 +573,61 @@ async function onResumeClick(ev) {
   );
   if (!ok) return;
   await runTeachAction("이동 재개 요청 중...", () => postRobot("/api/robot/resume", { confirm: "재개" }));
+}
+
+// '이 물체 집기'(2026-12-11): 눌린 물체 하나만 실기로 집는다. 서버 규칙은 dashboard/robot_control.py pick_action.
+function setPickMsg(kind, text) {
+  const el = document.getElementById("pick-msg");
+  if (!el) return;
+  el.className = "teach-msg num" + (kind ? " is-" + kind : "");
+  el.textContent = text;
+}
+
+function renderPickControls() {
+  const running = !!STATE.pick?.running || STATE.pickBusy === true;
+  const online = !!STATE.robot?.online;
+  for (const btn of document.querySelectorAll(".btn-pick")) {
+    btn.disabled = running || !online;
+    btn.title = running ? "집기를 실행 중입니다" : !online ? "로봇 서버에 연결되지 않았습니다" : "";
+  }
+  const bar = document.getElementById("pick-bar");
+  if (bar) bar.hidden = !running;
+  const txt = document.getElementById("pick-bar-text");
+  if (txt) txt.textContent = STATE.pick?.pid ? `집기 실행 중 (pid ${STATE.pick.pid})` : "집기 실행 중";
+}
+
+async function onPickClick(btn) {
+  const tid = Number(btn.dataset.pickTrackId);
+  const obj = (STATE.vision?.objects || []).find((o) => o.track_id === tid);
+  if (!obj) return;
+  const matLabel = { paper: "종이", vinyl: "비닐", plastic: "플라스틱" }[obj.material] || obj.material;
+  const x = Number(obj.x_cm);
+  const y = Number(obj.y_cm);
+  const label = `#${obj.track_id} ${matLabel}`;
+  if (!window.confirm(`${label} (${x.toFixed(1)}, ${y.toFixed(1)}) 을 집을까요?`)) return;
+  STATE.pickBusy = true;
+  renderPickControls();
+  setPickMsg("", "집기 시작 요청 중...");
+  try {
+    const res = await postRobot("/api/robot/pick", { x_cm: x, y_cm: y, label });
+    setPickMsg("ok", res.message);
+  } catch (err) {
+    setPickMsg("err", "실패: " + err.message);
+  } finally {
+    STATE.pickBusy = false;
+    await refreshStatus();
+  }
+}
+
+async function onPickStopClick() {
+  try {
+    const res = await postRobot("/api/robot/pick_stop", {});
+    setPickMsg("ok", res.message);
+  } catch (err) {
+    setPickMsg("err", "정지 실패: " + err.message);
+  } finally {
+    await refreshStatus();
+  }
 }
 
 async function onPoseLabelSubmit(ev) {
@@ -674,6 +781,8 @@ async function refreshStatus() {
     renderCalibration(data.calibration);
     if (pose) renderTwinPose(pose);
     renderTeach(data.robot);
+    STATE.pick = data.pick || null;
+    renderPickControls();
     renderRules();
     renderModels(data.models);
     renderTasks(data.tasks);
@@ -789,7 +898,13 @@ document.addEventListener("DOMContentLoaded", () => {
     setVisionMode("task2_yolo_clip", ev.currentTarget.value);
   });
   loadVisionMode();
+  document.getElementById("btn-pick-stop")?.addEventListener("click", onPickStopClick);
   document.getElementById("live-objects-list")?.addEventListener("click", (ev) => {
+    const pickBtn = ev.target.closest(".btn-pick");
+    if (pickBtn) {
+      if (!pickBtn.disabled) onPickClick(pickBtn);
+      return;
+    }
     const btn = ev.target.closest(".vision-row");
     if (!btn) return;
     const tid = Number(btn.dataset.trackId);

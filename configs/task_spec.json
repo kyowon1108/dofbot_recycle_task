@@ -6,30 +6,57 @@
   "time_limit_basis": "2026-12-02 외부 LLM 공지: 타스크 종료 시간은 object당 1분(3개면 3분). 판 시간 한도 = time_limit_per_object_s × 물체 수. 물체 수는 run_real_round.py --n-objects(기본 default_n_objects = small set 3개, 6개 set은 --n-objects 6 → 360s)",
   "human_intervention_allowed": false,
   "workspace_arc": {
-    "center_cm": [0.0, 4.8],
+    "center_cm": [
+      0.0,
+      4.8
+    ],
     "radius_cm": 23.0,
     "basis": "2026-11-18 자 실측 (앞 나무 상자 앞면 중심 y=4.8cm)"
   },
-  "materials": ["paper", "vinyl", "plastic"],
+  "materials": [
+    "paper",
+    "vinyl",
+    "plastic"
+  ],
   "task1_known_objects": {
     "_basis": "2026-12-10 Task1 신규 2종. 탑뷰 빠른 경로(YOLO만, 깊이 없음)는 재질 규칙으로 높이를 정해 종이=종이공(최대 4.8cm), 비닐=납작 봉지(최대 2.6cm)로만 본다. 그래서 같은 재질의 신규 물체를 마스크 색으로 구분해 실측 규격 높이를 쓴다. 규격은 사용자 실측(종이팩 높이 12, 바닥 5x3.5cm / 초코파이 12x8.5cm, 두께 규격 3.5cm, 현재 부푼 상태 약 5cm). 색 문턱은 experiments/20261210_yolo_new_objects/scripts/pseudo_label.py 의사라벨 규칙과 같다. 서 있음/누움 판정 근거: 1차 평면 투영 길이/폭 비가 서 있는 팩 1.20~1.25(실기 프레임 193837, img_0010), 누운 팩 1.86~2.78(img_0024, img_0026, img_0040).",
     "paper_pack": {
       "label_ko": "보라색 종이팩 음료",
       "material": "paper",
-      "hue_range": [135, 172],
+      "hue_range": [
+        135,
+        172
+      ],
       "min_hue_frac": 0.08,
       "_min_hue_frac_basis": "탑뷰 52장+실기 1장: 팩 보라 비율 0.12~0.74(흰 면이 위면 0.12~0.13), 종이공 0.00~0.01",
-      "size_cm": [5.0, 3.5, 12.0],
+      "size_cm": [
+        5.0,
+        3.5,
+        12.0
+      ],
+      "standing_top_mask_fit": {
+        "min_iou": 0.85,
+        "max_side_rel_error": 0.12,
+        "min_lying_iou_gain": 0.05,
+        "_basis": "2026-12-11 사용자 실측 버그: 세운 12cm 보라 팩을 누운 것으로 보고 바닥보다 약 8cm 멀리 투영. 이름·v14 세움이 일치하고 전체 세움 직육면체를 맞추지 못할 때만, h=12cm로 역투영한 윗면 치수가 양쪽 모두 규격 ±12%이고 고정 규격 마스크 IoU가 0.85 이상이면 바닥 XY로 내린다. 누움 맞춤이 있으면 IoU를 0.05 이상 이겨야 한다. 문턱은 합성 검증의 보수적 초깃값(추정), 실제 부분 마스크 검증은 미확인."
+      },
       "standing_max_aspect": 1.6,
       "lying_wide_face_min_width_cm": 4.4
     },
     "chocopie": {
       "label_ko": "초코파이 비닐봉지",
       "material": "vinyl",
-      "hue_range_wrap": [172, 8],
+      "hue_range_wrap": [
+        172,
+        8
+      ],
       "min_hue_frac": 0.05,
       "_min_hue_frac_basis": "탑뷰 52장: 초코파이 빨강 비율 0.37~0.91, 뒤집혀 뒷면이 보이면 0.06~0.09. 투명 비닐 0.00~0.02",
-      "size_cm": [12.0, 8.5, 3.5],
+      "size_cm": [
+        12.0,
+        8.5,
+        3.5
+      ],
       "pouch_height_cm": 4.5,
       "duplicate_min_overlap_ratio": 0.3,
       "grasp": "center",
@@ -50,26 +77,58 @@
       "_grasp_basis": "2026-12-10 사용자 지시: 초코파이는 모서리 집기(flat_pouch_edge_pinch) 대신 봉지 중앙으로 가서 꽉 집는다. 높이 규격을 줬으므로 중앙 파지(비닐 pad_z·닫힘 폭은 orchestrator.json materials.vinyl)를 쓴다.",
       "_duplicate_basis": "v12가 봉지를 빨강 몸통·투명 창 두 조각으로 낼 때(img_0026: 두 중심 1.3cm 차이) 색 확인 안 된 같은 재질 조각을 지운다. 같은 장면의 다른 비닐(투명 봉지)은 발자국이 거의 안 겹친다.",
       "_pouch_height_basis": "규격 3.5cm와 사용자 관찰(부푼 상태 약 5cm)의 중간. 비닐 파지 패드는 orchestrator.json materials.vinyl.pad_z 1.5cm 고정이라 이 값은 자세·충돌 판단에만 쓰인다."
+    },
+    "yakult": {
+      "label_ko": "야쿠르트 용기 (65ml)",
+      "material": "plastic",
+      "hue_range": [
+        25,
+        85
+      ],
+      "min_hue_frac": 0.2,
+      "_basis": "Task1에서만 v14 bottle 클래스와 마스크 초록·노랑을 함께 확인한다. H 25~85는 experiments/20261211_yolo_kindpose/scripts/propose_kind.py의 라벨 범위. 기존 Task1 색 비율 함수로 저장 장면을 재생했을 때 평가 20장의 해당 병 최소 0.390, 요플레 최대 0.054 사이에서 0.20 선택. 다른 조 조명·유사 라벨 식별은 미확인.",
+      "known_upright_refit": {
+        "enabled": true,
+        "min_iou": 0.7,
+        "bias_radial_cm": 0.0,
+        "bias_tangent_cm": 0.0,
+        "_basis": "2026-12-11 색종이 실측(야쿠르트를 세 색종이 중앙에 세움, 카메라 GET만, 각 5회): 일반 3D 맞춤 검출 중심이 방사 +0.37~+0.94cm, 접선 -0.30~-0.48cm 일정하게 치우침. 주황에서는 둔덕(mound, 높이 0.6~3.4cm)으로 잘못 맞춤. 종류를 확인한 세운 야쿠르트는 규격(지름 4.2, 높이 8.5cm) 원기둥으로 위치만 다시 맞춘다. min_iou 0.8은 일반 맞춤 실측 IoU 0.92~0.97보다 낮은 정상성 하한(추정). bias는 재맞춤 후 다시 잰 평균 치우침",
+        "_measured_20261211": "재맞춤 후 같은 사진 3장: 방사 +0.09/-0.13/-0.04cm, 접선 +0.05/-0.03/+0.49cm(평균 방사 -0.03, 접선 +0.17). 일정 치우침이 사라져 bias는 0 유지. 고정 원기둥 IoU 0.81~0.88(실물 허리가 잘록해 일반 맞춤보다 낮음) → min_iou 0.7(추정)"
+      }
     }
   },
   "small_set_objects": {
     "paper": {
       "label_ko": "A4 종이공",
-      "approx_size_cm": [5.2, 4.8, 4.5],
+      "approx_size_cm": [
+        5.2,
+        4.8,
+        4.5
+      ],
       "sheet_color": "blue",
       "prompt_en": "pick up the paper ball and put it in the blue sheet",
       "sim_prompt_legacy": "pick up the paper ball and put it in the paper bin"
     },
     "vinyl": {
       "label_ko": "묶인 비닐 봉지",
-      "approx_size_cm": [10.0, 7.0, 4.0],
+      "approx_size_cm": [
+        10.0,
+        7.0,
+        4.0
+      ],
       "sheet_color": "green",
       "prompt_en": "pick up the vinyl bag and put it in the green sheet",
       "sim_prompt_legacy": "pick up the plastic bag and put it in the vinyl bin"
     },
     "plastic": {
       "label_ko": "야쿠르트 용기 (65ml)",
-      "approx_size_cm": [4.2, 4.2, 8.4],
+      "approx_size_cm": [
+        4.2,
+        4.2,
+        8.4
+      ],
+      "measured_height_cm": 8.5,
+      "_measured_height_basis": "사용자 실측 8.4~8.6cm, 2026-12-11. Task1 야쿠르트는 가운데 값 8.5cm, 단면은 종전 근사 4.2×4.2cm(단면 실측 미확인). 세우면 높이, 누우면 발자국 장변으로 사용한다.",
       "sheet_color": "orange",
       "prompt_en": "pick up the yakult bottle and put it in the orange sheet",
       "sim_prompt_legacy": "pick up the yakult bottle and put it in the plastic bin"
@@ -79,6 +138,29 @@
   "scoring_priority": "직접 구현(규칙/학습 정책/로컬 모델)이 외부 LLM 공조보다 가산점",
   "height_rules": {
     "_basis": "탑뷰 빠른 경로(YOLO만, 깊이 없음)의 재질 규칙 높이. 종전 live_detector.estimate_height_and_posture 하드코딩 상수를 옮겼다.",
+    "unknown_bottle_max_axis_cm": 8.6,
+    "_unknown_bottle_max_axis_basis": "2026-12-11 사용자 정보: 다른 조 요구르트병은 Task1 야쿠르트(사용자 실측 8.4~8.6cm)와 비슷하거나 더 낮을 수 있다. 미확인 bottle의 세운 높이/누운 장변에 상한만 적용한다. 타 조 병 규격 실측 미확인.",
+    "oblique_cup": {
+      "base_diameter_cm": 5.07,
+      "rim_diameter_cm": 6.58,
+      "upright_height_cm": 6.2,
+      "lying_axis_length_cm": 7.4,
+      "_basis": "재개 지시서의 요플레 바닥·입구와 누운 상태 길이 기록. 6.2cm는 종전 정립 규칙값(실측 미확인), 7.4cm는 누운 장변 기록이어서 동일 캘리퍼 축 방향 값인지는 미확인.",
+      "known_lying_refit": {
+        "enabled": true,
+        "min_iou": 0.6,
+        "flange_size_cm": [
+          6.0,
+          6.0
+        ],
+        "_basis": "2026-12-11 실기 재생(scratchpad cup.jpg): 일반 3D 맞춤이 뚜껑 판까지 덮으려고 길이 4.1·지름 6.6cm 원통(축 22.8°)을 골라 빨간 바닥이 축 가운데(-0.44cm)로 계산되어 방향 미확인 → 누운 요플레 전략 전부 꺼짐. 규격(길이 7.4, 바닥 5.07, 입구 6.58) 고정 시 축 292.8°, 빨간 바닥 축 끝 4.16cm로 방향 확정(IoU 0.68, 판 미포함). Task1(YOLO 누운 컵, CLIP 위임 아님)에서만 적용. flange_size_cm은 입구 사각 뚜껑 판 [가로, 세로] 사용자 실측 대기, min_iou 0.6은 판 미포함 0.68보다 낮은 정상성 하한(추정)",
+        "body_diameter_cm": 4.5,
+        "length_cm": 5.0,
+        "_measured_20261211": "사용자 실측(2026-12-11 23시): 바닥 지름 4.5cm 원, 몸통은 곧은 원기둥, 입구 끝에만 6×6cm 정사각 뚜껑 판(두께 거의 0), 세운 높이(판 포함) 5.0cm. 기존 base/rim 5.07/6.58·누운 길이 7.4는 다른 규칙이 쓰므로 그대로 두고 재맞춤에만 이 값을 쓴다",
+        "direction_tie_iou": 0.01,
+        "_direction_tie_basis": "2026-12-11 저장 사진 7장(누운 요플레, 옆·로봇쪽·대각) 재생: 판 방향 판정 7/7이 사진과 일치(판 쪽 점수 우위 0.019~0.172). 일반 기본 0.02로는 우위 0.019 장면(실제 정답)이 모호 처리돼 0.01로 낮춤"
+      }
+    },
     "vinyl": {
       "rule_width_cap_cm": 6.5,
       "rule_factor": 0.34,

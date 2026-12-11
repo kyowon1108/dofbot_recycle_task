@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import LKW_robot as R
 import LKW_safety as SF
+from pi import LKW_armlib_i2c as I2C
 from pi.LKW_armlib_i2c import ArmLibI2C, BusWriteError
 
 # 쥠 유지 여유(2026-11-30, JMK 요청 JMK_LKW_요청_집게쥠_20261128.md A·B). 쥔 뒤 J6 명령은 멈춤각 + hold_extra 까지만.
@@ -44,6 +45,15 @@ LADDER_MAX = 2          # 한 이동에서 회수 사다리를 돌리는 횟수 
 STAGE_LIMIT = 40       # 단계 수 상한(180° 이동도 약 20단계)
 STREAM_MAX_POINTS = 12  # /stream 경유점 수 상한(놓기 연쇄는 최대 4점: 올림·손목 회전·위·놓는 높이)
 HOLD_MIN_START = 40.0   # 이보다 열린 집게는 쥔 것이 아니다(열림 30°, 빈 집게 유지 판정 제외)
+# 2026-12-11 사용자 승인: 세운 종이팩 넓은 열림 옆잡기를 위해 J6 하한 10→5°(JYH 하드스톱 실측 약 2°에서 3° 안쪽).
+# 원본 LKW_robot.py 는 읽기 전용이라 서버 프로세스에서만 덮어쓴다. LKW_safety 도 R.LIMITS 를 호출 시점에 읽으므로 같이 적용된다.
+J6_MIN_OVERRIDE = 5
+R.LIMITS = [(min(b[0], J6_MIN_OVERRIDE), b[1]) if i == 5 else tuple(b) for i, b in enumerate(R.LIMITS)]
+# 2026-12-11 22시 사용자 승인: 가까운 물체(반경 9~15cm) 수직 파지를 위해 J3·J4 하한 0→-25°.
+# 근거: 공식 Arm_Lib.Arm_serial_servo_write 는 각도 범위 검사가 없다(Pi ~/.local/lib/armlib_bus1 확인), 0° 하한은
+# 2026-11-23 팀 결정. JYH 하드스톱 실측 J3≈-57°·J4≈-50°보다 25° 이상 안쪽, 12-07 토크 ON J3 -17° 실측 통과(J4 음수 미실측).
+J34_MIN_OVERRIDE = -25
+R.LIMITS = [(min(b[0], J34_MIN_OVERRIDE), b[1]) if i in (2, 3) else tuple(b) for i, b in enumerate(R.LIMITS)]
 LIMITS = tuple(tuple(v) for v in R.LIMITS)   # 맥북 LKW_robot 과 같은 값(2026-11-22 J3·J4 음수 허용)
 # 방향별 추종 모자람(도). 2026-11-18 LKW 실측: 대기 자세 (4,12,10)cm 근처에서 1° 계단 명령 후 0.4초 읽기.
 #   각도를 올리는 명령은 J2 1.0~1.6, J3 1.7~1.8, J4 0.7~0.9 모자라게 멈추고, 내리는 명령은 0.1~0.4 남는다.
@@ -71,9 +81,24 @@ TORQUE_GAP_S = 0.05      # 마지막 I2C 읽기 → 토크·유지 쓰기 간격
                          # 두 번 보내자 적용(같은 날 집게 2차 시험에서 간격 효과는 기각 → 원인 미확인, 절차만 따른다)
 TORQUE_REPEAT = 2        # 토크 레지스터를 같은 값으로 보내는 횟수(hand_guide·hand_resume 모두 두 번)
 TORQUE_ON_HOLD_MS = 500  # 힘 넣기 직전 '지금 실측 자세' 목표의 이동 시간(LKW_hand_resume.py 500ms, hand_guide 1000ms)
-TORQUE_ON_CHECK_S = 1.0  # 힘 넣은 뒤 다시 읽기까지 기다림(LKW_hand_resume.py "토크 켬 → 1초 뒤"). 튐 기록용, 판정에 쓰지 않는다
+                         # 이 목표를 TORQUE_GAP_S 간격으로 TORQUE_REPEAT 번 쓴 뒤 토크를 켠다(12-10 검토 지적 4)
+TORQUE_ON_CHECK_S = 0.1  # 힘 넣은 뒤 다시 읽기까지 기다림(12-10 검토 지적 4 "약 0.1초"). 실측 필요
+# 힘 넣은 뒤 확인·/resume 허용 관절 변화 상한(°). 초기값 3°(12-10 검토 지적 4), 이 서버의 도착 잔차 기준(/path 3°)과 같은 크기.
+# 실측 필요: 11-22 기록(over_residual 주석)에 하중 받는 J2·J3 가 공중에서 3~4.5° 처진 사례가 있어 오탐할 수 있다(추정).
+TORQUE_ON_DRIFT_MAX_DEG = 3.0
+TORQUE_ON_CONFIRM = "힘 넣기"   # 맥 hw_client.TORQUE_ON_CONFIRM 과 같아야 한다(tests/test_pi_torque_server.py 가 대조)
 TORQUE_OFF_REASON = "힘 빼기(손 교시)"
-TORQUE_ON_REASON = "힘 넣음 · 이동 재개 확인 대기"
+TORQUE_ON_REASON = "힘 넣음 · 이동 재개 확인 대기"   # 맥 hw_client.TORQUE_ON_STOP_REASON 과 같아야 한다
+TORQUE_DRIFT_REASON = "힘 넣은 뒤 관절 움직임 감지 · 힘 상태 미확인"
+# 제조사 I2C 공칭 동작 구간(각도 변환은 LKW_armlib_i2c.counts_to_deg). 명령 한계나 기계 하드스톱 실측값이 아니다.
+# Yahboom DOFBOT-Pi /8429: J5 0~270°, 나머지 0~180°. 규격 밖의 접힘 실측값까지 토크 예외를 확대하지 않는다.
+TORQUE_NOMINAL_RAW = ((900, 3100),) * 4 + ((380, 3700), (900, 3100))
+TORQUE_SCAN_MAX_S = 0.2   # /state 와 같은 신선도 상한. 토크 제어에는 캐시를 쓰지 않는다.
+TORQUE_RECOVER_STEP_DEG = 3.0   # 설계 상한. 판독이 끊겨도 이미 보낸 짧은 구간만 남긴다.
+TORQUE_RECOVER_MS_PER_DEG = 4 * R.MS_PER_DEG   # 일반 경로 최소 시간의 4배. 실기 속도 미확인.
+TORQUE_RECOVER_DRIFT_DEG = SETTLE_TOL   # 단계 도착·고정 관절 판독 허용치(기존 정착 기준).
+TORQUE_RECOVER_MAX_S = 12.0   # 동기 HTTP 복귀의 상한. 맥 클라이언트는 15초 이상 기다린다.
+TORQUE_RECOVER_FAIL_REASON = "한계 복귀 중단 · 힘 상태 확인 필요"
 
 
 STAGE_POLICIES = ("all", "risk", "off")   # off: 분할 안 함 — 무반응 원인 대조 시험 전용(2026-12-06), 과제 실행에 쓰지 않는다
@@ -163,6 +188,10 @@ class MotionBusy(ValueError):
     """다른 이동을 기다리지 않고 호출자에게 거부를 돌려준다."""
 
 
+class TorquePoseError(ValueError):
+    """힘 넣기·복귀에 쓸 신선한 실측 자세가 없다."""
+
+
 class Servos:
     def __init__(
         self,
@@ -183,6 +212,12 @@ class Servos:
         self.stop_event = threading.Event()
         self.reason = None
         self.torque_released = False
+        # 힘 상태 "on"|"off"|"unknown"(2026-12-10 검토 지적 3). 시작할 때는 원본처럼 힘이 들어가 있다고 본다(torque_released=False 와 같은 가정).
+        # unknown: 토크·목표 쓰기 실패 또는 힘 넣은 뒤 확인 읽기에서 움직임/읽기 실패. 이때 /resume 은 거부한다.
+        self.torque_state = "on"
+        self.torque_on_pose = None   # /torque 힘 넣기 때 쓴 실측 자세. /resume 이 지금 자세와 대조한다
+        self.torque_cancel = threading.Event()  # 정지 잠김을 유지하면서 복귀 경로만 취소한다.
+        self.torque_recovering = False
         self.last_hold = None
         self.auto = False
         self.active_attempt = False
@@ -257,6 +292,14 @@ class Servos:
                 stop_reason=self.reason,
                 stop_result=self.last_hold,
                 torque_released=self.torque_released,   # 힘 빠짐(/stop torque_off·/torque off). 2026-12-10 추가
+                torque_state=self.torque_state,         # "on"|"off"|"unknown"(쓰기 실패·힘 넣은 뒤 움직임)
+                i2c_fault=self.driver is not None and self.driver.fault is not None,   # I2C 쓰기 실패 잠금(재시작 전까지)
+                torque_on_pose=self.torque_on_pose,
+                torque_recovering=self.torque_recovering,
+                recovery_needed=bool(self.torque_state == "on" and self.reason == TORQUE_ON_REASON
+                                     and self.torque_on_pose is not None
+                                     and not self.in_command_limits(self.torque_on_pose)),
+                limits_deg=[list(b) for b in LIMITS],   # 일반 명령 한계(대시보드가 힘 빠진 동안 한계 안/밖 표시)
                 read_mono=read_at,
                 bus_trace=self.bus_trace.copy(),
                 motor_protocol=1,
@@ -1085,8 +1128,11 @@ class Servos:
 
     def stop(self, reason="사용자 정지", release=False):
         # 진행 중의 command_lock이나 전체 이동 시간이 끝나기를 기다리지 않는다.
+        self.torque_cancel.set()
         self.stop_event.set()
         with self.io_lock:
+            self.torque_cancel.set()
+            self.stop_event.set()
             if self.simulated_segment is not None:
                 self.read_angles()
                 self.simulated_segment=None
@@ -1108,9 +1154,21 @@ class Servos:
                         self.driver.torque_off()
                     except BusWriteError:
                         self.last_hold = "토크 해제 여부 미확인"
+                        self.torque_state = "unknown"
                         raise
                 self.torque_released = True
+                self.torque_state = "off"
+                self.torque_on_pose = None
                 self.last_hold = "토크 해제 요청"
+            elif self.torque_recovering or (self.torque_on_pose is not None
+                                            and not self.in_command_limits(self.torque_on_pose)):
+                try:
+                    q, raw = self.read_torque_pose()
+                except TorquePoseError:
+                    self.last_hold = "유지 명령 불가 · 현장 즉시 확인"
+                else:
+                    self.write_torque_pose(q, raw, 1)
+                    self.last_hold = "현재 자세 유지 요청"
             else:
                 q, _ = self.read_angles()
                 # 정지는 실측 그대로 유지한다. 오래된 값이나 한계 안으로 자른 값은 보내지 않는다.
@@ -1621,51 +1679,260 @@ class Servos:
                                  "도착 잔차 %.1f° (그 자리 유지, 잠그지 않음, 연속 %d회)" % (maximum, self.over_streak)),
                     residual_max_deg=round(maximum, 2))
 
+    @staticmethod
+    def in_command_limits(q):
+        return len(q) == len(LIMITS) and all(valid_angle(v, b) for v, b in zip(q, LIMITS))
+
+    def read_torque_pose(self):
+        """io_lock 안에서 한 번 새로 읽는다. 각도는 반올림 전 raw tick과 함께 쓴다."""
+        start = time.monotonic()
+        q, _ = self.read_angles()
+        unread = ["J%d" % (i + 1) for i, v in enumerate(q) if not valid_angle(v, (-math.inf, math.inf))]
+        if unread or len(q) != len(LIMITS):
+            raise TorquePoseError("관절을 다 읽지 못해 힘 넣기·복귀를 중단합니다: %s" % ", ".join(unread))
+        if self.last_read_at is None or not start <= self.last_read_at <= start + TORQUE_SCAN_MAX_S:
+            raise TorquePoseError("관절 판독이 오래되어 힘 넣기·복귀를 중단합니다.")
+        raw = ([row.raw for row in self.driver.read_trace] if self.driver else
+               [I2C._counts(i, v) for i, v in enumerate(q, 1)])
+        if len(raw) != len(LIMITS):
+            raise TorquePoseError("여섯 관절의 raw 판독이 없어 힘 넣기·복귀를 중단합니다.")
+        bad = ["J%d %.1f°" % (i, v) for i, (v, bounds) in enumerate(zip(q, TORQUE_NOMINAL_RAW), 1)
+               if not valid_angle(raw[i - 1], bounds)
+               or not valid_angle(v, sorted(I2C.counts_to_deg(i, tick) for tick in bounds))]
+        if bad:
+            raise TorquePoseError("서보 공칭 범위 밖이라 힘 넣기·복귀를 중단합니다: %s" % ", ".join(bad))
+        return q, raw
+
+    def write_torque_pose(self, q, raw, ms, axes=None):
+        """검증한 raw 목표만 보낸다. 유지 시에는 읽은 6축 tick 그대로, 복귀 시에는 지정 축만 쓴다."""
+        if self.driver is None:
+            for i in range(6) if axes is None else axes:
+                self.angles[i] = q[i]
+            return
+        if len(raw) != len(LIMITS) or not all(valid_angle(v, bounds) for v, bounds in zip(raw, TORQUE_NOMINAL_RAW)):
+            raise TorquePoseError("서보 공칭 범위 밖의 raw 목표를 보내지 않습니다.")
+        if axes is None:
+            frames = [I2C.BusFrame(I2C.GROUP_TIME, I2C._word(ms)),
+                      I2C.BusFrame(I2C.GROUP_GOAL, [b for tick in raw for b in I2C._word(tick)])]
+            cancelled, gap = (lambda: False), 0.0
+        else:
+            frames = [I2C.BusFrame(I2C.SINGLE_BASE + i + 1, I2C._word(raw[i]) + I2C._word(ms)) for i in axes]
+            cancelled, gap = self.torque_cancel.is_set, I2C.AXIS_GAP_S
+        try:
+            self.driver._write(frames, cancelled, gap)
+            self.quiet_until = 0.0
+        except BusWriteError:
+            self.torque_state = "unknown"
+            self.reason = "I2C 쓰기 실패: 자세 유지·복귀 적용 여부 미확인"
+            self.last_hold = "유지 명령 불가 · 현장 즉시 확인"
+            raise
+        finally:
+            trace = self.driver.last_write
+            if trace is not None:
+                self.bus_trace.append(trace._asdict())
+                self.bus_trace = self.bus_trace[-32:]
+
+    def resume_precheck(self):
+        if not self.supervised or not self.motion_authorized or self.auto or self.once is not None:
+            raise ValueError("감독 모드에서만 재개합니다.")
+        if self.driver and self.driver.fault is not None:
+            raise ValueError("I2C 쓰기 실패 잠금: 현장 확인이 필요합니다.")
+        if self.torque_released:
+            raise ValueError('힘이 빠진 상태입니다. 먼저 /torque {on:true, confirm:"힘 넣기"} 로 힘을 넣으세요.')
+        if self.torque_state != "on":
+            raise ValueError("힘 상태 미확인(%s). 팔을 받친 채 힘 빼기 → 힘 넣기를 다시 하세요." % self.reason)
+
+    def finish_resume(self, q, *, recovered_axes=()):
+        old = self.reason
+        self.torque_on_pose = None
+        self.stop_event.clear()
+        self.read_only = False
+        self.reason = None
+        self.last_hold = None
+        self.over_streak = 0
+        self.slip = None
+        self.resumes = getattr(self, "resumes", 0) + 1
+        return dict(ok=True, resumed_from=old, actual_deg=q, resumes=self.resumes,
+                    recovered_axes=[i + 1 for i in recovered_axes], recovery_needed=False)
+
     def resume(self, body):
         """POST /resume {confirm:"재개"}: 감독 모드에서 사람이 확인한 뒤 정지 잠김을 푼다(2026-11-22).
         자동 세션·1회 승인(--once)·힘이 빠진 동안에는 풀지 않는다. 힘이 빠졌으면 /torque {on:true} 로 먼저 힘을 넣는다
-        (2026-12-10. 전에는 토크 해제 뒤 서버 재시작만 가능했다)."""
+        (2026-12-10. 전에는 토크 해제 뒤 서버 재시작만 가능했다). 힘 상태가 unknown 이거나, /torque 로 힘을 넣을 때의 자세와
+        지금 자세가 TORQUE_ON_DRIFT_MAX_DEG 넘게 다르면(처짐·튐) 거부한다(12-10 검토 지적 4)."""
         if body.get("confirm") != "재개":
             raise ValueError('confirm 에 "재개" 가 필요합니다.')
         with self.io_lock:
-            if not self.supervised or not self.motion_authorized or self.auto or self.once is not None:
-                raise ValueError("감독 모드에서만 재개합니다.")
-            if self.driver and self.driver.fault is not None:
-                raise ValueError("I2C 쓰기 실패 잠금: 현장 확인이 필요합니다.")
-            if self.torque_released:
-                raise ValueError('힘이 빠진 상태입니다. 먼저 /torque {on:true, confirm:"힘 넣기"} 로 힘을 넣으세요.')
+            self.resume_precheck()
             if self.command_lock.locked():
                 raise ValueError("이동이 끝나지 않았습니다.")
-            old = self.reason
             q = self.fresh_angles() if self.driver else list(self.angles)
             if any(v is None for v in q):
                 raise ValueError("관절을 읽지 못해 재개하지 않습니다.")
-            self.stop_event.clear()
-            self.read_only = False
-            self.reason = None
-            self.last_hold = None
-            self.over_streak = 0
-            self.slip = None
-            self.resumes = getattr(self, "resumes", 0) + 1
-            return dict(ok=True, resumed_from=old, actual_deg=q, resumes=self.resumes)
+            if self.torque_on_pose is not None:
+                moved = ["J%d %+.1f°" % (i + 1, a - b) for i, (a, b) in enumerate(zip(q, self.torque_on_pose))
+                         if abs(a - b) > TORQUE_ON_DRIFT_MAX_DEG]
+                if moved:
+                    raise ValueError("힘을 넣을 때 자세에서 %g° 넘게 움직였습니다: %s. 팔을 받친 채 힘 빼기 → 힘 넣기를 다시 하세요."
+                                     % (TORQUE_ON_DRIFT_MAX_DEG, ", ".join(moved)))
+            if not self.in_command_limits(q) or (self.torque_on_pose is not None
+                                                 and not self.in_command_limits(self.torque_on_pose)):
+                raise ValueError("일반 재개는 관절 한계 안에서만 가능합니다. 힘 넣기 뒤 한계 복귀를 사용하세요.")
+            return self.finish_resume(q)
+
+    def recover_torque(self, body):
+        """사람이 별도로 승인한 한계 복귀. 일반 /resume 은 이동을 보내지 않는다."""
+        if body.get("confirm") != "재개":
+            raise ValueError('confirm 에 "재개" 가 필요합니다.')
+        with self.motion_slot():
+            with self.io_lock:
+                self.resume_precheck()
+                held = self.torque_on_pose
+                if (held is None or self.in_command_limits(held) or self.reason != TORQUE_ON_REASON
+                        or not self.stop_event.is_set() or not self.read_only):
+                    raise ValueError("한계 밖 자세에서 힘을 넣고 정지한 경우에만 한계 복귀를 합니다.")
+                if self.held_deg is not None or self.watch is not None:
+                    raise ValueError("쥔 물체 감시 중에는 한계 복귀를 하지 않습니다.")
+                q, raw = self.read_torque_pose()
+                if any(abs(a - b) > TORQUE_RECOVER_DRIFT_DEG for a, b in zip(q, held)):
+                    raise TorquePoseError("힘을 넣은 자세에서 관절이 움직여 복귀를 거부합니다.")
+                axes = [i for i, (v, bounds) in enumerate(zip(held, LIMITS)) if not valid_angle(v, bounds)]
+                if any(not valid_angle(q[i], bounds) and i not in axes for i, bounds in enumerate(LIMITS)):
+                    raise TorquePoseError("힘을 넣은 뒤 다른 관절이 한계를 벗어나 복귀를 거부합니다.")
+                self.torque_recovering = True
+                scene = self.scene
+            try:
+                return self.run_torque_recovery(q, raw, axes, scene)
+            finally:
+                with self.io_lock:
+                    self.torque_recovering = False
+
+    def run_torque_recovery(self, q, raw, axes, scene):
+        fixed = list(q)
+        commanded_axes = set()
+        deadline = time.monotonic() + TORQUE_RECOVER_MAX_S
+        try:
+            while True:
+                with self.io_lock:
+                    if time.monotonic() >= deadline:
+                        raise TorquePoseError("한계 복귀 시간이 끝나 중단합니다.")
+                    if self.torque_cancel.is_set() or self.scene is not scene or self.watch is not None or self.held_deg is not None:
+                        raise TorquePoseError("정지 요청 또는 장면·쥠 상태 변경으로 한계 복귀를 중단합니다.")
+                    goal = list(q)
+                    moving = [i for i in axes if not valid_angle(q[i], LIMITS[i])]
+                    for i in moving:
+                        lo, hi = LIMITS[i]
+                        goal[i] = lo + STRICT_PLACE_TOL if q[i] < lo else hi - STRICT_PLACE_TOL
+                    delta = max(abs(a - b) for a, b in zip(q, goal))
+                    duration = max(1, math.ceil(delta * TORQUE_RECOVER_MS_PER_DEG))
+                    # 기존 전체 경로 검사(카메라·바닥·베이스·장애물 포함)를 우회하지 않는다.
+                    # 전송할 짧은 단계는 방금 검사한 q→goal 직선의 앞부분이다.
+                    R.check_motion(q, goal, duration, scene)
+                    if self.torque_cancel.is_set():
+                        raise TorquePoseError("정지 요청으로 한계 복귀를 중단합니다.")
+                    if not moving:
+                        final, final_raw = self.read_torque_pose()
+                        if final_raw != raw or not self.in_command_limits(final):
+                            raise TorquePoseError("모든 관절이 한계 안에 들어오지 않아 재개하지 않습니다.")
+                        if self.torque_cancel.is_set() or time.monotonic() >= deadline:
+                            raise TorquePoseError("정지 요청 또는 한계 복귀 시간 상한으로 재개하지 않습니다.")
+                        return self.finish_resume(final, recovered_axes=sorted(commanded_axes))
+                    fraction = min(1.0, TORQUE_RECOVER_STEP_DEG / delta)
+                    step_raw, step = list(raw), list(q)
+                    for i in moving:
+                        target_raw = I2C._counts(i + 1, goal[i])
+                        step_raw[i] = round(raw[i] + (target_raw - raw[i]) * fraction)
+                        step[i] = I2C.counts_to_deg(i + 1, step_raw[i])
+                    ms = math.ceil(TORQUE_RECOVER_MS_PER_DEG * max(abs(step[i] - q[i]) for i in moving))
+                    if ms <= 0 or any(step_raw[i] == raw[i] for i in moving):
+                        raise TorquePoseError("관절 복귀 목표가 현재 판독과 같아 중단합니다.")
+                    # raw 반올림이 반영된 실제 단계 구간도 확인한다. 기존 한계 밖 목표 금지는 그대로이며,
+                    # 중간 구간은 실측 자세 검사와 기존 장애물 분리 검사를 사용한다(11점은 기존 짧은 구간 표본 하한).
+                    for k in range(11):
+                        sample = [a + (b - a) * k / 10 for a, b in zip(q, step)]
+                        SF.check_pose(sample)
+                        if scene:
+                            hull, _, _ = SF.gripper_geometry(R.servo_to_real(sample))
+                            for obstacle in scene:
+                                if SF.cylinder_gap(hull, obstacle) <= 1e-5:
+                                    raise TorquePoseError("복귀 단계에서 %s와 집게의 분리가 확인되지 않습니다." % obstacle["name"])
+                    # 기하 계산 중 팔이 움직였는지 판독 한 번으로 확인한다. 달라지면 다시 계획하지 않는다.
+                    _, before_write_raw = self.read_torque_pose()
+                    if before_write_raw != raw:
+                        raise TorquePoseError("경로 검사 중 관절이 움직여 전송하지 않습니다.")
+                    wait_gap = TORQUE_GAP_S - (time.monotonic() - self.last_read_at)
+                    if self.driver is not None and wait_gap > 0 and self.torque_cancel.wait(wait_gap):
+                        raise TorquePoseError("정지 요청으로 한계 복귀를 중단합니다.")
+                    if time.monotonic() - self.last_read_at > TORQUE_SCAN_MAX_S:
+                        raise TorquePoseError("복귀 경로 검사 뒤 관절 판독이 오래되어 전송하지 않습니다.")
+                    if self.torque_cancel.is_set() or time.monotonic() + ms / 1000.0 + TORQUE_ON_CHECK_S >= deadline:
+                        raise TorquePoseError("정지 요청 또는 한계 복귀 시간 상한으로 전송하지 않습니다.")
+                    self.last_command = dict(torque_recovery=True, start_deg=q, target_deg=step, ms=ms,
+                                             axes=[i + 1 for i in moving])
+                    commanded_axes.update(moving)
+                    self.write_torque_pose(step, step_raw, ms, moving)
+                if self.driver is not None:
+                    self.torque_cancel.wait(ms / 1000.0 + TORQUE_ON_CHECK_S)
+                with self.io_lock:
+                    if self.torque_cancel.is_set():
+                        raise TorquePoseError("정지 요청으로 한계 복귀를 중단합니다.")
+                    previous = q
+                    q, raw = self.read_torque_pose()
+                    if any(abs(q[i] - fixed[i]) > TORQUE_RECOVER_DRIFT_DEG for i in range(6) if i not in axes):
+                        raise TorquePoseError("고정 관절이 움직여 한계 복귀를 중단합니다.")
+                    for i in moving:
+                        direction = 1 if step[i] > previous[i] else -1
+                        if ((q[i] - previous[i]) * direction <= 0
+                                or abs(q[i] - step[i]) > TORQUE_RECOVER_DRIFT_DEG
+                                or (fraction == 1.0 and not valid_angle(q[i], LIMITS[i]))):
+                            raise TorquePoseError("J%d 복귀 방향·도착 판독이 목표와 달라 중단합니다." % (i + 1))
+                    for i in axes:
+                        if i not in moving and not valid_angle(q[i], LIMITS[i]):
+                            raise TorquePoseError("J%d가 복귀 뒤 다시 한계 밖으로 움직였습니다." % (i + 1))
+        except (ValueError, BusWriteError) as exc:
+            if not commanded_axes:
+                raise
+            with self.io_lock:
+                if not self.torque_cancel.is_set():
+                    self.torque_state = "unknown"
+                    self.reason = TORQUE_RECOVER_FAIL_REASON
+                    self.last_hold = "유지 명령 불가 · 현장 즉시 확인"
+                    if not isinstance(exc, BusWriteError):
+                        try:
+                            q, raw = self.read_torque_pose()
+                        except TorquePoseError:
+                            pass
+                        else:
+                            self.write_torque_pose(q, raw, 1)
+                            self.last_hold = "현재 자세 유지 요청"
+                if isinstance(exc, BusWriteError):
+                    raise
+                return dict(ok=False, reason=str(exc), stop_reason=self.reason, torque_state=self.torque_state,
+                            result=self.last_hold)
 
     def torque(self, body):
-        """POST /torque(2026-12-10, 사람이 손으로 정답 파지 자세를 보여 주는 용도).
-        {on:false}: /stop {torque_off:true} 와 같은 정지·토크 해제. 단 이동 요청 처리 중이면 거부한다(이 경로는 교시용이고,
-          움직이는 팔에서 힘이 빠져 떨어지지 않게. 비상 토크 해제는 지금처럼 /stop 이 맡는다).
+        """POST /torque(2026-12-10, 사람이 손으로 정답 파지 자세를 보여 주는 용도. 같은 날 독립 검토 지적 3·4·7·8·9 반영).
+        {on:false}: /stop {torque_off:true} 와 같은 정지 상태 변화 + 토크 해제. 이동 요청 처리 중이면 거부한다(이 경로는
+          교시용이고, 움직이는 팔에서 힘이 빠져 떨어지지 않게. 비상 토크 해제는 지금처럼 /stop 이 맡는다).
+          토크 끄기(0x1A=0)는 io_lock 안에서 매번 TORQUE_GAP_S 띄워 TORQUE_REPEAT 번 보낸다(첫 번째도 마지막 읽기에서 띄운다).
+          쥔 물체 감시(held_deg·hold_watch)가 있으면 풀고 응답 hold_released 에 남긴다(힘이 빠지면 집게도 풀려 물체가 떨어진다).
         {on:true, confirm:"힘 넣기"}: 힘이 빠진 상태에서만.
-          (1) 6축을 새로 읽어 모두 읽히고 명령 한계(LIMITS) 안인지 본다. 아니면 어느 관절인지 알려 주고 아무것도 쓰지 않는다.
-          (2) 그 실측 자세를 목표로 먼저 쓴다(그룹 0x1E 시간·0x1D 목표). (3) 그다음 토크 켬(0x1A=1).
+          (1) 6축의 신선한 판독 두 개가 공칭 범위 안에서 안정적인지 본다. 일반 명령 한계는 완화하지 않는다.
+          (2) 그 실측 raw 자세를 목표로 TORQUE_GAP_S 간격으로 TORQUE_REPEAT 번 쓴다(그룹 0x1E 시간·0x1D 목표).
+          (3) 그다음 토크 켬(0x1A=1)을 같은 간격으로 TORQUE_REPEAT 번.
+          (4) TORQUE_ON_CHECK_S 뒤 다시 읽어 어느 관절이든 TORQUE_ON_DRIFT_MAX_DEG 넘게 움직였거나 못 읽으면
+              그 자리 유지 명령을 보내고(읽혔고 공칭 범위 안일 때) 정지 상태를 유지한 채 torque_state="unknown" 과 경고를 돌려준다(ok=false, 409).
           순서 근거: 힘이 빠진 동안 MCU·서보에 남은 목표는 힘을 뺀 순간의 옛 자세다(추정). 먼저 켜면 그 옛 목표로 튈 수 있어
           (미확인) 목표를 지금 자세로 덮은 뒤 켠다. LKW_hand_guide.py·LKW_hand_resume.py 가 12-07 실기 2회에 쓴 순서와 같다.
           목표 쓰기만으로 토크가 다시 켜지는지는 미확인이다. 켜지더라도 목표가 지금 자세라 결과는 같다.
-          켠 뒤에도 정지(읽기 전용) 상태로 둔다. 이동 재개는 /resume {confirm:"재개"} 가 맡는다.
-        감독 모드·시작 승인·자동 세션·1회 승인 조건은 /resume 과 같다. I2C 쓰기 실패 잠금이면 거부한다."""
+          켠 뒤에도 정지(읽기 전용) 상태다. 한계 밖이면 명시적 /recover_torque, 한계 안이면 /resume 으로 재개한다.
+        감독 모드·시작 승인·자동 세션·1회 승인 조건은 /resume 과 같다. I2C 쓰기 실패 잠금이면 거부한다.
+        토크·목표 쓰기가 실패하면 torque_state="unknown"(적용 여부 미확인)으로 두고 BusWriteError(503)를 그대로 올린다."""
         on = body.get("on")
         if type(on) is not bool:
             raise ValueError("on 은 참/거짓이어야 합니다.")
-        if on and body.get("confirm") != "힘 넣기":
-            raise ValueError('confirm 에 "힘 넣기" 가 필요합니다.')
+        if on and body.get("confirm") != TORQUE_ON_CONFIRM:
+            raise ValueError('confirm 에 "%s" 가 필요합니다.' % TORQUE_ON_CONFIRM)
         if self.command_lock.locked():
             raise MotionBusy("이동 요청 처리 중에는 힘을 빼거나 넣지 않습니다(비상 정지는 /stop).")
         with self.motion_slot():   # 처리하는 동안 새 이동을 받지 않는다
@@ -1676,50 +1943,127 @@ class Servos:
                     raise ValueError("I2C 쓰기 실패 잠금: 현장 확인이 필요합니다.")
                 if not on:
                     if self.torque_released:
-                        return dict(ok=True, status="이미 힘 빠짐", torque_released=True, reason=self.reason,
-                                    result=self.last_hold)
-                    out = self.stop(TORQUE_OFF_REASON, release=True)   # /stop {torque_off:true} 와 같은 상태 변화·첫 쓰기
+                        return dict(ok=True, status="이미 힘 빠짐", torque_released=True, torque_state=self.torque_state,
+                                    reason=self.reason, result=self.last_hold, hold_released=None)
+                    # stop(release=True) 와 같은 정지 상태 변화. 토크 쓰기만 write_torque 로 간격을 두고 보낸다.
+                    self.stop_event.set()
+                    if self.simulated_segment is not None:
+                        self.read_angles()
+                        self.simulated_segment = None
+                    self.auto = self.active_attempt = False
+                    self.read_only = True
+                    self.reason = TORQUE_OFF_REASON
                     if self.driver is not None:
-                        self.write_torque(False, TORQUE_REPEAT - 1)     # 읽기에서 TORQUE_GAP_S 띄운 한 번 더(12-07 근거)
-                    return dict(out, status="힘 빠짐", torque_released=True)
+                        self.write_torque(False, TORQUE_REPEAT)
+                    hold_released = None
+                    if self.watch is not None or self.held_deg is not None:
+                        hold_released = dict(held_deg=self.held_deg, hold_watch=self.watch)
+                        self.watch = None
+                        self.held_deg = None
+                        self.hold_extra = HOLD_EXTRA_DEFAULT
+                    self.slip = None
+                    self.torque_released = True
+                    self.torque_state = "off"
+                    self.torque_on_pose = None
+                    self.last_hold = "토크 해제 요청"
+                    return dict(ok=True, status="힘 빠짐", auto_mode=False, torque_released=self.torque_released,
+                                torque_state=self.torque_state, reason=self.reason, result=self.last_hold,
+                                hold_released=hold_released)
                 if not self.torque_released:
                     raise ValueError("힘이 빠진 상태가 아닙니다.")
-                q = self.fresh_angles() if self.driver else list(self.angles)
-                unread = ["J%d" % (i + 1) for i, v in enumerate(q) if v is None]
-                if unread:
-                    raise ValueError("관절을 다 읽지 못해 힘을 넣지 않습니다: %s" % ", ".join(unread))
-                outside = ["J%d %.1f°(한계 %g~%g)" % (i + 1, v, b[0], b[1])
-                           for i, (v, b) in enumerate(zip(q, LIMITS)) if not valid_angle(v, b)]
-                if outside:
-                    raise ValueError("명령 한계 밖이라 힘을 넣지 않습니다: %s. 손으로 한계 안으로 옮긴 뒤 다시 누르세요."
-                                     % ", ".join(outside))
-                if self.driver is not None:
-                    time.sleep(TORQUE_GAP_S)
-                self.transmit(q, TORQUE_ON_HOLD_MS, list(range(6)), safety_hold=True)   # (2) 지금 자세를 목표로 먼저
-                if self.driver is not None:
-                    self.write_torque(True, TORQUE_REPEAT)                              # (3) 토크 켬
+                self.torque_cancel.clear()
+                first, _ = self.read_torque_pose()
+                if self.driver is not None and self.torque_cancel.wait(TORQUE_GAP_S):
+                    raise TorquePoseError("정지 요청으로 힘을 넣지 않습니다.")
+                q, raw = self.read_torque_pose()
+                if any(abs(a - b) > TORQUE_RECOVER_DRIFT_DEG for a, b in zip(q, first)):
+                    raise TorquePoseError("관절이 움직이고 있어 힘을 넣지 않습니다.")
+                recovery_needed = not self.in_command_limits(q)
+                on_started = False
+                try:
+                    for _ in range(TORQUE_REPEAT):   # (2) 지금 raw 자세를 목표로 먼저
+                        if self.driver is not None and self.torque_cancel.wait(TORQUE_GAP_S):
+                            raise TorquePoseError("정지 요청으로 힘을 넣지 않습니다.")
+                        if time.monotonic() - self.last_read_at > TORQUE_SCAN_MAX_S:
+                            raise TorquePoseError("관절 판독이 오래되어 힘을 넣지 않습니다.")
+                        self.write_torque_pose(q, raw, TORQUE_ON_HOLD_MS)
+                    if self.driver is not None:
+                        for _ in range(TORQUE_REPEAT):   # (3) 토크 켬
+                            if self.torque_cancel.wait(TORQUE_GAP_S):
+                                if not on_started:
+                                    raise TorquePoseError("정지 요청으로 힘을 넣지 않습니다.")
+                                break
+                            if not on_started and time.monotonic() - self.last_read_at > TORQUE_SCAN_MAX_S:
+                                raise TorquePoseError("관절 판독이 오래되어 힘을 넣지 않습니다.")
+                            self.write_torque(True, 1, wait_gap=False)
+                            on_started = True
+                except BusWriteError:
+                    self.torque_state = "unknown"
+                    self.reason = "I2C 쓰기 실패: 힘 넣기 여부 미확인"
+                    self.last_hold = "힘 넣기 여부 미확인"
+                    raise
                 self.torque_released = False
+                self.torque_state = "on"
+                self.torque_on_pose = list(q)
                 self.reason = TORQUE_ON_REASON
                 self.last_hold = "힘 넣음 · 실측 자세 유지 요청"
-            after, drift = None, None
-            if self.driver is not None:
-                time.sleep(TORQUE_ON_CHECK_S)
-                after = self.fresh_angles()
-                if all(v is not None for v in after):
-                    drift = round(max(abs(a - b) for a, b in zip(after, q)), 2)
-            return dict(ok=True, status="힘 넣음", torque_released=False, resume_needed=True, hold_deg=q,
-                        after_deg=after, drift_max_deg=drift, reason=self.reason, result=self.last_hold)
+            if self.driver is not None:   # (4) 확인 읽기. io_lock 은 풀고 기다린다(명령 잠금은 쥔 채)
+                self.torque_cancel.wait(TORQUE_ON_CHECK_S)
+            with self.io_lock:
+                drift, warning = None, None
+                after = after_raw = None
+                if self.torque_cancel.is_set():
+                    return dict(ok=False, status="힘 넣기 확인 중 정지 요청", torque_released=self.torque_released,
+                                torque_state=self.torque_state, resume_needed=False, reason="정지 요청이 들어와 재개하지 않습니다.")
+                try:
+                    after, after_raw = self.read_torque_pose()
+                except TorquePoseError as exc:
+                    warning = "힘 넣은 뒤 확인 읽기 실패: %s" % exc
+                else:
+                    diffs = [a - b for a, b in zip(after, q)]
+                    drift = round(max(abs(d) for d in diffs), 2)
+                    drift_limit = TORQUE_RECOVER_DRIFT_DEG if recovery_needed else TORQUE_ON_DRIFT_MAX_DEG
+                    moved = ["J%d %+.1f°" % (i + 1, d) for i, d in enumerate(diffs) if abs(d) > drift_limit]
+                    if moved:
+                        warning = "힘 넣은 뒤 %g초 사이 %g° 넘게 움직임: %s" % (TORQUE_ON_CHECK_S, drift_limit, ", ".join(moved))
+                    elif not recovery_needed and not self.in_command_limits(after):
+                        warning = "힘을 넣은 뒤 관절이 명령 한계를 벗어났습니다."
+                if warning is None:
+                    return dict(ok=True, status="힘 넣음", torque_released=self.torque_released,
+                                torque_state=self.torque_state, resume_needed=True, recovery_needed=recovery_needed,
+                                hold_deg=q, after_deg=after, drift_max_deg=drift, drift_limit_deg=drift_limit,
+                                check_after_s=TORQUE_ON_CHECK_S, reason=self.reason, result=self.last_hold)
+                self.torque_state = "unknown"
+                self.reason = TORQUE_DRIFT_REASON
+                if after_raw is not None:
+                    try:
+                        self.write_torque_pose(after, after_raw, 1)
+                    except BusWriteError:
+                        self.last_hold = "유지 명령 불가 · 현장 즉시 확인"
+                        raise
+                    self.last_hold = "움직인 자리 유지 요청"
+                else:
+                    self.last_hold = "유지 명령 불가 · 현장 즉시 확인"
+                return dict(ok=False, status="힘 넣음 · 움직임 감지", torque_released=self.torque_released,
+                            torque_state=self.torque_state, resume_needed=False, hold_deg=q, after_deg=after,
+                            drift_max_deg=drift, drift_limit_deg=(TORQUE_RECOVER_DRIFT_DEG if recovery_needed else TORQUE_ON_DRIFT_MAX_DEG),
+                            check_after_s=TORQUE_ON_CHECK_S,
+                            warning=warning, reason="%s. 팔을 받친 채 힘 빼기 → 힘 넣기를 다시 하세요." % warning,
+                            stop_reason=self.reason, result=self.last_hold)
 
-    def write_torque(self, on, times):
-        """토크 레지스터(0x1A)를 times 번, 매번 TORQUE_GAP_S 띄워 보낸다. io_lock 안에서 불러 그사이 읽기가 끼지 않게 한다."""
+    def write_torque(self, on, times, *, wait_gap=True):
+        """토크 레지스터(0x1A)를 times 번, 매번 TORQUE_GAP_S 띄워 보낸다. io_lock 안에서 불러 그사이 읽기가 끼지 않게 한다.
+        실패하면 적용 여부를 모르므로 torque_state 를 unknown 으로 둔다(드라이버 fault 잠금도 걸린다)."""
         for _ in range(times):
-            time.sleep(TORQUE_GAP_S)
+            if wait_gap:
+                time.sleep(TORQUE_GAP_S)
             try:
                 if on:
                     self.driver.torque_on()
                 else:
                     self.driver.torque_off()
             except BusWriteError:
+                self.torque_state = "unknown"
                 self.reason = "I2C 쓰기 실패: 토크 적용 여부 미확인"
                 self.last_hold = "힘 넣기 여부 미확인" if on else "토크 해제 여부 미확인"
                 raise
@@ -1838,6 +2182,7 @@ class Handler(BaseHTTPRequestHandler):
             "/hold",
             "/fold",
             "/resume",
+            "/recover_torque",
             "/path",
             "/stream",
             "/speed_config",
@@ -1868,6 +2213,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.servos.fold(body)
             elif self.path == "/resume":
                 result = self.server.servos.resume(body)
+            elif self.path == "/recover_torque":
+                result = self.server.servos.recover_torque(body)
             elif self.path == "/torque":
                 result = self.server.servos.torque(body)
             elif self.path == "/path":
@@ -1884,7 +2231,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.servos.stream(body)
             else:
                 result = self.server.servos.session_action(self.path, body)
-            code = 409 if self.path == "/gripper" and result.get("ok") is False else 200
+            # /torque ok=false: 힘 넣은 뒤 움직임·확인 읽기 실패(torque_state unknown). 2026-12-10
+            code = 409 if self.path in ("/gripper", "/torque", "/recover_torque") and result.get("ok") is False else 200
             self.reply(code, result)
         except MotionBusy as exc:
             self.reply(409, dict(ok=False, status="모터 사용 중", reason=str(exc)))

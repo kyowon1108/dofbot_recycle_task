@@ -15,12 +15,31 @@
   "note_max_chars_basis": "메모 한 줄 입력칸. 긴 설명은 실험 README 에 쓴다",
   "robot_control": {
     "allow_remote_clients": false,
-    "allow_remote_clients_basis": "대시보드는 0.0.0.0(팀 Tailscale tailnet 포함)으로 열린다. 로봇 제어·저장 POST 는 기본으로 이 맥(127.0.0.1·::1)에서 온 것만 받는다. 다른 기기에서 쓰려면 true 로 바꾸고 대시보드를 다시 시작한다(설정은 시작 뒤 캐시됨)",
+    "allow_remote_clients_basis": "대시보드는 0.0.0.0(팀 Tailscale tailnet 포함)으로 열린다. 로봇 제어·저장 POST 는 기본으로 이 맥(127.0.0.1·::1)에서 온 것만 받고, Host·Origin 도 127.0.0.1/localhost/[::1]:<대시보드 포트> 만 받는다(DNS 재바인딩 차단, 12-10 검토 지적 5). 다른 기기에서 쓰려면 true 로 바꾸고 대시보드를 다시 시작한다(설정은 시작 뒤 캐시됨)",
     "robot_timeout_s": 5.0,
-    "robot_timeout_basis": "Pi 서버 힘 넣기는 쓰기 간격 0.05s×3 뒤 TORQUE_ON_CHECK_S=1.0s 기다려 다시 읽는다(pi/LKW_robot_server.py). 약 1.3s(추정)보다 넉넉히",
+    "robot_timeout_basis": "Pi 서버 힘 넣기는 읽기 재시도(최대 약 0.3s) + 쓰기 간격 0.05s×4 + TORQUE_ON_CHECK_S 0.1s 뒤 다시 읽는다(pi/LKW_robot_server.py). 약 0.7s(추정)보다 넉넉히",
     "round_active_phases": ["starting", "detect", "executing", "placed", "missed"],
     "round_active_phases_basis": "scripts/run_real_round.py 가 experiments/live_run_state.json 에 쓰는 진행 단계. done·aborted 는 판이 끝난 상태",
     "round_state_max_age_s": 120.0,
     "round_state_max_age_basis": "configs/vision.json run_state_trust.max_age_s 와 같은 기준(1판 실측 36.8s 대비 여유). 이보다 오래된 진행 단계는 실행기가 멈춘 것으로 본다"
+  },
+  "pick_control": {
+    "_basis": "2026-12-11 대시보드 '이 물체 집기': scripts/run_real_round.py --approved --n-objects 1 --target-xy x,y 를 별도 프로세스로 띄운다(요청 출처·판 진행 중 거부 규칙은 robot_control 과 같다).",
+    "script": "scripts/run_real_round.py",
+    "log_dir": "logs/dashboard_pick",
+    "log_dir_basis": "사용자 지정(2026-12-11 작업 지시). 프로세스 stdout/stderr 를 <타임스탬프>.log 로 남긴다",
+    "log_time_format": "%Y%m%d_%H%M%S",
+    "n_objects": 1,
+    "n_objects_basis": "사용자 지정: 눌린 물체 하나만 집는다",
+    "workspace_margin_cm": 3.0,
+    "workspace_margin_basis": "사용자 지정(2026-12-11): configs/task_spec.json workspace_arc(중심 (0,4.8) 반경 23cm, 2026-11-18 실측) 바깥 여유 3cm. 중심·반경은 task_spec.json 에서 읽는다",
+    "env": {
+      "HF_HOME": "models/hf_cache",
+      "HF_HUB_OFFLINE": "1",
+      "PYTHONDONTWRITEBYTECODE": "1"
+    },
+    "env_basis": "작업 지시의 실행 예(HF_HOME 은 PACKAGE_ROOT 기준 상대경로를 절대경로로 바꿔 넣는다). PYTHONPATH 는 PACKAGE_ROOT/src",
+    "stop_signal": "SIGINT",
+    "stop_signal_basis": "run_real_round.py 가 SIGINT 를 받아 정지·안전 복귀를 처리한다(scripts/run_real_round.py signal.signal 등록부)"
   }
 }

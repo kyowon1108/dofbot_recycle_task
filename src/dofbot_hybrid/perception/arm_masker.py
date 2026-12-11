@@ -13,14 +13,187 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional, Sequence, Tuple
+from functools import lru_cache
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
+from ..config import load_json_config
 from ..kinematics import arm_points, gripper_low_points_cm, servo_to_real
-from .nadir_geometry import NADIR_FX, NADIR_H, NADIR_W, VirtualNadirProjector
+from .nadir_geometry import NADIR_H, NADIR_W, VirtualNadirProjector
+
+
+@dataclass(frozen=True, slots=True)
+class ArmOcclusionConfig:
+    gripper_dilate_px: int
+    freeze_overlap_ratio: float
+    match_radius_cm: float
+    match_overlap_ratio: float
+
+
+@lru_cache(maxsize=1)
+def load_arm_occlusion_config() -> ArmOcclusionConfig:
+    """별도 설정에서 FK 외곽 여유와 지도 대응 문턱을 읽는다."""
+    cfg = load_json_config("arm_occlusion.json")
+    return ArmOcclusionConfig(
+        int(cfg["gripper_dilate_px"]), float(cfg["freeze_overlap_ratio"]),
+        float(cfg["match_radius_cm"]), float(cfg["match_overlap_ratio"]),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ArmSilhouette:
+    """동일 영상 좌표계에서의 실루엣과 외곽 여유가 포함된 마스크."""
+
+    core: np.ndarray
+    padded: np.ndarray
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectArmSupport:
+    mask: np.ndarray
+    footprint: np.ndarray
+
+
+def project_object_arm_support(
+    projector: VirtualNadirProjector, polygon_px: Sequence[Sequence[float]] | None,
+    footprint_cm: Sequence[Sequence[float]] | None, height_cm: float,
+) -> ObjectArmSupport:
+    """어안 분할 윤곽과 3D 발자국을 같은 가상 직하방 마스크로 만든다."""
+    mask = np.zeros((NADIR_H, NADIR_W), np.uint8)
+    fp = np.zeros_like(mask)
+    poly = np.asarray(() if polygon_px is None else polygon_px, dtype=float).reshape(-1, 2)
+    if len(poly) >= 3 and np.isfinite(poly).all():
+        uv = projector.fisheye_pts_to_nadir(poly)
+        if np.isfinite(uv).all() and np.max(np.abs(uv)) < np.iinfo(np.int32).max:
+            cv2.fillPoly(mask, [np.rint(uv).astype(np.int32)], 1)
+    xy = np.asarray(() if footprint_cm is None else footprint_cm, dtype=float).reshape(-1, 2)
+    if len(xy) >= 3 and np.isfinite(xy).all() and np.isfinite(height_cm) and 0 <= height_cm < projector.snapshot().c_rob[2]:
+        top = projector.robot_xy_to_nadir_px(xy, z_cm=height_cm)
+        bottom = projector.robot_xy_to_nadir_px(xy)
+        points = np.vstack((top, bottom))
+        if np.isfinite(points).all() and np.max(np.abs(points)) < np.iinfo(np.int32).max:
+            cv2.fillConvexPoly(fp, cv2.convexHull(np.rint(points).astype(np.int32)), 1)
+    return ObjectArmSupport(mask, fp)
+
+
+def subtract_arm_mask(object_mask: np.ndarray, arm_mask: np.ndarray) -> np.ndarray:
+    """형상 적합 전에 동일 좌표계의 팔 픽셀을 제거한다(입력 불변)."""
+    if object_mask.ndim != 2 or object_mask.shape != arm_mask.shape:
+        raise ValueError("물체 마스크와 팔 마스크의 영상 좌표계가 다릅니다.")
+    return np.asarray(object_mask, dtype=bool) & ~np.asarray(arm_mask, dtype=bool)
+
+
+@dataclass(frozen=True, slots=True)
+class _MapObservation:
+    payload: Dict[str, Any]
+    mask: np.ndarray
+    footprint: np.ndarray
+    support: np.ndarray
+
+    def distance_to(self, other: _MapObservation) -> float:
+        return math.hypot(self.payload["x_cm"] - other.payload["x_cm"], self.payload["y_cm"] - other.payload["y_cm"])
+
+
+def _hidden_overlap_ratio() -> float:
+    """직접 실루엣 겹침을 허용하는 최대 비율(`configs/arm_occlusion.json` hidden_overlap_ratio, 없으면 0)."""
+    from ..config import load_json_config
+    return float(load_json_config("arm_occlusion.json").get("hidden_overlap_ratio", 0.0))
+
+
+class OcclusionMap:
+    """카메라 프레임마다 갱신하되 팔에 가려진 물체만 직전 안정 기하를 보관한다."""
+
+    def __init__(self) -> None:
+        self._stable: list[_MapObservation] = []
+
+    def clear(self) -> None:
+        self._stable.clear()
+
+    @staticmethod
+    def _observe(payload: Dict[str, Any], projector: VirtualNadirProjector) -> _MapObservation:
+        """원본 분할 윤곽과 3D 발자국을 동일한 가상 직하방 픽셀로 옮긴다."""
+        p = project_object_arm_support(projector, payload.get("mask_px", ()), payload.get("footprint_cm", ()),
+                                       float(payload["height_cm"]))
+        return _MapObservation(payload, p.mask, p.footprint, p.mask | p.footprint)
+
+    def update(
+        self, objects: Sequence[Dict[str, Any]], projector: VirtualNadirProjector, arm: ArmSilhouette,
+    ) -> list[Dict[str, Any]]:
+        """가림 물체는 안정 스냅샷으로 바꾸고, 완전 가림은 물체가 사라져도 보존한다."""
+        cfg = load_arm_occlusion_config()
+        current = [self._observe(dict(o), projector) for o in objects]
+
+        def _reason(obs: _MapObservation) -> str | None:
+            # 현재 검출에만 적용한다. 안정 스냅샷에 이 표식이 남으면 가림 해제가 불가능하다.
+            if obs.payload.get("arm_mask_subtracted"):
+                return "arm_mask_subtracted"
+            area = np.count_nonzero(obs.support)
+            # 2026-12-11 실기: 팔 옆 세운 팩(높이 12cm) 투영이 실루엣에 1.2%만 닿아도 고정돼 대상에서 빠졌다.
+            # 직접 겹침도 비율이 hidden_overlap_ratio(arm_occlusion.json)를 넘을 때만 가림으로 본다(0이면 기존 동작).
+            core_ratio = np.count_nonzero(obs.support & arm.core) / area if area else 1.0
+            direct_ok = core_ratio <= _hidden_overlap_ratio()
+            if np.any(obs.mask & arm.core) and not direct_ok:
+                return "arm_mask_overlap"
+            if np.any(obs.footprint & arm.core) and not direct_ok:
+                return "arm_footprint_overlap"
+            if area and np.count_nonzero(obs.support & arm.padded) / area >= cfg.freeze_overlap_ratio:
+                return "arm_overlap_ratio"
+            return None
+
+        prev_reasons = [_reason(o) for o in self._stable]
+        curr_reasons = [_reason(o) for o in current]
+        pairs: list[tuple[bool, float, bool, int, int]] = []
+        for i, prev in enumerate(self._stable):
+            for j, obs in enumerate(current):
+                dist = prev.distance_to(obs)
+                same_id = prev.payload["track_id"] == obs.payload["track_id"]
+                if dist <= cfg.match_radius_cm:
+                    pairs.append((False, dist, not same_id, i, j))
+                elif curr_reasons[j]:
+                    smaller = min(np.count_nonzero(prev.support), np.count_nonzero(obs.support))
+                    if smaller and np.count_nonzero(prev.support & obs.support) / smaller >= cfg.match_overlap_ratio:
+                        pairs.append((True, dist, not same_id, i, j))
+        seen_prev: set[int] = set()
+        matched: dict[int, int] = {}
+        for _, _, _, i, j in sorted(pairs):
+            if i not in seen_prev and j not in matched:
+                seen_prev.add(i)
+                matched[j] = i
+
+        stable: list[_MapObservation] = []
+        shown: list[Dict[str, Any]] = []
+        for j, obj in enumerate(current):
+            i = matched.get(j)
+            reason = curr_reasons[j] or (prev_reasons[i] if i is not None else None)
+            if reason is None:
+                stable.append(obj)
+                shown.append(dict(obj.payload, map_frozen=False, map_frozen_reason=None))
+            elif i is not None:
+                previous = self._stable[i]
+                stable.append(previous)
+                shown.append(dict(previous.payload, map_frozen=True, map_frozen_reason=reason,
+                                  map_frozen_observed_track_id=obj.payload["track_id"]))
+            # 안정 기준이 없는 가림 물체는 잘못된 3D 추정을 새 지도에 넣지 않는다.
+        for i, previous in enumerate(self._stable):
+            if i not in seen_prev and prev_reasons[i]:
+                stable.append(previous)
+                shown.append(dict(previous.payload, map_frozen=True, map_frozen_reason="arm_occluded_missing"))
+        # 검출 ID를 재사용하는 프레임에서도 3D와 카메라 표시가 서로 같은 물체를 가리키게 한다.
+        used = {o["track_id"] for o in shown if not o["map_frozen"]}
+        for obj in (o for o in shown if o["map_frozen"]):
+            tid = obj["track_id"]
+            if tid in used:
+                tid = -abs(tid) - 1
+                while tid in used:
+                    tid -= 1
+                obj["track_id"] = tid
+            used.add(tid)
+        self._stable = stable
+        return shown
 
 
 @dataclass(frozen=True)
@@ -90,7 +263,7 @@ class RobotArmMasker:
     def __init__(self, projector: VirtualNadirProjector, config: Optional[ArmMaskConfig] = None) -> None:
         self.projector = projector
         self.cfg = config or ArmMaskConfig()
-        self._cm_per_px_z0 = float(projector.c_rob[2]) / NADIR_FX
+        self._cm_per_px_z0 = float(projector.cm_per_px_z0)
         r_base = np.hypot(projector.x_z0_cm, projector.y_z0_cm)
         self._reach_mask = r_base <= float(self.cfg.visual_max_reach_cm)
         self._sheet_guard = (
@@ -102,20 +275,22 @@ class RobotArmMasker:
 
     # ------------------------------------------------------------------ 공용 유틸
     def _px(self, cm: float, z_cm: float = 0.0) -> float:
-        """높이 `z_cm` 평면에서 `cm` 길이의 Nadir 화소 길이."""
-        dz = max(1.0, float(self.projector.c_rob[2]) - float(z_cm))
-        return float(cm) * NADIR_FX / dz
+        """높이 `z_cm` 평면에서 `cm` 길이의 Nadir 화소 길이(현재 보정의 가상 초점 기준)."""
+        state = self.projector.snapshot()
+        dz = max(1.0, float(state.c_rob[2]) - float(z_cm))
+        return float(cm) * state.fx / dz
 
     def _disk_px(self, cm: float) -> np.ndarray:
         r = max(1, int(round(self._px(cm))))
         return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
 
     def _project(self, pts_xyz_cm: np.ndarray) -> np.ndarray:
-        """로봇 3D 점 (N, 3) cm → Nadir 화소 (N, 2) (점마다 자기 높이로 원근 투영)."""
+        """로봇 3D 점 (N, 3) cm → Nadir 화소 (N, 2) (점마다 자기 높이로 원근 투영, 현재 보정의 가상 핀홀)."""
         pts = np.asarray(pts_xyz_cm, dtype=np.float64).reshape(-1, 3)
-        dz = np.maximum(1.0, float(self.projector.c_rob[2]) - pts[:, 2])
-        u = 380.0 + NADIR_FX * (pts[:, 0] - float(self.projector.c_rob[0])) / dz
-        v = 330.0 - NADIR_FX * (pts[:, 1] - float(self.projector.c_rob[1])) / dz
+        state = self.projector.snapshot()
+        dz = np.maximum(1.0, float(state.c_rob[2]) - pts[:, 2])
+        u = state.cx + state.fx * (pts[:, 0] - float(state.c_rob[0])) / dz
+        v = state.cy - state.fy * (pts[:, 1] - float(state.c_rob[1])) / dz
         return np.column_stack([u, v])
 
     @staticmethod
@@ -139,17 +314,41 @@ class RobotArmMasker:
         pts_m, _ = arm_points(real)
         return np.vstack([np.zeros((1, 3)), np.asarray(pts_m, dtype=np.float64) * 100.0])
 
-    def fk_mask(self, servo_deg: Sequence[float]) -> np.ndarray:
-        """서보각 6개(도) → 링크 두께·지연 여유를 반영한 팔 Nadir 마스크."""
+    def gripper_silhouette(self, servo_deg: Sequence[float], *, fisheye: bool = False) -> ArmSilhouette:
+        """J5·J6 실측과 NPZ 몸체/손가락 껍질을 현재 보정으로 투영한다."""
+        real = servo_to_real(list(servo_deg)[:6])
+        points_cm, _, _ = gripper_low_points_cm(real)
+        with self.projector.using_snapshot() as state:
+            if fisheye:
+                depth = (points_cm @ state.r_mat.T + state.t_vec.ravel())[:, 2]
+                visible = points_cm[depth > 0]
+                uv = cv2.fisheye.projectPoints(
+                    visible.reshape(-1, 1, 3), state.r_vec, state.t_vec,
+                    self.projector.k_mat, self.projector.d_vec,
+                )[0].reshape(-1, 2) if len(visible) >= 3 else np.empty((0, 2))
+                out = np.zeros((self.projector.img_h, self.projector.img_w), dtype=np.uint8)
+            else:
+                uv = self.projector.robot_xyz_to_nadir_px(points_cm[points_cm[:, 2] < state.c_rob[2]])
+                out = np.zeros((NADIR_H, NADIR_W), dtype=np.uint8)
+            if len(uv) >= 3 and np.isfinite(uv).all():
+                hull = cv2.convexHull(np.rint(uv).astype(np.int32))
+                cv2.fillConvexPoly(out, hull, 1)
+            pad = load_arm_occlusion_config().gripper_dilate_px
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+            valid = True if fisheye else state.valid_fov_mask
+            return ArmSilhouette((out > 0) & valid, (cv2.dilate(out, kernel) > 0) & valid)
+
+    def _link_mask(self, servo_deg: Sequence[float], *, margin_cm: float) -> np.ndarray:
+        """베이스부터 J5까지만 그린다. J5 이후는 집게 껍질이 담당한다."""
         cfg = self.cfg
         out = np.zeros((NADIR_H, NADIR_W), dtype=np.uint8)
-        poly = self.link_polyline_cm(servo_deg)
+        poly = self.link_polyline_cm(servo_deg)[:-1]
         n_seg = len(poly) - 1
         for k in range(n_seg):
             p0, p1 = poly[k], poly[k + 1]
-            # 마지막 두 구간(J4→J5 손목, J5→손끝)은 손목 카메라 브래킷 돌출을 반영해 더 두껍게 본다.
-            half_w = cfg.wrist_half_width_cm if k >= n_seg - 2 else cfg.link_half_width_cm
-            r_cm = half_w + cfg.latency_margin_cm
+            # J4→J5에는 손목 카메라 브래킷이 돌출한다.
+            half_w = cfg.wrist_half_width_cm if k == n_seg - 1 else cfg.link_half_width_cm
+            r_cm = half_w + margin_cm
             seg_len = float(np.linalg.norm(p1 - p0))
             n_s = max(2, int(np.ceil(seg_len * cfg.samples_per_cm)) + 1)
             ts = np.linspace(0.0, 1.0, n_s)
@@ -163,19 +362,21 @@ class RobotArmMasker:
             th = max(2, int(round(2.0 * self._px(r_cm, z_cm=z_mid))))
             cv2.line(out, tuple(int(round(c)) for c in uv[0]), tuple(int(round(c)) for c in uv[-1]), 1, th)
 
-        # 집게(몸체+손가락) 실제 볼록 껍질을 높이별 원근 투영 후 지연 여유만큼 팽창
-        real = servo_to_real(list(servo_deg)[:6])
-        hull_cm, _, _ = gripper_low_points_cm(real)
-        if len(hull_cm) >= 3:
-            uv_h = self._project(hull_cm)
-            hull = cv2.convexHull(np.round(uv_h).astype(np.int32).reshape(-1, 1, 2))
-            g = np.zeros_like(out)
-            cv2.fillConvexPoly(g, hull, 1)
-            z_h = float(np.median(hull_cm[:, 2]))
-            g = cv2.dilate(g, cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE, (2 * int(round(self._px(cfg.latency_margin_cm, z_h))) + 1,) * 2))
-            out |= g
         return (out > 0) & self.projector.valid_fov_mask
+
+    def fk_silhouette(self, servo_deg: Sequence[float]) -> ArmSilhouette:
+        """지도 가림 판단용 기하 실루엣과 지연 여유를 구분한다."""
+        with self.projector.using_snapshot():
+            gripper = self.gripper_silhouette(servo_deg)
+            core = self._link_mask(servo_deg, margin_cm=0.0) | gripper.core
+            padded = self._link_mask(servo_deg, margin_cm=self.cfg.latency_margin_cm) | gripper.padded
+            return ArmSilhouette(core, padded)
+
+    def fk_mask(self, servo_deg: Sequence[float]) -> np.ndarray:
+        """기존 Nadir 검출 경로에 집게·손목 FK 마스크를 공급한다."""
+        with self.projector.using_snapshot():
+            gripper = self.gripper_silhouette(servo_deg)
+            return self._link_mask(servo_deg, margin_cm=self.cfg.latency_margin_cm) | gripper.padded
 
     # ------------------------------------------------------------------ 2. 시각 보조
     def green_candidates(self, nadir_bgr: np.ndarray) -> np.ndarray:

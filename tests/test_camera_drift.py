@@ -55,7 +55,11 @@ def test_fast_check_confirms_shock_on_two_parked_frames(setup):
 def test_cusum_detects_subshock_drift(setup):
     _, board, obs = setup
     monitor = CameraDriftMonitor(board)
-    corners = projected(board, offset=(3.1, 0))
+    c = monitor.cfg
+    # 한 번에 trigger/5.5씩 쌓이는 치우침: 5회째는 아직, 6회째에 누적 경보(기준값이 보정마다 바뀌어도 같은 의미).
+    offset = c["cusum_baseline_px"] + c["cusum_slack_px"] + c["cusum_trigger_px"] / 5.5
+    assert offset < c["shock_bias_px"]
+    corners = projected(board, offset=(offset, 0))
     reports = [monitor.inspect(obs, corners=corners) for _ in range(6)]
     assert reports[4].trigger_reason == "none"
     assert reports[5].trigger_reason == "cusum_drift"
@@ -102,6 +106,10 @@ def test_recalibration_guard_outcomes(setup, monkeypatch, case):
         corners[min(board.left)] += (0, 25)
         expected = "ready"
     if case == "prune_would_lose_side":
+        # 측면 수 가드만 본다. 남긴 9개 마커의 볼록 껍질은 시점에 따라 0.04 아래일 수 있다(비스듬 보정 0.04 미만).
+        cfg["min_hull_fraction"] = 0.0
+        monitor = CameraDriftMonitor(board, cfg)
+        calibrator = OnlineExtrinsicCalibrator(monitor)
         retained = set(sorted(board.left)[:2]) | board.right
         corners = {k: v for k, v in corners.items() if k in retained}
         corners[min(board.left)] += (0, 25)

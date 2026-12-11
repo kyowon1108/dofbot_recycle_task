@@ -56,9 +56,12 @@ class ExtrinsicGeometry:
         p, c = self.projector, self.cfg
         und = cv2.fisheye.undistortPoints(pixels.reshape(-1, 1, 2), p.k_mat, p.d_vec).reshape(-1, 2)
         identity = np.eye(3)
+        # RANSAC 가설은 AP3P(최소 4점)로 만든다. SQPNP 가설은 같은 평면 마커에서 잡음 없는 모의 코너로도
+        # 새 비스듬 보정(기울기 33°)에서 내점 0/56, 옛 직하방에서 16/56만 찾았다(2026-12-11 Claude 점검,
+        # experiments/20261210_claude_view_audit/README.md 4절). 내점 재적합은 그대로 SQPNP+LM.
         ok, rv, tv, inliers = cv2.solvePnPRansac(
             obj, und, identity, None, iterationsCount=c["ransac_iterations"],
-            reprojectionError=c["ransac_normalized_px"], flags=cv2.SOLVEPNP_SQPNP,
+            reprojectionError=c["ransac_normalized_px"], flags=cv2.SOLVEPNP_AP3P,
         )
         if not ok or inliers is None or len(inliers) < 4:
             return None

@@ -293,6 +293,16 @@ def _relabeled(
             height_cm = round(min(14.0, float(obj.height_cm)), 2)
         elif getattr(obj, "source", "") == "open_world":
             height_cm = fuse_height_cm(height_cm, float(obj.height_cm), material=label, posture=posture)
+    # 검출기가 3D 세운 상자로 잰 물체(Test2에서 납작 봉지 형상 불일치로 종류·이름을 비운 세운 종이팩 등)를 종이로 바꾸면
+    # 서 있음과 잰 높이를 유지한다. 종이공 규칙(둔덕 ≤4.8cm)으로 바꾸면 13cm 상자를 낮은 둔덕으로 계획한다(2026-12-11 Picnic).
+    if (
+        label == "paper"
+        and obj.material in ("other", "vinyl")
+        and str(getattr(obj, "posture", "")) == "standing"
+        and 0.8 <= float(obj.height_cm) <= 16.0
+        and float(obj.height_cm) > float(height_cm)
+    ):
+        posture, height_cm = "standing", round(min(14.0, float(obj.height_cm)), 2)
     if (
         label == "plastic"
         and posture == "standing"
@@ -686,6 +696,10 @@ def select_candidates(
     ranked.sort(
         key=lambda item: (
             not item[0],
+            # 자기 색종이가 이미 차 있는 물체는 뒤로 미룬다(2026-12-11 실기: 종이팩이 파랑을 차지한 뒤 종이공이 바로 색종이
+            # 밖 인접 놓기 → 시험 실패). 6개 세트는 재질마다 2개라 다른 재질을 먼저 옮기는 동안 채점자가 성공 물체를 치울
+            # 시간이 생긴다(과제 PDF: 성공 물체를 색종이에서 제거). 놓기 점유 판정은 그때의 카메라 관측으로 다시 한다.
+            item[1].material in occupied_own_sheets,
             _sheet_blocks_behind(item, ranked_snapshot, occupied_own_sheets, settings),
             blocked_by_cnt.get(int(item[1].track_id), 0) > 0,
             -blocks_cnt.get(int(item[1].track_id), 0),

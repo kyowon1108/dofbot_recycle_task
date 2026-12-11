@@ -432,6 +432,21 @@ button:active:not(:disabled) {
   color: var(--color-status-warn-text);
 }
 
+.map-frozen-badge {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-end: 8px;
+  z-index: 1;
+  max-inline-size: calc(100% - 16px);
+  white-space: normal;
+  word-break: keep-all;
+  pointer-events: none;
+}
+
+.map-frozen-badge[hidden] {
+  display: none;
+}
+
 .badge-err {
   background: var(--color-status-err-bg);
   color: var(--color-status-err-text);
@@ -612,6 +627,21 @@ button:active:not(:disabled) {
   cursor: pointer;
   color: var(--color-text-primary);
   font: inherit;
+}
+
+.vision-item {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.vision-item .vision-row {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.btn-pick {
+  flex: 0 0 auto;
 }
 
 .vision-row.is-target {
@@ -834,6 +864,42 @@ dialog.exp-dialog::backdrop {
   opacity: 0.55;
 }
 
+/* 좁은 화면에서도 카메라와 3D가 판단 패널 뒤에 가리지 않게 한 열로 배치한다. */
+@media (max-width: 900px) {
+  body {
+    height: auto;
+    min-height: 100dvh;
+    overflow: auto;
+  }
+
+  .topbar-inner, .brand-group, .toolbar, .status-pills, .panel-head, .layer-toggles, .vision-mode-bar {
+    flex-wrap: wrap;
+  }
+
+  .cockpit {
+    grid-template-columns: minmax(0, 1fr);
+    flex: none;
+  }
+
+  .col-mid {
+    grid-template-rows: auto auto;
+  }
+
+  .cam-stage {
+    flex: none;
+    aspect-ratio: 4 / 3;
+  }
+
+  .viewport-stage {
+    flex: none;
+    aspect-ratio: 4 / 3;
+  }
+
+  .mode-btn {
+    white-space: normal;
+  }
+}
+
 .vision-chip {
   display: inline-block;
   margin-left: 4px;
@@ -880,6 +946,16 @@ dialog.exp-dialog::backdrop {
   margin-inline-start: auto;
 }
 
+/* 좁은 열에서 긴 힘 상태 문구(예: "힘 토글 미지원 · 새 서버 배포·재시작 필요")가 잘리지 않게 줄바꿈 */
+.teach-row:first-child {
+  flex-wrap: wrap;
+}
+
+.teach-row:first-child .badge {
+  min-width: 0;
+  white-space: normal;
+}
+
 #btn-torque[aria-pressed="true"] {
   border-color: transparent;
   background: var(--color-status-warn-bg);
@@ -901,6 +977,44 @@ dialog.exp-dialog::backdrop {
   background: var(--color-bg-surface);
   color: var(--color-text-primary);
   font-size: 0.76rem;
+}
+
+/* 힘이 빠진 동안 관절별 명령 한계 안/밖(12-10 검토 지적 10). 한계 밖이면 옮길 쪽과 크기를 붙인다. */
+.teach-limits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.teach-limits[hidden] {
+  display: none;
+}
+
+.teach-limit {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--color-status-ok-bg);
+  color: var(--color-status-ok-text);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.teach-limit.is-out {
+  max-width: 100%;
+  background: var(--color-status-err-bg);
+  color: var(--color-status-err-text);
+  font-weight: 700;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.teach-limit.is-unread {
+  background: var(--color-bg-subtle);
+  color: var(--color-text-muted);
 }
 
 .teach-msg {
