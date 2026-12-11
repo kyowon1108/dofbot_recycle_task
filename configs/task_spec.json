@@ -168,6 +168,12 @@
       "rule_max_cm": 2.6,
       "measured_height_cm": 4.5,
       "_basis": "규칙 clamp(min(w,6.5)*0.34, 1.5, 2.6)은 종전 값(출처: live_detector 2026-12-07 비닐 납작 가정). 2026-12-10 사용자 실측: 투명 비닐 봉지 중앙 높이 4.5cm(\"비닐이 지금 기준으로 중앙이 4.5cm\"). 22:48 실기(a796e5d4) vinyl #2 (-8.09,23.9) 7.37x14.26cm가 규칙값 2.21cm로 잡혀 tip 3.30cm가 허공 파지로 차단됐다. measured_height_cm가 있으면 규칙 대신 이 값을 쓴다(null이면 규칙). 초코파이는 task1_known_objects.chocopie.pouch_height_cm를 따로 쓴다."
+    },
+    "paper_ball_center_bias": {
+      "enabled": true,
+      "bias_radial_cm": 0.69,
+      "bias_tangent_cm": 0.04,
+      "_basis": "2026-12-12 색종이 실측(카메라만, 색종이당 5회, 종이공 사선3D paper_ball 맞춤 IoU 0.92~0.94): 초록 r15.7 방사 +0.74 접선 +0.02, 파랑 r23.4 방사 +0.87 접선 +0.08, 주황 r15.6 방사 +0.46 접선 +0.03(cm, 방사 + = 로봇에서 먼 쪽). 평균 방사 +0.69, 접선 +0.04를 뺀다. 남는 오차 ±0.2cm. 사용자 관찰(실기 2회 공 중심보다 먼 쪽을 집음)과 일치"
     }
   }
 }

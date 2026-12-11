@@ -104,7 +104,8 @@ class OrchestratorSettings:
     profile_fallbacks: Tuple[str, ...] = ()  # 기본 프로필 계획이 IK 해 없음 계열로 실패했을 때 순서대로 다시 계획할 프로필
     profile_fallback_on_reasons: Tuple[str, ...] = ()  # 폴백을 허용하는 실패 사유 문구(부분 일치)
     profile_fallback_server_check_profile: Optional[str] = None  # 폴백 계획의 실행 구간을 다시 검사할 서버 등가 프로필(None = 안 함)
-    lying_body_enclose_min_tilt: Mapping[str, Any] = field(default_factory=dict)  # 누운 컵 몸통 감싸기 최소 기울기 우선 탐색
+    lying_body_enclose_min_tilt: Mapping[str, Any] = field(default_factory=dict)
+    drop_fail_fast: Mapping[str, Any] = field(default_factory=dict)  # 놓기 자리 막힘 조기 포기  # 누운 컵 몸통 감싸기 최소 기울기 우선 탐색
     lying_body_enclose_pad_raise_cm: Tuple[float, ...] = ()  # 누운 컵 몸통 감싸기가 접근 검사에 걸릴 때 패드를 올려 다시 볼 값(cm)
     regrasp_max_attempts: int = 0  # 빈손 닫힘 뒤 제자리 재파지 횟수(물체당)
     regrasp_variants: Tuple[Mapping[str, Any], ...] = ()  # 재파지 변형(순서대로 계획을 시도, 처음 통과한 것 1개)
@@ -194,6 +195,7 @@ def load_orchestrator_settings(profile: str = "conservative", n_objects: Optiona
         ),  # type: ignore[arg-type]
         gravity_droop_j234_min_load=float(orch.get("gravity_droop_j234_min_load", 64.0)),
         lying_body_enclose_min_tilt=dict(orch.get("lying_body_enclose_min_tilt") or {}),
+        drop_fail_fast=dict(orch.get("drop_fail_fast") or {}),
         lying_body_enclose_pad_raise_cm=tuple(float(v) for v in orch.get("lying_body_enclose_pad_raise_cm") or ()),
         profile_fallbacks=tuple(str(p) for p in orch.get("profile_fallbacks") or ()),
         profile_fallback_on_reasons=tuple(str(r) for r in orch.get("profile_fallback_on_reasons") or ()),

@@ -1675,6 +1675,7 @@ class LiveRibbonDetector:
                 "min_iou": float(known_cup_cfg.get("min_iou", 0.6)),
                 "direction_tie_iou": known_cup_cfg.get("direction_tie_iou"),
             }
+        self._paper_ball_bias = dict(spec.get("height_rules", {}).get("paper_ball_center_bias") or {})
         bottle_cap = spec.get("height_rules", {}).get("unknown_bottle_max_axis_cm")
         self._unknown_bottle_max_axis_cm = float(bottle_cap) if bottle_cap is not None else None
         sheets_cfg = load_sheets_5cm()
@@ -2903,6 +2904,18 @@ class LiveRibbonDetector:
                         if shape_fit is not raw_fit:
                             latent_notes.append(f"#{tid} 사선3D 높이 이력 {raw_fit.height_cm:.2f}→{shape_fit.height_cm:.2f}cm")
                     cx, cy = shape_fit.cx_cm, shape_fit.cy_cm
+                    ball_bias = getattr(self, "_paper_ball_bias", {}) or {}
+                    if (mat == "paper" and ball_bias.get("enabled", False)
+                            and getattr(shape_fit, "profile", "") == "paper_ball" and math.hypot(cx, cy) > 1e-6):
+                        # 색종이 실측 일정 치우침(종이공 중심이 로봇에서 먼 쪽으로 0.5~0.9cm)을 뺀다. 설정 height_rules.paper_ball_center_bias.
+                        rr = math.hypot(cx, cy)
+                        ur = (cx / rr, cy / rr)
+                        b_rad = float(ball_bias.get("bias_radial_cm", 0.0))
+                        b_tan = float(ball_bias.get("bias_tangent_cm", 0.0))
+                        nx = cx - (b_rad * ur[0] - b_tan * ur[1])
+                        ny = cy - (b_rad * ur[1] + b_tan * ur[0])
+                        latent_notes.append(f"#{tid} 종이공 중심 보정 ({cx:.2f},{cy:.2f})→({nx:.2f},{ny:.2f})")
+                        cx, cy = round(nx, 2), round(ny, 2)
                     width_cm, length_cm, grasp_yaw, u_min = (
                         shape_fit.width_cm, shape_fit.length_cm, shape_fit.yaw_deg, shape_fit.u_min,
                     )

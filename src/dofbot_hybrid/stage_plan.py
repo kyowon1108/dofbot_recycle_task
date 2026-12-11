@@ -65,6 +65,7 @@ from .non_prehensile import (
 from .orch_settings import OrchestratorSettings, Servo
 from .pipeline.stages import PIPELINE
 from .plan_types import (
+    DropInfeasible,
     MoveStep,
     PickPlan,
     PlanError,
@@ -455,8 +456,8 @@ def _plan_with_spec(
             object_obstacle_fn=object_obstacle,
             check_fn=_check,
         ))
-    except PlanError:
-        if (spec.task1_pitch_hints_deg or spec.level_side_tolerance_cm is not None
+    except PlanError as first_exc:
+        if (isinstance(first_exc, DropInfeasible) or spec.task1_pitch_hints_deg or spec.level_side_tolerance_cm is not None
                 or float(getattr(settings, "close_tilt_co_solve_max_delta_deg", 6.0)) < 0.0):
             raise
         search_cs = _make_search(target, settings, spec, others, (tx, ty), close_deg, regrasp_ref_j5=regrasp_ref_j5)

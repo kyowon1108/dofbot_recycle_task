@@ -40,6 +40,10 @@ class PlanError(RuntimeError):
     """대상 하나를 계획할 수 없음(다음 후보로 넘어감)."""
 
 
+class DropInfeasible(PlanError):
+    """놓기 자리가 집기 후보와 무관하게 막힘: 같은 장면에서 집기 후보를 더 바꿔 풀어도 소용없다."""
+
+
 class RepositionRequired(PlanError):
     """직접 파지 불가: 사전 1회 재배치(B)가 필요함을 알리는 계획 예외."""
 

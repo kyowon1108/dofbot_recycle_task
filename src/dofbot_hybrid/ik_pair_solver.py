@@ -70,6 +70,7 @@ from .orch_settings import (
 )
 from .placement import DropPlan, plan_center_drop
 from .plan_types import (
+    DropInfeasible,
     MoveStep,
     PlanError,
     RepositionRequired,
@@ -167,6 +168,7 @@ class _GraspSearch:
     max_closed_tip_z: Optional[float] = None
     regrasp_ref_j5: Optional[float] = None
     use_cosolve: bool = False
+    drop_stage: Optional[str] = None  # 직전 후보의 놓기 단계 결과: None(놓기 전 실패)·"failed"·"ok"
 
     @property
     def profile(self) -> str:
@@ -1488,7 +1490,9 @@ def _evaluate_candidate(
            if s.spec.upright_drop_max_tilt_deg is not None else {}),
     )
     if not drop_cand.ok:
+        s.drop_stage = "failed"
         raise PlanError(f"놓기 계획 실패: {drop_cand.reason}")
+    s.drop_stage = "ok"
 
     pre_insert_q = _plan_rim_insert(s, open_cand, closed_cand, pad_z_cand, j5_deg, open_off, tilts)
     _guard_candidate_approach(s, pre_cand, pre_insert_q, grasp_open_c)
@@ -1555,6 +1559,12 @@ def _choose_candidate(
     """3-5: 비용 순 상위 후보부터 처음 통과한 것을 고른다. 모두 막히면 마지막 실패 사유로 PlanError."""
     unstable_reason: str | None = None
     eligible = 0
+    # 놓기 조기 포기: 놓기는 집기 후보마다 J5·높이를 스스로 다시 탐색하므로, 연속 N개가 놓기에서 막히고 놓기를
+    # 통과한 후보가 하나도 없으면 놓을 자리 자체가 막힌 것으로 본다(설정 orchestrator.json drop_fail_fast).
+    ff_cfg = dict(getattr(s.settings, "drop_fail_fast", {}) or {})
+    ff_limit = int(ff_cfg.get("consecutive_drop_failures", 0)) if ff_cfg.get("enabled", False) else 0
+    drop_fail_run = 0
+    drop_ever_ok = False
     for pair in ik_pairs:
         _, pad_z, _, _, closed = pair
         if s.outer_paper and not s.regrasp_from_grasp and _signed_tilt(closed) > _INWARD_PULL_TILT_DEG:
@@ -1569,6 +1579,7 @@ def _choose_candidate(
         if eligible >= MAX_IK_CANDIDATES_TO_CHECK:
             break
         eligible += 1
+        s.drop_stage = None
         try:
             return _evaluate_candidate(
                 s,
@@ -1580,6 +1591,12 @@ def _choose_candidate(
             )
         except PlanError as exc:
             s.last_err = str(exc)
+            if getattr(s, "drop_stage", None) == "failed":
+                drop_fail_run += 1
+                if ff_limit > 0 and not drop_ever_ok and drop_fail_run >= ff_limit:
+                    raise DropInfeasible(f"{s.last_err} (집기 후보 {drop_fail_run}개 연속 놓기 막힘 → 조기 포기)") from exc
+            elif getattr(s, "drop_stage", None) == "ok":
+                drop_ever_ok = True
     if unstable_reason is not None:
         # 원거리 종이는 기존 비파지 계획기가 후크를 먼저 시도하고 목표 반경·횟수 상한을 설정에서 읽는다.
         pull_r = float(s.settings.pull_into_workspace.get("target_radius_cm", 0.0))
