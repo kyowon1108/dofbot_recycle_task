@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from dofbot_hybrid.perception import (
     load_yolo_clip_config,
 )
 from dofbot_hybrid.perception.detectors import HybridDetectionBatch, YoloSceneDetector
+from dofbot_hybrid.perception.yolo_clip_backend import load_yolo_clip_config
 from dofbot_hybrid.perception.nadir_geometry import NADIR_H, NADIR_W, VirtualNadirProjector
 from dofbot_hybrid.perception.yoloe_sam_backend import RawYoloeMask
 from dofbot_hybrid.vision_bridge import DetectedObject
@@ -199,7 +201,9 @@ def test_yolo_clip_falls_back_gracefully_when_yoloe_fails(caplog: pytest.LogCapt
         def propose(self, *args, **kwargs):
             raise RuntimeError("yoloe crashed")
 
-    det = YoloClipSceneDetector(_FakeYoloScene(yolo_batch), yoloe_proposer=_BrokenYoloe())
+    # 잔여 제안기를 YOLOE로 고정한다(설정 기본이 SAM3 원격이면 테스트가 네트워크를 탄다).
+    cfg = replace(load_yolo_clip_config(), residual_proposer="yoloe")
+    det = YoloClipSceneDetector(_FakeYoloScene(yolo_batch), yoloe_proposer=_BrokenYoloe(), config=cfg)
     frame = np.full((972, 1296, 3), 30, dtype=np.uint8)
     with caplog.at_level(logging.WARNING):
         out = det.detect(frame)

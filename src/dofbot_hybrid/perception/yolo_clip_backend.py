@@ -1169,7 +1169,7 @@ class YoloClipSceneDetector(SceneDetector):
                     observed[inside] = mask[v[inside], u[inside]]
                     return ~observed
 
-                context = FitContext(obj.material, obj.posture, obj.height_cm)
+                context = FitContext(obj.material, obj.posture, obj.height_cm, yolo_kind=str(getattr(obj, "kind", "") or ""))
                 visibility = ShapeVisibility(tuple(p for key, p in shadows.items() if key != tid), outside)
                 fit = fit_mask_geometry(fitter, sil, (context, visibility))
                 cup = merged_fields["cup_observations"].get(tid)

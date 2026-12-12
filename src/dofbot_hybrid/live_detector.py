@@ -2883,7 +2883,8 @@ class LiveRibbonDetector:
             shape_fit = None
             if oblique is not None and not cuboid_fit_applied:
                 fitting = FitContext(mat, posture, height_cm,
-                                     yolo_posture=kindpose.posture if kindpose is not None and kindpose.kind == "cup" else "")
+                                     yolo_posture=kindpose.posture if kindpose is not None and kindpose.kind == "cup" else "",
+                                     yolo_kind=kindpose.kind if kindpose is not None else "")
                 visibility = ShapeVisibility(
                     tuple(it["pts_z0"] for i, it in enumerate(pre_items) if i != item_idx), outside,
                 )

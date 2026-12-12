@@ -20,6 +20,7 @@ class FitContext:
     posture: str
     height_cm: float
     yolo_posture: str = ""  # YOLO 종류·자세 클래스의 자세(없으면 ""). 누운 컵 재맞춤은 YOLO가 누움이라 할 때만 한다.
+    yolo_kind: str = ""  # YOLO 종류·자세 클래스의 종류(cup·bottle 등, 없으면 ""). 병이면 요플레 규격 원형을 쓰지 않는다.
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +59,11 @@ def shape_priors(context: FitContext) -> tuple[ShapePrior, ...]:
                 ShapePrior("paper_ball", "mound", ((5, h),)),
             )
         case "plastic":
+            if context.yolo_kind == "bottle":
+                # 2026-12-12 19:13 Test2 실기: 세운 야쿠르트형 병(다른 스캔 4.3x4.3x8.1~8.35cm)이 옆 물체에 19.9% 가리자
+                # Task1 요플레 규격 원형 'cup_inverted'(6.58x6.58x6.2cm)가 이겨 중심이 1.1cm 밀렸고, 첫 집기가 병을 밀어 빈손.
+                # YOLO가 병이라 한 물체에는 컵 규격을 대지 않고 자유 원통 맞춤만 쓴다.
+                return ()
             cup = spec["height_rules"]["oblique_cup"]
             r0, r1 = float(cup["base_diameter_cm"]) / 2.0, float(cup["rim_diameter_cm"]) / 2.0
             h, axis = float(cup["upright_height_cm"]), float(cup["lying_axis_length_cm"])
