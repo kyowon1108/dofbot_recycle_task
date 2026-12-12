@@ -735,11 +735,27 @@ def contact_j6(spec: GraspTargetSpec, real_deg5: Sequence[float], open_deg: floa
     if spec.cuboid_dims_cm is not None and spec.cuboid_yaw_deg is not None:
         narrow, major, _ = spec.cuboid_dims_cm
         eff = PaperPackPolicy.fk_side_eff_width_cm(real_deg5, narrow, major, spec.cuboid_yaw_deg)
+    if spec.near_carton_retry:
+        # 넓은 열림의 간격은 확인값을 쓰되, 손끝 길이와 접촉 몸체는 가장 열린 실측 메시를 쓴다.
+        eff = min(eff, finger_gap_cm(_near_carton_modeled_open()))
     try:
         j6 = float(close_angle_for_width(eff, 1.0))
     except (ValueError, TypeError):
         return float(close_deg)
     return min(max(j6, float(open_deg)), float(close_deg))
+
+
+def _near_carton_modeled_open() -> float:
+    return float(OverhaulConfig.section("paper_pack")["test2_lying_near"]["modeled_open_deg"])
+
+
+def near_carton_open_limit_cm(open_deg: float) -> float:
+    """열린 집게의 간격에서 기존 넓은 열림 여유를 뺀 허용 폭(cm)."""
+    wide = OverhaulConfig.section("last_resort_wide_open")
+    gap = finger_gap_cm(open_deg)
+    if wide.get("enabled", False) and open_deg == float(wide["open_deg"]):
+        gap = float(wide["gap_cm"])
+    return gap - float(wide["real_margin_cm"])
 
 
 def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IKSolution) -> Optional[str]:
@@ -848,6 +864,15 @@ def _general_pair(
             pad_high = float(pads[:, 2].max())
             if pad_high > pad_limit:
                 return None, f"접촉 패드 높이 {pad_high:.2f}cm > 낮은 옆면 상한 {pad_limit:.2f}cm"
+        if s.spec.near_carton_retry:
+            frame, _ = fk_frames(open_cand.real_deg[:5])
+            ax, ay = frame[:2, 0]
+            projected_open = near_carton_open_limit_cm(s.open_deg) * math.hypot(ax, ay)
+            yaw = math.degrees(math.atan2(ay, ax))
+            narrow, major, _ = s.spec.cuboid_dims_cm
+            needed = PaperPackPolicy.eff_width_cm(narrow, major, yaw, s.spec.cuboid_yaw_deg)
+            if needed > projected_open:
+                return None, f"누운 팩 FK 유효 폭 {needed:.2f}cm > 열린 집게 수평 여유 {projected_open:.2f}cm"
         if s.spec.level_side_tolerance_cm is not None:
             pitch_limit = s.spec.level_side_max_pitch_deviation_deg
             if any(abs(q.signed_tilt_deg - 90.0) > pitch_limit for q in (open_cand, closed_cand)):
@@ -911,13 +936,18 @@ def _general_pair(
     if s.spec.max_contact_pad_z_cm is not None and dims is not None and close_in_place:
         # 누운 팩은 접촉 J6의 실제 패드 오프셋으로 먼저 푼다. 저상 목표를 열린 J6의 더 짧은 TCP로
         # 먼저 풀면 바닥 검사 때문에 좋은 접촉 자세까지 사라지거나 후보가 패드 대신 손끝으로 올라간다.
-        j6_seed = min(s.close_deg, max(s.open_deg, close_angle_for_width(min(dims[:2]), 1.0)))
+        width = min(dims[:2])
+        if s.spec.near_carton_retry:
+            width = min(width, finger_gap_cm(_near_carton_modeled_open()))
+        j6_seed = min(s.close_deg, max(s.open_deg, close_angle_for_width(width, 1.0)))
         max_offset = s.settings.pad_mid_from_tip_cm
         contacts = solve_continuous_pitch_candidates(
             s.tx, s.ty, pad_z_cand, profile=s.profile, j5_deg=j5_deg, gripper_deg=j6_seed,
             pad_offset_cm=pad_mid_offset_cm(j6_seed, max_offset), min_pad_low_cm=s.min_low_pad,
             min_servo_j34_deg=s.min_j34, preferred_tilt_deg=0.0,
         )
+        if s.spec.near_carton_retry:
+            contacts.sort(key=lambda item: abs(item[1].signed_tilt_deg))
         last_err = None
         for _, seed in contacts:
             j6_contact = _in_place_contact_j6(s, seed)
@@ -1583,6 +1613,53 @@ def _check_open_finger_descent(s: _GraspSearch, pre_cand: IKSolution, grasp_open
         raise PlanError(f"위 대기→집기: {why}")
 
 
+def _check_near_carton_descent(
+    s: _GraspSearch, pre: IKSolution, opened: IKSolution, check_fn: Callable[..., None],
+) -> None:
+    _check_open_finger_descent(s, pre, opened.servo_deg)
+    spec = s.spec
+    cx, cy = spec.top_clear_xy_cm or spec.target_xy_cm
+    if not RigidCuboidBodyChecker.path_clear(
+        pre.servo_deg, opened.servo_deg, s.open_deg, cx, cy, spec.cuboid_yaw_deg, spec.cuboid_dims_cm,
+    ):
+        raise PlanError("위 대기→집기: 집게 몸체 직육면체 침범")
+    check_fn("위 대기→집기", pre.servo_deg, opened.servo_deg, s.others, s.profile)
+
+
+def _near_carton_pregrasp(
+    s: _GraspSearch, opened: IKSolution, j5_deg: float, check_fn: Callable[..., None],
+) -> IKSolution:
+    """같은 열린 집기 자세에 이르는 위 대기 위치와 기울기를 다시 찾는다."""
+    cfg = OverhaulConfig.section("paper_pack")["test2_lying_near"]
+    r = math.hypot(s.tx, s.ty)
+    if r == 0.0:
+        raise PlanError("근거리 누운 팩: 위 대기 이격 방향 없음")
+    tip_z = max(opened.tip_cm[2] + s.settings.approach_above_tip_cm,
+                s.target.height_cm + s.settings.approach_clear_above_top_cm)
+    tilt = _signed_tilt(opened)
+    pitches = tuple(tilt + float(d) for d in cfg["pregrasp_tilt_offsets_deg"])
+    blocker: str | None = None
+    for rise in cfg["pregrasp_extra_height_cm"]:
+        for offset in cfg["pregrasp_radial_offsets_cm"]:
+            scale = 1.0 + float(offset) / r
+            candidates = solve_continuous_pitch_candidates(
+                s.tx * scale, s.ty * scale, tip_z + float(rise),
+                profile=s.profile, j5_deg=j5_deg, gripper_deg=s.open_deg,
+                pitch_candidates=pitches, min_servo_j34_deg=s.min_j34,
+                min_pad_low_cm=s.min_low_pad, preferred_tilt_deg=tilt,
+            )
+            for _, pre in candidates:
+                try:
+                    _check_near_carton_descent(s, pre, opened, check_fn)
+                except PlanError as exc:
+                    if "이웃" in str(exc):
+                        blocker = str(exc)
+                    continue
+                return pre
+    detail = f" ({blocker})" if blocker else ""
+    raise PlanError(f"근거리 누운 팩 위 대기→집기: 이격·기울기 후보에도 무충돌 하강 해 없음{detail}")
+
+
 def _evaluate_candidate(
     s: _GraspSearch,
     pair: _IKPair,
@@ -1611,8 +1688,19 @@ def _evaluate_candidate(
         float(t)
         for t in sorted(range(min_t, 85, 2), key=lambda t: abs(t - t_ref))
     ]
-    pre_cand = _solve_pregrasp(s, open_cand, j5_deg, open_off, tilts, pad_z_cm=pad_z_cand)
-    _check_open_finger_descent(s, pre_cand, grasp_open_c)
+    try:
+        pre_cand = _solve_pregrasp(s, open_cand, j5_deg, open_off, tilts, pad_z_cm=pad_z_cand)
+        if s.spec.near_carton_retry:
+            _check_near_carton_descent(s, pre_cand, open_cand, check_fn)
+        else:
+            _check_open_finger_descent(s, pre_cand, grasp_open_c)
+    except PlanError as exc:
+        if not s.spec.near_carton_retry:
+            raise
+        try:
+            pre_cand = _near_carton_pregrasp(s, open_cand, j5_deg, check_fn)
+        except PlanError as retry_exc:
+            raise PlanError(f"{exc} / {retry_exc}") from retry_exc
     if s.spec.check_descent_droop:
         # 하강 도착 자세가 실측 처짐(J2·고부하 J3/J4)만큼 내려가도 pad 0.2cm(safety.json)를 지키는지 확인한다.
         dj34_d = _droop_j34_for_load(s.settings, open_cand.shoulder_load)

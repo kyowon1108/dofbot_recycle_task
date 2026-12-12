@@ -24,7 +24,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .grasp_policies import LyingCupPlacePolicy, PaperPackPolicy, TargetApproachGuard, VinylGraspGuardPolicy
 from .grasp_strategy import (
-    GraspTargetSpec, carton_inner_candidates, is_named_task1_object, select_grasp_strategy, task1_grasp_candidates,
+    GraspTargetSpec, _aligned_j5_with_count, carton_inner_candidates, is_named_task1_object, select_grasp_strategy,
+    task1_grasp_candidates,
 )
 from .ik_pair_solver import (
     soft_ball_pad_cap_cm,
@@ -52,6 +53,7 @@ from .ik_pair_solver import (
     _signed_tilt,
     _side_fk_width_violation,
     finger_gap_cm,
+    near_carton_open_limit_cm,
     _solve_pregrasp,
     _top_clear_low_z,
     _top_clear_violation,
@@ -607,6 +609,96 @@ def _server_equivalent_check(plan: PickPlan, start_servo: Sequence[float], check
         prev = tuple(step.servo_deg)
 
 
+def _near_lying_carton_cfg(target: DetectedObject, settings: OrchestratorSettings) -> Mapping[str, Any]:
+    if not getattr(settings, "test2_carton_grasp", False) or not PaperPackPolicy.is_lying_pack(target):
+        return {}
+    cfg = OverhaulConfig.section("paper_pack").get("test2_lying_near") or {}
+    if cfg:
+        low, high = cfg["radius_cm"]
+        if low <= math.hypot(target.x_cm, target.y_cm) <= high:
+            return cfg
+    return {}
+
+
+def _plan_near_lying_carton(
+    target: DetectedObject, scene: Sequence[DetectedObject], start_servo: Sequence[float],
+    settings: OrchestratorSettings, cfg: Mapping[str, Any],
+) -> PickPlan:
+    """가까운 누운 팩의 원래 상자와 이웃을 유지한 채 열린 접근을 다시 푼다."""
+    width = min(target.width_cm, target.length_cm)
+    wide = OverhaulConfig.section("last_resort_wide_open")
+    modeled_open = float(cfg["modeled_open_deg"])
+    openings = [settings.open_deg, modeled_open]
+    if wide.get("enabled", False) and width > near_carton_open_limit_cm(modeled_open):
+        openings.append(float(wide["open_deg"]))
+    openings = [value for value in dict.fromkeys(openings) if width <= near_carton_open_limit_cm(value)]
+    if not openings:
+        raise PlanError(f"관측 단변 {width:.2f}cm가 안전한 열린 집게 폭을 초과")
+
+    others = tuple(ob for obj in scene if obj.track_id != target.track_id for ob in object_obstacles(obj, settings))
+    target_obs = object_obstacle(target, settings)
+    server = settings.profile_fallback_server_check_profile or settings.profile
+    low_cfg = OverhaulConfig.section("paper_pack")["test2_lying"]
+    center = (target.x_cm, target.y_cm)
+    yaw = math.radians(target.grasp_yaw_deg)
+    length = max(target.width_cm, target.length_cm)
+    errors: list[str] = []
+    blockers: dict[str, None] = {}
+    drop_blockers: dict[str, None] = {}
+    fractions = tuple(float(v) for v in cfg["long_axis_fractions"])
+    # 중앙은 모든 열림·프로필을 먼저 본다. 장축 변형은 높이 오차 여유가 있는 후보부터 진행한다.
+    stages = ((True, fractions[:1]), (False, fractions[:1]), (True, fractions[1:]), (False, fractions[1:]))
+    for protect_height, offsets in stages:
+        for opening in openings:
+            for profile in dict.fromkeys((settings.profile, *settings.profile_fallbacks)):
+                st = replace(settings, open_deg=opening, profile=profile, test2_carton_grasp=protect_height)
+                base = PaperPackPolicy.build_lying_spec(
+                    target, open_gap_cm=near_carton_open_limit_cm(opening), profile=profile,
+                    default_j5_deg=st.default_j5_deg, aligned_j5_fn=_aligned_j5_with_count, spec_cls=GraspTargetSpec,
+                )
+                if base is None:
+                    continue
+                for frac in offsets:
+                    shift = length * frac
+                    xy = (round(center[0] + shift * math.sin(yaw), 2), round(center[1] - shift * math.cos(yaw), 2))
+                    j5s, n = _aligned_j5_with_count(
+                        *xy, target.grasp_yaw_deg, default_j5_deg=st.default_j5_deg, profile=profile, strict=True,
+                    )
+                    if not n:
+                        continue
+                    cap = target.height_cm - float(low_cfg["top_inset_cm"])
+                    aim = float(low_cfg["floor_based_pad_z_cm"]) if protect_height else min(
+                        cap, target.height_cm - float(low_cfg["height_overestimate_cm"])
+                    )
+                    close_width = (width - float(low_cfg["close_below_narrow_cm"])) / st.close_width_ratio
+                    spec = replace(
+                        base, target_xy_cm=xy, top_clear_xy_cm=center,
+                        j5_candidates=j5s[:n], n_aligned_j5=n, recommended_j5_deg=j5s[0],
+                        pad_z_cm=aim, max_contact_pad_z_cm=cap, close_width_cm=max(base.close_width_cm, close_width),
+                        prefer_vertical=True, check_descent_droop=True, keep_conservative_j34=True, near_carton_retry=True,
+                        reason=f"근거리 누운 팩 재계획 (J6 열림 {opening:.0f}°, 장축 {shift:+.2f}cm)",
+                    )
+                    try:
+                        plan = _plan_with_spec(target, others, target_obs, start_servo, st, spec)
+                        _server_equivalent_check(plan, start_servo, server)
+                    except PlanError as exc:
+                        detail = str(exc)
+                        errors.append(detail)
+                        found = _NEIGHBOR_RE.findall(detail)
+                        blockers.update(dict.fromkeys(found))
+                        if "놓기" in detail:
+                            drop_blockers.update(dict.fromkeys(found))
+                        continue
+                    height_note = "높이 오차 여유 유지" if protect_height else "관측 높이의 옆면에서 물림 확인"
+                    return replace(plan, plan_note=f"{spec.reason} · {height_note}")
+    detail = " / ".join(dict.fromkeys(errors[-4:]))
+    if drop_blockers:
+        detail += " · 놓기 차단 " + ", ".join(f"이웃 '{name}'" for name in drop_blockers)
+    if blockers:
+        detail += " · 경로 차단 " + ", ".join(f"이웃 '{name}'" for name in blockers)
+    raise PlanError(f"근거리 누운 팩 재계획 실패: {detail or '정렬 후보 없음'}")
+
+
 def plan_pick_with_fallback(
     target: DetectedObject,
     scene: Sequence[DetectedObject],
@@ -628,6 +720,15 @@ def plan_pick_with_fallback(
     try:
         return _plan_with_neighbor_relax(target, scene, start_servo, settings, kw)
     except PlanError as exc:
+        near = _near_lying_carton_cfg(target, settings) if kwargs.get("strategy_override") is None else {}
+        near_exc: Optional[PlanError] = None
+        if near:
+            try:
+                return _plan_near_lying_carton(target, scene, start_servo, settings, near)
+            except PlanError as err:
+                # 근거리 재계획이 실패해도 아래 기존 누운 팩 파지·넓은 열림 폴백은 그대로 시도한다(실기 성공 경로 보존).
+                # 막은 이웃 이름은 최종 오류에 남겨 판의 막힘 사슬이 쓸 수 있게 한다.
+                near_exc = err
         # Test2 누운 팩 낮은 파지(test2_lying)의 높이 오차 검사로 막히면 포기하지 않고 기존 누운 팩 파지로 다시 계획한다.
         # 2026-12-12 오프라인(BR 163326 재현): close_below 1.0 이상·높이 4cm에서 '접촉 패드 높이 > 낮은 옆면 상한 → 다음 전략
         # 없음'이 났다. 기존 파지는 같은 판 BR 실기(163326)에서 성공한 경로다(사용자 원칙: 못 집는 물체 없음).
@@ -639,15 +740,16 @@ def plan_pick_with_fallback(
             else:
                 why = f"Test2 누운 팩 낮은 파지 불가 → 기존 누운 팩 파지 ({exc})"
                 return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
+        final_exc = PlanError(f"{exc} / {near_exc}") if near_exc is not None else exc
         wide = _last_resort_wide_inputs(target, settings)
         if wide is None:
-            raise
+            raise final_exc from exc
         wide_target, wide_settings, note = wide
         wide_scene = [wide_target if obj is target else obj for obj in scene]
         try:
             plan = _plan_pick_core(wide_target, wide_scene, start_servo, wide_settings, **kw)
         except PlanError:
-            raise exc
+            raise final_exc from exc
         why = f"{note} (일반 계획 실패: {exc})"
         return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
 

@@ -99,6 +99,7 @@ class GraspTargetSpec:
     max_closed_tip_z_cm: Optional[float] = None
     max_contact_pad_z_cm: Optional[float] = None  # 접촉 순간의 필수 패드 물림 구간 z 상한.
     keep_conservative_j34: bool = False  # 추가 파지 탐색에도 conservative의 J3·J4 여유 적용.
+    near_carton_retry: bool = False  # 가까운 누운 팩의 하강 경로·개방 범위 재탐색.
     task1_pitch_hints_deg: tuple[float, ...] = ()  # 손교시 기반 후보만. 바닥·관절·충돌 기준은 그대로.
     level_side_tolerance_cm: Optional[float] = None  # 패드 중앙의 방사·수평 이동 오차 상한.
     level_side_max_pitch_deviation_deg: Optional[float] = None  # 실제 집게 축의 수평 이탈 상한.
