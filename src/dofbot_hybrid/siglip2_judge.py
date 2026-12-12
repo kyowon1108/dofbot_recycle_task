@@ -35,11 +35,13 @@ from .material_classifier import (
 LOGGER = logging.getLogger(__name__)
 TARGET_MATERIALS: Final[tuple[Literal["paper", "vinyl", "plastic"], ...]] = ("paper", "vinyl", "plastic")
 AMBIGUOUS_POLICIES: Final[tuple[Literal["fallback", "clip_argmax", "other"], ...]] = ("fallback", "clip_argmax", "other")
+SCORE_MODES: Final[tuple[Literal["max_sim", "softmax_sum"], ...]] = ("max_sim", "softmax_sum")
+VALID_TTA_VIEWS: Final[tuple[int, ...]] = (1, 4, 8)
 
 
 @dataclass(frozen=True, slots=True)
 class SigLIP2Score:
-    """단일 크롭에 대한 SigLIP2 NegLabel LSE 점수 요약."""
+    """단일 크롭에 대한 SigLIP2/CLIP 점수 요약."""
 
     pred_material: Literal["paper", "vinyl", "plastic"]
     lse_score: float
@@ -47,6 +49,9 @@ class SigLIP2Score:
     top_id_bucket: str
     top_ood_bucket: str
     material_scores: dict[str, float]
+    none_prob: float = 0.0
+    top_material_bucket: str = ""
+    bucket_probs: dict[str, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +78,15 @@ class SigLIP2JudgeConfig:
     ood_bucket_phrases: dict[str, tuple[str, ...]]
     explicit_other_buckets: frozenset[str]
     ambiguous_policy: Literal["fallback", "clip_argmax", "other"] = "fallback"
+    score_mode: Literal["max_sim", "softmax_sum"] = "max_sim"
+    softmax_scale: float = 100.0
+    none_reject_threshold: float = 0.65
+    accept_prob_min: float = 0.55
+    tta_views: int = 1
+    mask_crop_enabled: bool = False
+    mask_bg_val: int = 114
+    mask_pad_frac: float = 0.15
+    mask_dilate_px: int = 4
 
 
 def _resolve_model_preset(
@@ -125,18 +139,41 @@ def load_siglip2_judge_config(
     model_key, preset = _resolve_model_preset(raw, model=model)
     # 최상위 명시 오버라이드 키가 있으면 프리셋보다 우선한다(단위 테스트·오버라이드 호환).
     merged: dict[str, Any] = {**preset, **{k: v for k, v in raw.items() if k != "models"}}
+    # 모델 프리셋이 명시한 추론 방식·전처리·템플릿·문턱은 공통 최상위 기본값보다 우선한다.
+    preset_override_keys = (
+        "score_mode",
+        "softmax_scale",
+        "none_reject_threshold",
+        "accept_prob_min",
+        "tta_views",
+        "mask_crop_enabled",
+        "mask_bg_val",
+        "mask_pad_frac",
+        "mask_dilate_px",
+        "prompt_templates",
+        "pad_val",
+    )
+    for key in preset_override_keys:
+        if key in preset:
+            merged[key] = preset[key]
     if model is not None:
         # 호출자가 명시적으로 다른 모델을 고르면 해당 모델 프리셋의 이름·문턱·온도를 사용한다.
         for key in ("model_name", "pretrained", "tau_lse", "tau_reject", "tau_accept", "min_material_margin"):
             if key in preset:
                 merged[key] = preset[key]
-    # 모델별 문구 패치: 공통 id_bucket_phrases에서 프리셋이 지정한 버킷 문구만 그 모델용으로 바꾼다.
+    # 모델별 문구 패치: 공통 id_bucket_phrases / ood_bucket_phrases에서 프리셋이 지정한 버킷 문구만 그 모델용으로 바꾼다.
     phrase_patch = preset.get("id_bucket_phrases_patch")
     if isinstance(phrase_patch, Mapping) and phrase_patch:
         unknown_patch = sorted(set(phrase_patch) - set(dict(merged["id_bucket_phrases"])))
         if unknown_patch:
             raise ValueError(f"id_bucket_phrases_patch에 없는 버킷: {unknown_patch}")
         merged["id_bucket_phrases"] = {**dict(merged["id_bucket_phrases"]), **dict(phrase_patch)}
+    ood_patch = preset.get("ood_bucket_phrases_patch")
+    if isinstance(ood_patch, Mapping) and ood_patch:
+        unknown_ood = sorted(set(ood_patch) - set(dict(merged["ood_bucket_phrases"])))
+        if unknown_ood:
+            raise ValueError(f"ood_bucket_phrases_patch에 없는 버킷: {unknown_ood}")
+        merged["ood_bucket_phrases"] = {**dict(merged["ood_bucket_phrases"]), **dict(ood_patch)}
 
     tau_lse = float(merged["tau_lse"])
     tau_reject = float(merged["tau_reject"])
@@ -187,6 +224,30 @@ def load_siglip2_judge_config(
     amb_raw = str(merged.get("ambiguous_policy", "fallback")).strip().lower()
     if amb_raw not in AMBIGUOUS_POLICIES:
         raise ValueError(f"siglip2_judge.ambiguous_policy 오류: {amb_raw!r} (가능: {AMBIGUOUS_POLICIES})")
+    score_mode_raw = str(merged.get("score_mode", "max_sim")).strip().lower()
+    if score_mode_raw not in SCORE_MODES:
+        raise ValueError(f"siglip2_judge.score_mode 오류: {score_mode_raw!r} (가능: {SCORE_MODES})")
+    softmax_scale = float(merged.get("softmax_scale", 100.0))
+    if softmax_scale <= 0.0:
+        raise ValueError(f"siglip2_judge.softmax_scale은 양수여야 합니다: {softmax_scale}")
+    none_rej = float(merged.get("none_reject_threshold", 0.65))
+    if not (0.0 <= none_rej <= 1.0):
+        raise ValueError(f"siglip2_judge.none_reject_threshold 범위 오류: {none_rej}")
+    accept_prob_min = float(merged.get("accept_prob_min", 0.55))
+    if not (0.0 <= accept_prob_min <= 1.0):
+        raise ValueError(f"siglip2_judge.accept_prob_min 범위 오류: {accept_prob_min}")
+    tta_views = int(merged.get("tta_views", 1))
+    if tta_views not in VALID_TTA_VIEWS:
+        raise ValueError(f"siglip2_judge.tta_views 오류: {tta_views} (가능: {VALID_TTA_VIEWS})")
+    mask_bg_val = int(merged.get("mask_bg_val", merged.get("pad_val", 114)))
+    if not (0 <= mask_bg_val <= 255):
+        raise ValueError(f"siglip2_judge.mask_bg_val 범위 오류: {mask_bg_val}")
+    mask_pad_frac = float(merged.get("mask_pad_frac", 0.15))
+    if mask_pad_frac < 0.0:
+        raise ValueError(f"siglip2_judge.mask_pad_frac는 0 이상이어야 합니다: {mask_pad_frac}")
+    mask_dilate_px = int(merged.get("mask_dilate_px", 4))
+    if mask_dilate_px < 0:
+        raise ValueError(f"siglip2_judge.mask_dilate_px는 0 이상이어야 합니다: {mask_dilate_px}")
 
     return SigLIP2JudgeConfig(
         enabled=bool(merged.get("enabled", False)),
@@ -209,7 +270,97 @@ def load_siglip2_judge_config(
         ood_bucket_phrases=ood_phrases,
         explicit_other_buckets=explicit_other,
         ambiguous_policy=amb_raw,  # type: ignore[arg-type]
+        score_mode=score_mode_raw,  # type: ignore[arg-type]
+        softmax_scale=softmax_scale,
+        none_reject_threshold=none_rej,
+        accept_prob_min=accept_prob_min,
+        tta_views=tta_views,
+        mask_crop_enabled=bool(merged.get("mask_crop_enabled", False)),
+        mask_bg_val=mask_bg_val,
+        mask_pad_frac=mask_pad_frac,
+        mask_dilate_px=mask_dilate_px,
     )
+
+
+def build_masked_clip_crop(
+    frame_bgr: np.ndarray,
+    mask_poly: Any,
+    *,
+    bg_val: int = 114,
+    pad_frac: float = 0.15,
+    dilate_px: int = 4,
+) -> np.ndarray | None:
+    """전체 영상에서 윤곽(폴리곤) 내부만 남기고 바깥을 단색으로 채운 여유 크롭(BGR)을 만든다.
+
+    2026-12-12 평가(experiments/20261212_t2_run4/REPORT_clip_agy.md):
+    주변 색종이·AprilTag·팔 배경이 섞이는 bbox 원본보다 윤곽 마스킹 + 15% 여유 + 4px 팽창 + 회색 114 배경이
+    Test2 처음 보는 물체에서 더 강건하다(검정 0 배경 대비 흰 비닐·컵 가장자리 과대비 방지).
+    """
+    import cv2
+
+    if frame_bgr is None or not getattr(frame_bgr, "size", 0) or mask_poly is None:
+        return None
+    pts = np.asarray(mask_poly, dtype=np.float32).reshape(-1, 2)
+    if len(pts) < 3 or not np.isfinite(pts).all():
+        return None
+    h_img, w_img = frame_bgr.shape[:2]
+    ipts = np.rint(pts).astype(np.int32)
+    x, y, w, h = cv2.boundingRect(ipts)
+    if w < 2 or h < 2:
+        return None
+    pad = int(round(float(pad_frac) * float(max(w, h))))
+    x1 = max(0, x - pad)
+    y1 = max(0, y - pad)
+    x2 = min(w_img, x + w + pad)
+    y2 = min(h_img, y + h + pad)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    region = frame_bgr[y1:y2, x1:x2]
+    mask = np.zeros(region.shape[:2], dtype=np.uint8)
+    cv2.fillPoly(mask, [ipts - np.array([x1, y1], dtype=np.int32)], 255)
+    if int(dilate_px) > 0:
+        r = int(dilate_px)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        mask = cv2.dilate(mask, kernel)
+    out = np.full_like(region, int(bg_val))
+    out[mask > 0] = region[mask > 0]
+    return out
+
+
+def mask_crop_with_box_poly(
+    crop_bgr: np.ndarray,
+    box_px: Any,
+    mask_poly: Any,
+    *,
+    bg_val: int = 114,
+    pad_frac: float = 0.15,
+    dilate_px: int = 4,
+) -> np.ndarray:
+    """전체 프레임이 없을 때 기존 bbox 크롭에 윤곽 마스킹과 단색 여유 패딩을 적용한다(Task1 관문 폴백용)."""
+    import cv2
+
+    if crop_bgr is None or not getattr(crop_bgr, "size", 0) or box_px is None or mask_poly is None:
+        return crop_bgr
+    pts = np.asarray(mask_poly, dtype=np.float32).reshape(-1, 2)
+    if len(pts) < 3 or not np.isfinite(pts).all():
+        return crop_bgr
+    x1, y1 = int(box_px[0]), int(box_px[1])
+    h, w = crop_bgr.shape[:2]
+    ipts = np.rint(pts - np.array([float(x1), float(y1)], dtype=np.float32)).astype(np.int32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(mask, [ipts], 255)
+    if int(dilate_px) > 0:
+        r = int(dilate_px)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        mask = cv2.dilate(mask, kernel)
+    masked = np.full_like(crop_bgr, int(bg_val))
+    masked[mask > 0] = crop_bgr[mask > 0]
+    pad = int(round(float(pad_frac) * float(max(w, h))))
+    if pad <= 0:
+        return masked
+    canvas = np.full((h + 2 * pad, w + 2 * pad, 3), int(bg_val), dtype=masked.dtype)
+    canvas[pad : pad + h, pad : pad + w] = masked
+    return canvas
 
 
 def _letterbox_rgb(image: Image.Image, size: int, pad_val: int) -> Image.Image:
@@ -229,6 +380,25 @@ def _letterbox_rgb(image: Image.Image, size: int, pad_val: int) -> Image.Image:
     return Image.fromarray(canvas)
 
 
+def _tta_rgb_views(image_rgb: Image.Image, n_views: int) -> list[Image.Image]:
+    """회전(4뷰: 90°×4) 또는 회전×좌우반전(8뷰) TTA 뷰 목록을 만든다."""
+    if n_views <= 1:
+        return [image_rgb]
+    rots = [
+        image_rgb,
+        image_rgb.transpose(Image.Transpose.ROTATE_90),
+        image_rgb.transpose(Image.Transpose.ROTATE_180),
+        image_rgb.transpose(Image.Transpose.ROTATE_270),
+    ]
+    if n_views == 4:
+        return rots
+    out: list[Image.Image] = []
+    for im in rots:
+        out.append(im)
+        out.append(im.transpose(Image.Transpose.FLIP_LEFT_RIGHT))
+    return out
+
+
 def compute_neglabel_lse(
     img_emb: np.ndarray,
     id_names: tuple[str, ...],
@@ -239,9 +409,9 @@ def compute_neglabel_lse(
     tau_lse: float,
 ) -> SigLIP2Score:
     """L2 정규화 이미지 임베딩과 사전 계산 텍스트 임베딩으로 NegLabel LSE 점수를 산출한다."""
-    vec = np.asarray(img_emb, dtype=np.float64).reshape(-1)
-    sim_id = (vec @ np.asarray(id_text, dtype=np.float64).T).reshape(-1)
-    sim_ood = (vec @ np.asarray(ood_text, dtype=np.float64).T).reshape(-1)
+    vec = np.asarray(img_emb, dtype=np.float32).reshape(-1)
+    sim_id = np.einsum("d,kd->k", vec, np.asarray(id_text, dtype=np.float32)).astype(np.float64)
+    sim_ood = np.einsum("d,kd->k", vec, np.asarray(ood_text, dtype=np.float32)).astype(np.float64)
 
     mat_scores: dict[str, float] = {}
     for mat in TARGET_MATERIALS:
@@ -252,6 +422,8 @@ def compute_neglabel_lse(
     pred_mat = ranked[0]
     mat_margin = float(mat_scores[ranked[0]] - mat_scores[ranked[1]])
     top_id_bucket = id_names[int(sim_id.argmax())]
+    pred_idxs = [i for i, bname in enumerate(id_names) if id_buckets[bname] == pred_mat]
+    top_mat_bucket = id_names[max(pred_idxs, key=lambda i: float(sim_id[i]))] if pred_idxs else top_id_bucket
     top_ood_bucket = ood_names[int(sim_ood.argmax())]
 
     lse_id = float(np.logaddexp.reduce(sim_id / float(tau_lse)))
@@ -265,6 +437,66 @@ def compute_neglabel_lse(
         top_id_bucket=top_id_bucket,
         top_ood_bucket=top_ood_bucket,
         material_scores=mat_scores,
+        none_prob=0.0,
+        top_material_bucket=top_mat_bucket,
+    )
+
+
+def compute_kind_softmax_score(
+    img_emb: np.ndarray,
+    id_names: tuple[str, ...],
+    id_text: np.ndarray,
+    ood_names: tuple[str, ...],
+    ood_text: np.ndarray,
+    id_buckets: Mapping[str, Literal["paper", "vinyl", "plastic"]],
+    *,
+    softmax_scale: float = 100.0,
+    tau_lse: float = 0.05,
+) -> SigLIP2Score:
+    """종류(ID 버킷) + 비대상(OOD/none 버킷) 전체 softmax 확률에서 재질별 종류 확률 합과 none 확률을 산출한다."""
+    vec = np.asarray(img_emb, dtype=np.float32).reshape(-1)
+    sim_id = np.einsum("d,kd->k", vec, np.asarray(id_text, dtype=np.float32)).astype(np.float64)
+    sim_ood = np.einsum("d,kd->k", vec, np.asarray(ood_text, dtype=np.float32)).astype(np.float64)
+
+    all_logits = float(softmax_scale) * np.concatenate([sim_id, sim_ood], axis=0)
+    all_logits = all_logits - float(all_logits.max())
+    probs = np.exp(all_logits)
+    probs = probs / max(float(probs.sum()), 1e-12)
+
+    n_id = len(id_names)
+    id_probs = probs[:n_id]
+    ood_probs = probs[n_id:]
+    none_prob = float(ood_probs.sum())
+    id_sum = max(float(id_probs.sum()), 1e-12)
+    norm_id = id_probs / id_sum
+
+    bucket_probs = {id_names[i]: float(norm_id[i]) for i in range(n_id)}
+    mat_scores: dict[str, float] = {
+        mat: float(sum(norm_id[i] for i, bname in enumerate(id_names) if id_buckets[bname] == mat))
+        for mat in TARGET_MATERIALS
+    }
+    ranked = sorted(TARGET_MATERIALS, key=lambda m: mat_scores[m], reverse=True)
+    pred_mat = ranked[0]
+    mat_margin = float(mat_scores[ranked[0]] - mat_scores[ranked[1]])
+    top_id_bucket = id_names[int(id_probs.argmax())]
+    pred_idxs = [i for i, bname in enumerate(id_names) if id_buckets[bname] == pred_mat]
+    top_mat_bucket = id_names[max(pred_idxs, key=lambda i: float(id_probs[i]))] if pred_idxs else top_id_bucket
+    top_ood_bucket = ood_names[int(ood_probs.argmax())]
+
+    lse_id = float(np.logaddexp.reduce(sim_id / float(tau_lse)))
+    lse_ood = float(np.logaddexp.reduce(sim_ood / float(tau_lse)))
+    lse_score = lse_id - lse_ood
+
+    return SigLIP2Score(
+        pred_material=pred_mat,
+        lse_score=lse_score,
+        material_margin=mat_margin,
+        top_id_bucket=top_id_bucket,
+        top_ood_bucket=top_ood_bucket,
+        material_scores=mat_scores,
+        none_prob=none_prob,
+        top_material_bucket=top_mat_bucket,
+        bucket_probs=bucket_probs,
     )
 
 
@@ -351,21 +583,30 @@ class _OpenClipSigLIP2Backend:
                 embs.append(mean_e.cpu().numpy())
         return np.stack(embs, axis=0)
 
-    def embed_images(self, images_rgb: list[Image.Image]) -> np.ndarray:
+    def embed_images(self, images_rgb: list[Image.Image], *, use_tta: bool = False) -> np.ndarray:
         """정규화한 이미지 임베딩 (N, D). 한 장면의 크롭을 한 번에 넣어 물체 수만큼 모델을 부르지 않는다.
-        Task1 사진첩 관문이 재질 판정과 같은 모델·전처리를 쓰게 한다."""
+        Task1 사진첩 관문이 재질 판정과 같은 모델·전처리를 쓰게 한다(기본 1뷰로 기존 사진첩 임베딩 호환 유지)."""
         import torch
 
         self.load()
         assert self._model is not None and self._preprocess is not None
-        batch = torch.stack([
-            self._preprocess(_letterbox_rgb(im, self.config.input_size, self.config.pad_val)) for im in images_rgb
-        ]).to(self._device)
+        n_views = self.config.tta_views if use_tta else 1
+        pad_val = self.config.mask_bg_val if self.config.mask_crop_enabled else self.config.pad_val
+        tensors = [
+            self._preprocess(_letterbox_rgb(v, self.config.input_size, pad_val))
+            for im in images_rgb
+            for v in _tta_rgb_views(im, n_views)
+        ]
+        batch = torch.stack(tensors).to(self._device)
         with torch.inference_mode():
             emb = torch.nn.functional.normalize(self._model.encode_image(batch).float(), dim=-1)
             if self._device.type == "mps":
                 torch.mps.synchronize()
-        return emb.cpu().numpy()
+        arr = emb.cpu().numpy()
+        if n_views > 1:
+            arr = arr.reshape(len(images_rgb), n_views, -1).mean(axis=1)
+            arr = arr / np.clip(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8, None)
+        return arr
 
     def score_image(self, image_rgb: Image.Image) -> SigLIP2Score:
         import torch
@@ -374,15 +615,35 @@ class _OpenClipSigLIP2Backend:
         assert self._model is not None and self._preprocess is not None
         assert self._id_text is not None and self._ood_text is not None
 
-        lb = _letterbox_rgb(image_rgb, self.config.input_size, self.config.pad_val)
-        tensor = self._preprocess(lb).unsqueeze(0).to(self._device)
+        n_views = self.config.tta_views
+        pad_val = self.config.mask_bg_val if self.config.mask_crop_enabled else self.config.pad_val
+        views = _tta_rgb_views(image_rgb, n_views)
+        batch = torch.stack([
+            self._preprocess(_letterbox_rgb(v, self.config.input_size, pad_val)) for v in views
+        ]).to(self._device)
         with torch.inference_mode():
-            emb = self._model.encode_image(tensor)
+            emb = self._model.encode_image(batch)
             emb = torch.nn.functional.normalize(emb.float(), dim=-1)
             if self._device.type == "mps":
                 torch.mps.synchronize()
-            emb_np = emb.cpu().numpy()[0]
+            emb_arr = emb.cpu().numpy()
+        if len(views) > 1:
+            emb_np = emb_arr.mean(axis=0)
+            emb_np = emb_np / max(float(np.linalg.norm(emb_np)), 1e-8)
+        else:
+            emb_np = emb_arr[0]
 
+        if self.config.score_mode == "softmax_sum":
+            return compute_kind_softmax_score(
+                emb_np,
+                self._id_names,
+                self._id_text,
+                self._ood_names,
+                self._ood_text,
+                self.config.id_buckets,
+                softmax_scale=self.config.softmax_scale,
+                tau_lse=self.config.tau_lse,
+            )
         return compute_neglabel_lse(
             emb_np,
             self._id_names,
@@ -535,33 +796,68 @@ class SigLIP2MaterialJudge(LocalVLMClassifier):
 
         latency_ms = (perf_counter() - start) * 1000.0
 
-        # 1) 확실 수용: 재질 즉시 반환
-        if score.lse_score >= self.config.tau_accept and score.material_margin >= self.config.min_material_margin:
-            return (
-                VLMResult(
-                    label=score.pred_material,
-                    raw_response=score.pred_material,
-                    confidence=None,
-                    latency_ms=latency_ms,
-                    source="local_vlm",
-                    reason=f"siglip2_accept:model={self.config.model_key},lse={score.lse_score:.4f},margin={score.material_margin:.4f}",
-                ),
-                score,
-            )
+        if self.config.score_mode == "softmax_sum":
+            # softmax_sum 모드: none(OOD) 확률 합이 문턱 이상이면 먼저 explicit other 차단,
+            # 아니면 재질 확률 합과 마진이 충분할 때 즉시 수용한다.
+            if score.none_prob >= self.config.none_reject_threshold and score.top_ood_bucket in self.config.explicit_other_buckets:
+                return (
+                    VLMResult(
+                        label="other",
+                        raw_response="other",
+                        confidence=None,
+                        latency_ms=latency_ms,
+                        source="local_vlm",
+                        reason=(
+                            f"siglip2_ood_reject:{score.top_ood_bucket}:model={self.config.model_key},"
+                            f"none={score.none_prob:.4f},lse={score.lse_score:.4f}"
+                        ),
+                    ),
+                    score,
+                )
+            top_prob = float(score.material_scores.get(score.pred_material, 0.0))
+            if top_prob >= self.config.accept_prob_min and score.material_margin >= self.config.min_material_margin:
+                return (
+                    VLMResult(
+                        label=score.pred_material,
+                        raw_response=score.pred_material,
+                        confidence=None,
+                        latency_ms=latency_ms,
+                        source="local_vlm",
+                        reason=(
+                            f"siglip2_accept:model={self.config.model_key},prob={top_prob:.4f},"
+                            f"margin={score.material_margin:.4f},none={score.none_prob:.4f},kind={score.top_material_bucket or score.top_id_bucket}"
+                        ),
+                    ),
+                    score,
+                )
+        else:
+            # 1) 확실 수용: 재질 즉시 반환
+            if score.lse_score >= self.config.tau_accept and score.material_margin >= self.config.min_material_margin:
+                return (
+                    VLMResult(
+                        label=score.pred_material,
+                        raw_response=score.pred_material,
+                        confidence=None,
+                        latency_ms=latency_ms,
+                        source="local_vlm",
+                        reason=f"siglip2_accept:model={self.config.model_key},lse={score.lse_score:.4f},margin={score.material_margin:.4f}",
+                    ),
+                    score,
+                )
 
-        # 2) 공구·비대상 부정 앵커 승리: 명시적 other 반환 (stage_select hold_demoted_other 호환)
-        if score.lse_score <= self.config.tau_reject and score.top_ood_bucket in self.config.explicit_other_buckets:
-            return (
-                VLMResult(
-                    label="other",
-                    raw_response="other",
-                    confidence=None,
-                    latency_ms=latency_ms,
-                    source="local_vlm",
-                    reason=f"siglip2_ood_reject:{score.top_ood_bucket}:model={self.config.model_key},lse={score.lse_score:.4f}",
-                ),
-                score,
-            )
+            # 2) 공구·비대상 부정 앵커 승리: 명시적 other 반환 (stage_select hold_demoted_other 호환)
+            if score.lse_score <= self.config.tau_reject and score.top_ood_bucket in self.config.explicit_other_buckets:
+                return (
+                    VLMResult(
+                        label="other",
+                        raw_response="other",
+                        confidence=None,
+                        latency_ms=latency_ms,
+                        source="local_vlm",
+                        reason=f"siglip2_ood_reject:{score.top_ood_bucket}:model={self.config.model_key},lse={score.lse_score:.4f}",
+                    ),
+                    score,
+                )
 
         # 3) 애매 구간: 순수 CLIP 종결(clip_argmax / other) 또는 폴백
         amb_policy = getattr(self.config, "ambiguous_policy", "fallback")

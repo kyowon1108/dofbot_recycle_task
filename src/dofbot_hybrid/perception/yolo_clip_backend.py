@@ -13,7 +13,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
+import itertools
 import logging
+import math
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -68,6 +71,10 @@ class MaterialJudgeConfig:
     small_noise_max_height_cm: float = 2.6
     task1_known_objects_enabled: bool = True
     task1_known_objects_keep: Tuple[str, ...] = ()
+    bucket_to_kind: Dict[str, str] = field(default_factory=dict)
+    scene6_weak_prior_enabled: bool = False
+    scene6_weak_prior_max_gap: float = 0.25
+    scene6_weak_prior_max_overrides: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +92,9 @@ class YoloClipConfig:
     unocc_sheet_iou_max: float = 0.62
     dedup_iou_max: float = 0.50
     sam3_fallback_min_giant_area_px: int = 12000
+    # 잔여 제안기: "yoloe"(기존) 또는 "sam3"(원본 프레임 SAM3 텍스트 분할, 실패·마감 부족 시 YOLOE로 폴백).
+    residual_proposer: str = "yoloe"
+    sam3: Dict[str, Any] = field(default_factory=dict)
     material_judge: MaterialJudgeConfig = field(default_factory=MaterialJudgeConfig)
 
 
@@ -99,6 +109,13 @@ def load_material_judge_config(raw: Optional[Mapping[str, Any]]) -> MaterialJudg
     for key in ("enabled", "task1_known_objects_enabled"):
         if key in raw and not isinstance(raw[key], bool):
             raise ValueError(f"material_judge.{key}는 true/false여야 합니다: {raw[key]!r}")
+    b2k_raw = raw.get("bucket_to_kind") or {}
+    if not isinstance(b2k_raw, Mapping):
+        raise ValueError(f"material_judge.bucket_to_kind는 맵이어야 합니다: {b2k_raw!r}")
+    b2k = {str(k): str(v) for k, v in b2k_raw.items() if not str(k).startswith("_") and str(v).strip()}
+    s6_raw = raw.get("scene6_weak_prior") or {}
+    if not isinstance(s6_raw, Mapping):
+        raise ValueError(f"material_judge.scene6_weak_prior는 맵이어야 합니다: {s6_raw!r}")
     cfg = MaterialJudgeConfig(
         enabled=bool(raw.get("enabled", False)),
         model=None if model is None or not str(model).strip() else str(model).strip(),
@@ -109,6 +126,10 @@ def load_material_judge_config(raw: Optional[Mapping[str, Any]]) -> MaterialJudg
         small_noise_max_height_cm=float(raw.get("small_noise_max_height_cm", 2.6)),
         task1_known_objects_enabled=bool(raw.get("task1_known_objects_enabled", True)),
         task1_known_objects_keep=tuple(str(k) for k in (raw.get("task1_known_objects_keep") or ())),
+        bucket_to_kind=b2k,
+        scene6_weak_prior_enabled=bool(s6_raw.get("enabled", False)),
+        scene6_weak_prior_max_gap=float(s6_raw.get("max_override_prob_gap", 0.25)),
+        scene6_weak_prior_max_overrides=int(s6_raw.get("max_overrides", 2)),
     )
     if not (0.0 < cfg.low_confidence < cfg.accept_confidence_min <= 1.0):
         raise ValueError(
@@ -143,8 +164,12 @@ def load_yolo_clip_config(vision_cfg: Optional[Mapping[str, Any]] = None) -> Yol
         unocc_sheet_iou_max=float(raw.get("unocc_sheet_iou_max", 0.62)),
         dedup_iou_max=float(raw.get("dedup_iou_max", 0.50)),
         sam3_fallback_min_giant_area_px=int(raw.get("sam3_fallback_min_giant_area_px", 12000)),
+        residual_proposer=str(raw.get("residual_proposer", "yoloe")),
+        sam3={k: v for k, v in dict(raw.get("sam3") or {}).items() if not str(k).startswith("_")},
         material_judge=judge_cfg,
     )
+    if cfg.residual_proposer not in ("yoloe", "sam3"):
+        raise ValueError(f"yolo_clip_fastpath.residual_proposer 오류: {cfg.residual_proposer}")
     if not (0.0 < cfg.yoloe_conf <= 1.0):
         raise ValueError(f"yolo_clip_fastpath.yoloe_conf 범위 오류: {cfg.yoloe_conf}")
     if not (0.0 < cfg.residual_overlap_max <= 1.0):
@@ -188,11 +213,14 @@ class YoloClipSceneDetector(SceneDetector):
         self.material_judge = material_judge
         self.task1_gate = task1_gate
         self._gate_passed_ids: Set[int] = set()
+        self._last_clip_kinds: Dict[int, str] = {}
         self.config = config if config is not None else load_yolo_clip_config()
         self.projector = projector or VirtualNadirProjector()
         self._yoloe_injected = yoloe_proposer is not None
         self._yoloe: Optional[Any] = yoloe_proposer
         self._yoloe_load_failed = False
+        self._sam3: Optional[Any] = None
+        self._sam3_load_failed = False
         self.fallback_proposer: Optional[Any] = fallback_proposer
         self.latent_classifier = latent_classifier
         self.latent_mode = str(latent_mode or "assist")
@@ -223,6 +251,48 @@ class YoloClipSceneDetector(SceneDetector):
             self._yoloe_load_failed = True
             LOGGER.warning("yolo_clip YOLOE-26m-pf 로드 실패 → YOLO 단독으로 폴백합니다: %s", exc)
             return None
+
+    def _get_sam3(self) -> Optional[Any]:
+        """SAM3 잔여 제안기를 지연 로드한다. 실패하면 경고 후 YOLOE 경로로 무중단 동작한다."""
+        if self.config.residual_proposer != "sam3" or self._sam3_load_failed:
+            return None
+        if self._sam3 is not None:
+            return self._sam3
+        try:
+            from .sam3_proposer import Sam3TextProposer
+
+            sc = dict(self.config.sam3)
+            self._sam3 = Sam3TextProposer(
+                str(sc["model_dir"]),
+                endpoint=sc.get("endpoint") or None,
+                remote_timeout_s=float(sc.get("remote_timeout_s", 3.0)),
+                local_fallback=bool(sc.get("local_fallback", True)),
+                prompt=str(sc.get("prompt", "object")),
+                score_threshold=float(sc.get("score_threshold", 0.4)),
+                mask_threshold=float(sc.get("mask_threshold", 0.5)),
+                dtype=str(sc.get("dtype", "float16")),
+                min_area_px=self.config.min_area_nadir_px,
+                max_area_px=self.config.max_area_nadir_px,
+                min_deadline_s=float(sc.get("min_deadline_s", 4.0)),
+            )
+            return self._sam3
+        except Exception as exc:
+            self._sam3_load_failed = True
+            LOGGER.warning("yolo_clip SAM3 로드 실패 → YOLOE 잔여 제안으로 폴백합니다: %s", exc)
+            return None
+
+    def warmup(self) -> Dict[str, Any]:
+        """시험 타이머 전에 잔여 제안기를 올리고 1회 예열한다(SAM3 첫 추론 약 4.5초 → 이후 약 3초)."""
+        info: Dict[str, Any] = {"residual_proposer": self.config.residual_proposer}
+        sam3 = self._get_sam3()
+        if sam3 is not None:
+            try:
+                info["sam3_warmup_ms"] = sam3.warmup()
+            except Exception as exc:
+                info["sam3_warning"] = f"SAM3 예열 실패: {exc}"
+        if sam3 is None:
+            info["yoloe_loaded"] = self._get_yoloe() is not None
+        return info
 
     def drift_projector(self) -> VirtualNadirProjector:
         return self.projector
@@ -339,12 +409,13 @@ class YoloClipSceneDetector(SceneDetector):
         arm_joints_deg: Optional[Sequence[Optional[float]]],
         arm_busy: bool,
     ) -> Tuple[List[DetectedObject], Dict[str, Dict[int, Any]], List[str], List[str]]:
-        """YOLOE-26m-pf로 1차 YOLO가 놓친 잔여 미지 물체만 빠르게 추출한다(중복 pre-dedup)."""
-        yoloe = self._get_yoloe()
+        """1차 YOLO가 놓친 잔여 미지 물체만 추출한다(SAM3 또는 YOLOE-26m-pf, 중복 pre-dedup)."""
+        sam3 = self._get_sam3()
+        yoloe = None if sam3 is not None else self._get_yoloe()
         extra_fields: Dict[str, Dict[int, Any]] = {name: {} for name in _BATCH_ITEM_FIELDS}
         lat_notes: List[str] = []
         sheet_notes: List[str] = []
-        if yoloe is None:
+        if sam3 is None and yoloe is None:
             return [], extra_fields, lat_notes, sheet_notes
 
         nadir_bgr = self.projector.warp_to_nadir(frame_bgr)
@@ -360,14 +431,32 @@ class YoloClipSceneDetector(SceneDetector):
         oblique_cfg = load_oblique_view_config()
         if oblique_mode_active(self.projector.r_mat, oblique_cfg):
             extra_fields["oblique_residual"] = {}
+        raw_cue = "yoloe_pf"
+        raw_masks: List[RawYoloeMask] = []
+        yoloe_ms = 0.0
+        if sam3 is not None:
+            try:
+                raw_masks, yoloe_ms = sam3.propose_frame(
+                    frame_bgr, self.projector, work, clip_mask=clip_mask, deadline_monotonic=self._deadline_monotonic,
+                )
+                raw_cue = "sam3"
+                lat_notes.append(
+                    f"yolo_clip SAM3({getattr(sam3, 'last_backend', '')}) 잔여 제안 {len(raw_masks)}건 ({yoloe_ms:.1f}ms)"
+                )
+            except Exception as exc:
+                LOGGER.warning("yolo_clip SAM3 제안 실패 → YOLOE 폴백: %s", exc)
+                lat_notes.append(f"yolo_clip SAM3 실패 → YOLOE 폴백: {exc}")
+                yoloe = self._get_yoloe()
+                if yoloe is None:
+                    return [], extra_fields, lat_notes, sheet_notes
         try:
-            raw_masks: List[RawYoloeMask]
-            raw_masks, yoloe_ms = yoloe.propose(
-                nadir_bgr,
-                work,
-                clip_mask=clip_mask,
-                deadline_monotonic=self._deadline_monotonic,
-            )
+            if raw_cue != "sam3":
+                raw_masks, yoloe_ms = yoloe.propose(
+                    nadir_bgr,
+                    work,
+                    clip_mask=clip_mask,
+                    deadline_monotonic=self._deadline_monotonic,
+                )
         except Exception as exc:
             LOGGER.warning("yolo_clip YOLOE 제안 실패 → YOLO 단독 유지: %s", exc)
             return [], extra_fields, [f"yolo_clip YOLOE 오류: {exc}"], sheet_notes
@@ -426,7 +515,7 @@ class YoloClipSceneDetector(SceneDetector):
                 pre_candidates.append((ry, m))
                 cue_sources.append(cue_name)
 
-        _accept_raw_masks(raw_sorted, "yoloe_pf")
+        _accept_raw_masks(raw_sorted, raw_cue)
 
         # 3-b) 조건부 SAM 3 보강 훅: YOLOE 잔여가 없거나 거대 맞닿음 마스크가 있을 때만 선택적으로 호출
         has_giant = any(int(m.sum()) >= self.config.sam3_fallback_min_giant_area_px for _, m in pre_candidates)
@@ -649,15 +738,42 @@ class YoloClipSceneDetector(SceneDetector):
             LOGGER.warning("CLIP 교정 기억 조회 실패: %s", exc)
             return None
 
+    def _build_clip_input_crop(
+        self,
+        tid: int,
+        fields: Dict[str, Dict[int, Any]],
+        frame_bgr: Optional[np.ndarray],
+    ) -> Any:
+        """CLIP 입력 크롭을 만든다. mask_crop_enabled이고 전체 프레임·윤곽이 있으면 윤곽 내부만 남긴 단색 여유 크롭을 쓴다."""
+        raw_crop = fields["crops_bgr"].get(tid)
+        jcfg = getattr(self.material_judge, "config", None)
+        if not bool(getattr(jcfg, "mask_crop_enabled", False)) or frame_bgr is None:
+            return raw_crop
+        poly = fields.get("masks_px", {}).get(tid)
+        if poly is None or len(poly) < 3:
+            return raw_crop
+        from ..siglip2_judge import build_masked_clip_crop
+
+        masked = build_masked_clip_crop(
+            frame_bgr,
+            poly,
+            bg_val=int(getattr(jcfg, "mask_bg_val", 114)),
+            pad_frac=float(getattr(jcfg, "mask_pad_frac", 0.15)),
+            dilate_px=int(getattr(jcfg, "mask_dilate_px", 4)),
+        )
+        return masked if (masked is not None and masked.size) else raw_crop
+
     def _judge_materials(
         self,
         objects: Sequence[DetectedObject],
         fields: Dict[str, Dict[int, Any]],
         residual_ids: frozenset,
+        *,
+        frame_bgr: Optional[np.ndarray] = None,
     ) -> Tuple[List[DetectedObject], List[str], Set[int]]:
         """Test2 재질을 CLIP으로 판정한다. 종류·자세가 확인된 YOLO 주 검출은 그대로 둔다.
 
-        - 수용(`siglip2_accept`, lse ≥ tau_accept): 그 재질, 신뢰도 max(원래, accept_confidence_min).
+        - 수용(`siglip2_accept`): 그 재질, 신뢰도 max(원래, accept_confidence_min).
         - 애매(argmax): 최고 점수 재질, 신뢰도 low_confidence(< 0.55라 선정 순위가 뒤로 간다).
         - other(ood_reject): YOLOE 잔여 + `other_keep_buckets` 버킷이면 other 유지. 그 밖(YOLO 1차 포함)은 최고 점수 재질 + low_confidence.
         - 소형 잡음 잔여(최대 변·높이 문턱 미만)는 판정하지 않고 other로 둔다(stage_select 잡음 필터를 우회하지 않게).
@@ -668,6 +784,7 @@ class YoloClipSceneDetector(SceneDetector):
         """
         cfg = self.config.material_judge
         judge = self.material_judge
+        self._last_clip_kinds = {}
         if not cfg.enabled or judge is None or not objects:
             return list(objects), [], set()
         from ..stage_select import _relabeled  # 지연 import(순환 방지): 선정 단계와 같은 재라벨 규칙을 그대로 쓴다.
@@ -682,11 +799,12 @@ class YoloClipSceneDetector(SceneDetector):
         out: List[DetectedObject] = []
         notes: List[str] = []
         judged: Set[int] = set()
+        clip_probs_by_tid: Dict[int, Dict[str, float]] = {}
         n_changed = 0
         for obj in objects:
             tid = int(obj.track_id)
             tag = f"#{tid} {obj.material}"
-            crop = fields["crops_bgr"].get(tid)
+            raw_crop = fields["crops_bgr"].get(tid)
             is_residual = tid in residual_ids
             if tid in self._gate_passed_ids:
                 notes.append(f"CLIP 재질 판정 생략 {tag}: Task1 관문 통과(YOLO 재질 유지)")
@@ -700,7 +818,7 @@ class YoloClipSceneDetector(SceneDetector):
                 notes.append(f"CLIP 재질 판정 생략 {tag}: Task1 규격 물체({obj.known_object})")
                 out.append(obj)
                 continue
-            if crop is None or not getattr(crop, "size", 0):
+            if raw_crop is None or not getattr(raw_crop, "size", 0):
                 notes.append(f"CLIP 재질 판정 생략 {tag}: 크롭 없음")
                 out.append(obj)
                 continue
@@ -715,7 +833,8 @@ class YoloClipSceneDetector(SceneDetector):
                 notes.append(f"CLIP 재질 판정 생략 {tag}: 마감 초과")
                 out.append(obj)
                 continue
-            memo = self._correction_lookup(crop) if self.single_judge else None
+            clip_crop = self._build_clip_input_crop(tid, fields, frame_bgr)
+            memo = self._correction_lookup(clip_crop) if self.single_judge else None
             if memo is not None and memo.label not in _KNOWN_MATERIALS:
                 # not_object 교정: 물체가 아니라고 등록된 것과 닮았다 → 대상에서 뺀다.
                 judged.add(tid)
@@ -733,7 +852,7 @@ class YoloClipSceneDetector(SceneDetector):
                 relabel_notes: List[str] = []
                 new_obj = _relabeled(obj, memo.label, conf, "local_vlm", lambda _o, fp=footprint: fp, relabel_notes)
                 if memo.label == "plastic":
-                    cup_new = analyze_cup_observation(new_obj, footprint, crop_bgr=crop)
+                    cup_new = analyze_cup_observation(new_obj, footprint, crop_bgr=raw_crop)
                     if cup_new is not None:
                         fields["cup_observations"][tid] = cup_new
                 else:
@@ -747,7 +866,7 @@ class YoloClipSceneDetector(SceneDetector):
                 notes.extend(relabel_notes)
                 continue
             try:
-                res, score = judge.classify_with_score(crop)
+                res, score = judge.classify_with_score(clip_crop)
             except Exception as exc:  # 판정기 오류로 판을 멈추지 않는다(검출기 결과 유지).
                 LOGGER.warning("yolo_clip CLIP 재질 판정 실패 #%s: %s", tid, exc)
                 notes.append(f"CLIP 재질 판정 실패 {tag}: {exc} → 검출기 재질 유지")
@@ -760,7 +879,10 @@ class YoloClipSceneDetector(SceneDetector):
             label = str(res.label)
             reason_kind = str(getattr(res, "reason", "") or "").split(":", 1)[0]
             top_ood = str(score.top_ood_bucket)
-            detail = f"lse={float(score.lse_score):.3f}, margin={float(score.material_margin):.3f}, top_ood={top_ood}"
+            none_p = float(getattr(score, "none_prob", 0.0) or 0.0)
+            top_mat_bkt = str(getattr(score, "top_material_bucket", "") or getattr(score, "top_id_bucket", "") or "")
+            clip_kind = cfg.bucket_to_kind.get(top_mat_bkt, "") if cfg.bucket_to_kind else ""
+            detail = f"lse={float(score.lse_score):.3f}, margin={float(score.material_margin):.3f}, none={none_p:.3f}, kind={clip_kind or top_mat_bkt}, top_ood={top_ood}"
             if label in _KNOWN_MATERIALS and reason_kind == "siglip2_accept":
                 # latent로 강등된 물체(0.93→0.54)는 강등 전 YOLO 신뢰도를 기준으로 삼는다(같은 재질일 때만).
                 raw_ev = fields["raw_material_evidence"].get(tid)
@@ -781,6 +903,11 @@ class YoloClipSceneDetector(SceneDetector):
                 notes.append(f"CLIP 재질 미확정 {tag}: {new_mat} → 검출기 재질 유지")
                 out.append(obj)
                 continue
+            if clip_kind:
+                self._last_clip_kinds[tid] = clip_kind
+            mat_scores = dict(getattr(score, "material_scores", None) or {})
+            if all(m in mat_scores for m in _KNOWN_MATERIALS) and sum(mat_scores.values()) > 0.5:
+                clip_probs_by_tid[tid] = {m: float(mat_scores[m]) for m in _KNOWN_MATERIALS}
             conf = round(float(conf), 4)
             if new_mat == obj.material:
                 judged.add(tid)
@@ -792,7 +919,7 @@ class YoloClipSceneDetector(SceneDetector):
             relabel_notes: List[str] = []
             try:
                 new_obj = _relabeled(obj, new_mat, conf, "local_vlm", lambda _o, fp=footprint: fp, relabel_notes)
-                cup_new = analyze_cup_observation(new_obj, footprint, crop_bgr=crop) if new_mat == "plastic" else None
+                cup_new = analyze_cup_observation(new_obj, footprint, crop_bgr=raw_crop) if new_mat == "plastic" else None
             except Exception as exc:  # 재라벨 후처리 오류로 검출 전체를 멈추지 않는다.
                 LOGGER.warning("yolo_clip CLIP 재라벨 후처리 실패 #%s: %s", tid, exc)
                 notes.append(f"CLIP 재라벨 후처리 실패 {tag}→{new_mat}: {exc} → 검출기 재질 유지")
@@ -815,6 +942,25 @@ class YoloClipSceneDetector(SceneDetector):
             else:
                 fields["cup_observations"].pop(tid, None)
                 fields["rim_hints_cm"].pop(tid, None)
+        if cfg.scene6_weak_prior_enabled and len(out) == 6 and all(int(o.track_id) in clip_probs_by_tid for o in out):
+            probs_list = [clip_probs_by_tid[int(o.track_id)] for o in out]
+            assigned, applied = apply_scene6_weak_prior(
+                probs_list,
+                max_override_prob_gap=cfg.scene6_weak_prior_max_gap,
+                max_overrides=cfg.scene6_weak_prior_max_overrides,
+            )
+            if applied:
+                for idx_o, (obj, new_mat) in enumerate(zip(out, assigned)):
+                    if new_mat == obj.material:
+                        continue
+                    tid = int(obj.track_id)
+                    footprint = fields["footprints_cm"].get(tid)
+                    relabel_notes = []
+                    new_obj = _relabeled(obj, new_mat, cfg.low_confidence, "local_vlm", lambda _o, fp=footprint: fp, relabel_notes)
+                    out[idx_o] = new_obj
+                    self._last_clip_kinds.pop(tid, None)
+                    notes.append(f"6물체 약한 사전 배정 #{tid}: {obj.material}→{new_mat} (확률 {probs_list[idx_o][obj.material]:.2f}→{probs_list[idx_o][new_mat]:.2f})")
+                    notes.extend(relabel_notes)
         notes.append(f"CLIP({model_key}) 재질 판정: {len(judged)}/{len(objects)}개 판정, 재질 변경 {n_changed}개")
         return out, notes, judged
 
@@ -903,28 +1049,51 @@ class YoloClipSceneDetector(SceneDetector):
 
         residual_ids = frozenset(range(len(escalated) + 1, next_id))
         pre_judge = {int(o.track_id): (str(o.kind), str(o.material)) for o in merged_objects}
-        merged_objects, judge_notes, judged_ids = self._judge_materials(merged_objects, merged_fields, residual_ids)
+        merged_objects, judge_notes, judged_ids = self._judge_materials(
+            merged_objects, merged_fields, residual_ids, frame_bgr=frame_bgr,
+        )
+        clip_kinds = dict(self._last_clip_kinds)
+        clip_carton_refit_ids: Set[int] = set()
         if self.single_judge:
-            # 재질은 CLIP이 최종. YOLO 종류(자세 포함)는 재질이 같을 때만 쓰고, 다르면 종류를 재질·형상으로 다시 정한다.
+            # 재질은 CLIP이 최종. YOLO 종류(자세 포함)는 재질이 같을 때만 쓰고, 다르면 종류를 CLIP 종류·형상으로 다시 정한다.
             for obj in merged_objects:
                 o_kind, o_mat = pre_judge.get(int(obj.track_id), ("", str(obj.material)))
                 if o_kind and o_mat != str(obj.material):
                     gate_stripped_new[int(obj.track_id)] = (o_kind, o_mat)
         for i, obj in enumerate(merged_objects):
-            # 관문 불통과 물체의 '납작 봉지' 자세는 YOLO 종류(snack_bag)·초코파이 규칙에서 왔다. CLIP이 비닐이 아니라고 하면
-            # 봉지 파지를 쓰지 않게 누운 물체로 돌린다(2026-12-12 Picnic 종이 음료팩: 비닐 납작봉지 → 종이 납작봉지로 남음).
-            if int(obj.track_id) not in gate_stripped_new:
+            tid = int(obj.track_id)
+            ckind = clip_kinds.get(tid, "")
+            # 1) YOLOE 잔여 후보(YOLO 미검출이라 kind 없음): CLIP 종류(6종)를 자세·파지 규칙까지 연결한다.
+            if tid in residual_ids and not obj.kind and obj.material in _KNOWN_MATERIALS and ckind:
+                new_obj = _apply_clip_kind_and_posture(obj, ckind)
+                if new_obj.kind == "carton":
+                    clip_carton_refit_ids.add(tid)
+                merged_objects[i] = new_obj
+                judge_notes.append(
+                    f"YOLOE 잔여 CLIP 종류 #{tid}: {obj.material}/{obj.posture} → {new_obj.kind}/{new_obj.posture}"
+                )
+                continue
+            # 2) 관문 불통과 또는 CLIP 재질 변경 물체: CLIP 종류가 있으면 우선 쓰고 없으면 형상 규칙으로 재배정한다.
+            if tid not in gate_stripped_new:
                 continue
             if obj.posture == "flat_pouch" and obj.material in ("paper", "plastic"):
                 obj = replace(obj, posture="lying")
-                judge_notes.append(f"Task1 관문 불통과 #{obj.track_id} {obj.material}: 납작 봉지 → 누움(봉지 아님)")
-            o_kind, o_mat = gate_stripped_new[int(obj.track_id)]
+                judge_notes.append(f"Task1 관문 불통과 #{tid} {obj.material}: 납작 봉지 → 누움(봉지 아님)")
+            o_kind, o_mat = gate_stripped_new[tid]
             carton_h = self.task1_gate.carton_min_height_cm if self.task1_gate is not None else self.carton_min_height_cm
+            if ckind and _kind_matches_material(ckind, str(obj.material)):
+                new_obj = _apply_clip_kind_and_posture(obj, ckind)
+                if new_obj.kind == "carton":
+                    clip_carton_refit_ids.add(tid)
+                why = "CLIP 재질·종류 재배정" if self.single_judge else "Task1 관문 불통과 CLIP 종류"
+                judge_notes.append(f"{why} #{tid}: 종류 {o_kind or '-'}({o_mat})→{new_obj.kind}({new_obj.material}/{new_obj.posture})")
+                merged_objects[i] = new_obj
+                continue
             new_kind = kind_after_reroute(o_kind, o_mat, str(obj.material), str(obj.posture), float(obj.height_cm),
                                           carton_min_height_cm=carton_h)
             if new_kind:
                 why = "CLIP 재질과 YOLO 종류 불일치" if self.single_judge else "Task1 관문 불통과"
-                judge_notes.append(f"{why} #{obj.track_id}: 종류 {o_kind or '-'}({o_mat})→{new_kind}({obj.material})")
+                judge_notes.append(f"{why} #{tid}: 종류 {o_kind or '-'}({o_mat})→{new_kind}({obj.material})")
             merged_objects[i] = replace(obj, kind=new_kind)
         box_cfg = dict(load_json_config("vision.json").get("test2_paper_box_from_mound") or {})
         if box_cfg.get("enabled", False):
@@ -956,6 +1125,12 @@ class YoloClipSceneDetector(SceneDetector):
             for i, obj in enumerate(merged_objects):
                 tid = int(obj.track_id)
                 if tid not in residual_inputs:
+                    continue
+                if tid in clip_carton_refit_ids:
+                    # CLIP이 종이팩으로 정한 잔여 물체는 아래 refit_boxes(종이팩 크기 후보·누움/세움 맞춤)가 치수·자세를 정한다.
+                    # 2026-12-12 SAM3 실기 사진(h02): 범용 사선 맞춤이 세운 피크닉을 'paper_ball 둔덕 4.5cm'로 덮어써서
+                    # 종이팩 맞춤을 건너뛰고 6.4x12.8x4.5 둔덕으로 잡기 규칙이 정해졌다.
+                    res_lat_notes.append(f"#{tid} 잔여 사선3D 생략: CLIP 종이팩 → 종이팩 상자 맞춤 사용")
                     continue
                 sil, valid = residual_inputs[tid]
 
@@ -1027,7 +1202,7 @@ class YoloClipSceneDetector(SceneDetector):
             oblique_fits=oblique_fits,
         )
         free_cfg = getattr(self.yolo, "free_box_cfg", None)
-        refit_ids = set(gate_stripped_new)
+        refit_ids = set(gate_stripped_new) | clip_carton_refit_ids
         if free_cfg and free_cfg.get("test2_all_cartons", False):
             # 2026-12-12 Task2 실기: 다른 조 세운 분홍 팩이 이름 없이도 우리 팩 규격(3.5x5.0x12cm)으로 나왔다(YOLO carton 기본 치수).
             # Test2의 종이 상자는 전부 실측 맞춤 치수를 쓴다.
@@ -1060,6 +1235,81 @@ def assign_soft_vinyl_kind(objects: List[Any]) -> List[str]:
         objects[i] = replace(obj, kind="vinyl_bundle", posture="mound")
         notes.append(f"#{obj.track_id} 종류 없는 비닐({obj.posture}) → 묶은 비닐 규칙(vinyl_bundle/mound, 중앙 감싸기)")
     return notes
+
+
+_KIND_MATERIAL_MAP: Dict[str, str] = {
+    "paper_ball": "paper",
+    "carton": "paper",
+    "snack_bag": "vinyl",
+    "vinyl_bundle": "vinyl",
+    "bottle": "plastic",
+    "cup": "plastic",
+}
+_ALL_222_ASSIGNMENTS: Tuple[Tuple[str, ...], ...] = tuple(
+    sorted(set(itertools.permutations(("paper", "paper", "vinyl", "vinyl", "plastic", "plastic"))))
+)
+
+
+def _kind_matches_material(kind: str, material: str) -> bool:
+    return _KIND_MATERIAL_MAP.get(str(kind)) == str(material)
+
+
+def _apply_clip_kind_and_posture(obj: DetectedObject, clip_kind: str) -> DetectedObject:
+    """CLIP이 판정한 6종(paper_ball/carton/snack_bag/vinyl_bundle/bottle/cup)을 물체 종류·초기 자세에 반영한다."""
+    if not _kind_matches_material(clip_kind, str(obj.material)):
+        return obj
+    if clip_kind == "paper_ball":
+        return replace(obj, kind="paper_ball", posture="mound")
+    if clip_kind == "carton":
+        # free_box_fit.refit_boxes는 posture in ("lying", "standing")일 때 누움·세움을 둘 다 맞춰 진짜 3D 자세를 정한다.
+        posture = obj.posture if obj.posture in ("lying", "standing") else "lying"
+        return replace(obj, kind="carton", posture=posture)
+    if clip_kind == "vinyl_bundle":
+        return replace(obj, kind="vinyl_bundle", posture="mound")
+    if clip_kind == "snack_bag":
+        return replace(obj, kind="snack_bag", posture="flat_pouch")
+    if clip_kind in ("bottle", "cup"):
+        return replace(obj, kind=clip_kind)
+    return obj
+
+
+def apply_scene6_weak_prior(
+    mat_probs_list: Sequence[Mapping[str, float]],
+    *,
+    max_override_prob_gap: float = 0.25,
+    max_overrides: int = 2,
+) -> Tuple[List[str], bool]:
+    """6물체 장면에 한해 재질별 2-2-2 구성을 약한 사전 확률로 적용한다(선택 기능, 안전장치 내장).
+
+    안전장치:
+    - 물체 수가 정확히 6개가 아니면 미적용.
+    - 이미 2-2-2이면 변경 없음.
+    - 변경 대상이 `max_overrides` 초과이거나, 어떤 물체라도 원 확률−새 확률 차가 `max_override_prob_gap` 초과
+      (확실한 판정을 뒤집어야 2-2-2가 되는 비-2-2-2 구성)이면 전체 미적용.
+    """
+    orig = [max(("paper", "vinyl", "plastic"), key=lambda m: float(mp.get(m, 0.0))) for mp in mat_probs_list]
+    if len(mat_probs_list) != 6:
+        return orig, False
+    if Counter(orig) == {"paper": 2, "vinyl": 2, "plastic": 2}:
+        return orig, False
+    eps = 1e-6
+    best_assign: Optional[Tuple[str, ...]] = None
+    best_score = -1e18
+    for assign in _ALL_222_ASSIGNMENTS:
+        sc = sum(math.log(max(float(mat_probs_list[i].get(assign[i], 0.0)), eps)) for i in range(6))
+        if sc > best_score:
+            best_score = sc
+            best_assign = assign
+    if best_assign is None:
+        return orig, False
+    changed = [i for i in range(6) if best_assign[i] != orig[i]]
+    if not changed or len(changed) > int(max_overrides):
+        return orig, False
+    for i in changed:
+        gap = float(mat_probs_list[i].get(orig[i], 0.0)) - float(mat_probs_list[i].get(best_assign[i], 0.0))
+        if gap > float(max_override_prob_gap):
+            return orig, False
+    return list(best_assign), True
 
 
 def apply_test2_task1_name_rules(objects: List[Any], cfg: Dict[str, Any]) -> List[str]:

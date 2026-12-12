@@ -1527,6 +1527,13 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
             ),
             flush=True,
         )
+    # Test2 SAM3 잔여 제안기 등: 판 타이머·팔 이동 전에 올리고 1회 예열한다(없으면 건너뜀).
+    det_warm = getattr(detector, "warmup", None)
+    if callable(det_warm):
+        try:
+            print(json.dumps({"detector_warmup": det_warm()}, ensure_ascii=False), flush=True)
+        except Exception as exc:
+            print(json.dumps({"detector_warmup_warning": str(exc)}, ensure_ascii=False), flush=True)
     vision_session = LiveVisionSession(
         detector,
         cam_url=args.cam_url,

@@ -91,14 +91,26 @@ def test_model_selection_switches_to_openai_clip_by_key_or_tag() -> None:
     # QuickGELU 구성(2026-12-10 연결 버그 수정)과 그 모델로 다시 보정한 문턱
     assert cfg_key.model_name == "ViT-B-16-quickgelu"
     assert cfg_key.pretrained == "openai"
-    assert cfg_key.tau_lse == pytest.approx(0.02)
-    assert cfg_key.tau_reject == pytest.approx(0.079538)
-    assert cfg_key.tau_accept == pytest.approx(1.731969)
+    assert cfg_key.score_mode == "softmax_sum"
+    assert cfg_key.softmax_scale == pytest.approx(100.0)
+    assert cfg_key.none_reject_threshold == pytest.approx(0.65)
+    assert cfg_key.accept_prob_min == pytest.approx(0.55)
+    assert cfg_key.tta_views == 4
+    assert cfg_key.mask_crop_enabled is False  # 2026-12-12 사용자 결정: 사각형 크롭(윤곽 크롭 기능은 유지, 설정으로 끔)
+    assert cfg_key.mask_bg_val == 114
+    assert cfg_key.mask_pad_frac == pytest.approx(0.15)
+    assert cfg_key.mask_dilate_px == 4
+    assert cfg_key.tau_lse == pytest.approx(0.05)
+    assert cfg_key.tau_reject == pytest.approx(0.6335)
+    assert cfg_key.tau_accept == pytest.approx(0.9065)
+    assert cfg_key.min_material_margin == pytest.approx(0.15)
     # 모델별 문구 패치는 OpenAI CLIP에만 적용되고 SigLIP2 문구는 그대로다.
     assert cfg_key.id_bucket_phrases["rigid_container"][-1] == "smooth glossy white rigid plastic surface"
     assert load_siglip2_judge_config(vision_cfg, model="siglip2").id_bucket_phrases["rigid_container"][-1] != (
         "smooth glossy white rigid plastic surface"
     )
+    assert load_siglip2_judge_config(vision_cfg, model="siglip2").score_mode == "max_sim"
+    assert load_siglip2_judge_config(vision_cfg, model="siglip2").mask_crop_enabled is False
 
     # `model_name:pretrained` 문자열로도 동일 프리셋 선택 가능
     cfg_tag = load_siglip2_judge_config(vision_cfg, model="ViT-B-16-quickgelu:openai")
@@ -157,7 +169,7 @@ def test_compute_neglabel_lse_math_matches_expected() -> None:
 
 
 def test_three_branch_decision_accept_reject_ambiguous() -> None:
-    cfg = load_siglip2_judge_config()
+    cfg = load_siglip2_judge_config(model="siglip2")
     fb = _SpyFallbackJudge(label="vinyl", raw="vinyl")
 
     # 1) 확실 수용 -> fallback 미호출
@@ -257,7 +269,7 @@ def test_lazy_load_and_load_failure_falls_back_without_crashing(caplog: pytest.L
 
 
 def test_stage_select_preserves_hold_demoted_other_and_plastic_veto() -> None:
-    cfg = load_siglip2_judge_config()
+    cfg = load_siglip2_judge_config(model="siglip2")
     settings = load_orchestrator_settings()
 
     # Case 1: latent OOD 강등된 공구(YOLO paper) -> SigLIP2가 명시적 other 반환 -> hold_demoted_other로 제외

@@ -161,8 +161,21 @@ def route_non_task1(batch: Any, gate: Task1ExemplarGate, judge: Any, *, accept_c
                 notes.append(f"Task1 관문 통과 {tag}: 유사도 {v.sim:.3f}≥{gate.threshold:.2f} ({v.best_label})")
             continue
         stripped = replace(obj, kind="", known_object="")
+        clip_crop = crop
+        jcfg = getattr(judge, "config", None)
+        if bool(getattr(jcfg, "mask_crop_enabled", False)) and crop is not None:
+            from ..siglip2_judge import mask_crop_with_box_poly
+
+            clip_crop = mask_crop_with_box_poly(
+                crop,
+                (getattr(batch, "boxes_px", None) or {}).get(tid),
+                (getattr(batch, "masks_px", None) or {}).get(tid),
+                bg_val=int(getattr(jcfg, "mask_bg_val", 114)),
+                pad_frac=float(getattr(jcfg, "mask_pad_frac", 0.15)),
+                dilate_px=int(getattr(jcfg, "mask_dilate_px", 4)),
+            )
         try:
-            res, score = judge.classify_with_score(crop)
+            res, score = judge.classify_with_score(clip_crop)
         except Exception as exc:
             LOGGER.warning("Task1 관문 CLIP 판정 실패 #%s: %s", tid, exc)
             res, score = None, None
