@@ -161,6 +161,7 @@
           "a top-down photo of {}.",
           "a close-up photo of {}."
         ],
+        "_cardboard_snackbox_basis": "2026-12-12 21:35 Task2: 과자 사진 면이 위인 빨간 종이 과자상자를 CLIP이 호일 과자 포장(비닐 0.84)으로 판정(글씨 면은 종이 0.99). 종이 문구가 음료 팩·갈색 골판지만 설명해서다. 인쇄된 과자 종이상자 문구 3개 추가(experiments/20261212_paperbox_clip). 운영 판정기 615크롭 회귀: 3재질 282/301 그대로, 초코파이 접음 35/35·펼침 33/33·누운 컵 78/78·real_33 27/33 그대로, 비닐 정답 117개 판정 변화 0. 바뀐 것은 정답 other 2건(원래 오답, plastic→paper)과 과자상자 앞면 비닐 0.84→종이 0.72. 문구 선택에 진단용 상자 크롭 1장을 봤다(과적합 주의, 우리 세트 회귀 없음으로만 채택).",
         "id_bucket_phrases_patch": {
           "paper_sheet": [
             "a small 3 to 4 cm crumpled ball of A4 waste paper",
@@ -179,7 +180,10 @@
           "cardboard": [
             "discarded cardboard or folding paper box",
             "corrugated cardboard box or brown paper box",
-            "folded paperboard packaging box"
+            "folded paperboard packaging box",
+            "a printed paperboard snack or cookie box with straight edges and sharp corners",
+            "a long rectangular folding carton box of biscuits with printed food pictures",
+            "a rigid flat-sided printed paper box of chocolate snacks"
           ],
           "plastic_bag": [
             "a thin plastic grocery bag tied or folded into a small knotted bundle",
@@ -499,6 +503,11 @@
   "yolo_clip_detector_judgment_final": {
     "enabled": true,
     "_basis": "2026-12-12 05:19 Task2 실기(사실): 검출기(yolo_clip)는 분홍 팩을 YOLO carton으로 확인해 CLIP 판정을 생략(paper 유지)했는데, 선택 단계(stage_select)가 latent OOD를 이유로 siglip2_cascade(openai_clip)에 다시 물어 'VLM 재라벨: paper#3 → plastic'으로 바꿨다. 종이 색종이에 잘 놓인 팩을 플라스틱으로 다시 집으려다 빈손 닫힘. 같은 판에서 검출기가 other로 둔 #4도 vinyl로 바뀜. 아까 '종이팩을 플라스틱으로 분류'도 같은 경로(추정). Test2는 검출기 안 CLIP 판정 1회를 최종으로 쓴다."
+  },
+  "test2_snack_bag_size_guard": {
+    "enabled": true,
+    "max_long_side_cm": 17.0,
+    "_basis": "2026-12-12 21:30 Task2: 과자 사진이 인쇄된 빨간 종이 과자상자(검출 긴 변 23.4cm)를 YOLO snack_bag + CLIP 호일 과자 포장(0.795)으로 비닐·초코파이 규칙 계획. 과제 PDF 2쪽 Test2 과자봉지 정의 '초코파이 이하'. 우리 실기 에피소드 target_obs 긴 변: 초코파이 33회 5.6~13.2cm, 묶은 비닐 29회 9.7~16.1cm. 17.0 = 초코파이 최대 13.2cm × 약 1.3(발자국 과대 추정 여유, 묶은 비닐 최대 16.1cm보다도 위). snack_bag 종류에만 적용(묶은 비닐은 크기 정의 없음). 다른 조 상자 실측 치수는 쓰지 않았다(검출 추정 23.4cm는 진단용)."
   },
   "test2_shape_to_task1_rules": {
     "enabled": true,

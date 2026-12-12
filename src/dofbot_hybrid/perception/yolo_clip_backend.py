@@ -1229,7 +1229,10 @@ class YoloClipSceneDetector(SceneDetector):
             oblique_fits=oblique_fits,
         )
         free_cfg = getattr(self.yolo, "free_box_cfg", None)
-        refit_ids = set(gate_stripped_new) | clip_carton_refit_ids
+        guard_ids, guard_notes = apply_snack_bag_size_guard(
+            out_batch.objects, dict(load_json_config("vision.json").get("test2_snack_bag_size_guard") or {}))
+        out_batch.latent_notes.extend(guard_notes)
+        refit_ids = set(gate_stripped_new) | clip_carton_refit_ids | guard_ids
         if free_cfg and free_cfg.get("test2_all_cartons", False):
             # 2026-12-12 Task2 실기: 다른 조 세운 분홍 팩이 이름 없이도 우리 팩 규격(3.5x5.0x12cm)으로 나왔다(YOLO carton 기본 치수).
             # Test2의 종이 상자는 전부 실측 맞춤 치수를 쓴다.
@@ -1240,12 +1243,38 @@ class YoloClipSceneDetector(SceneDetector):
             from .free_box_fit import refit_boxes
 
             refit_boxes(out_batch, self.yolo.pixel_to_robot_plane, self.yolo.robot_to_pixel_3d, free_cfg,
-                        track_ids=sorted(refit_ids))
+                        track_ids=sorted(refit_ids), skip_catalog_ids=sorted(guard_ids))
         if self.single_judge:
             out_batch.latent_notes.extend(assign_soft_vinyl_kind(out_batch.objects))
         out_batch.latent_notes.extend(apply_test2_task1_name_rules(
             out_batch.objects, dict(load_json_config("vision.json").get("test2_shape_to_task1_rules") or {})))
         return out_batch
+
+
+def apply_snack_bag_size_guard(objects: List[Any], cfg: Dict[str, Any]) -> Tuple[Set[int], List[str]]:
+    """과자봉지(snack_bag)로 본 비닐이 과제 정의보다 크면 종이 상자(carton, 누움)로 바꾼다(제자리 수정).
+
+    2026-12-12 21:30 Task2 실기 화면: 과자 사진이 인쇄된 빨간 종이 과자상자(긴 변 23.4cm)를 YOLO가 snack_bag, CLIP이
+    호일 과자 포장(0.795)으로 봐 비닐·초코파이 규칙으로 계획했다. 과제 PDF 2쪽은 Test2 과자봉지를 '초코파이 이하'로 정의하고,
+    우리 초코파이 실기 33회 발자국 긴 변은 최대 13.2cm다. 그보다 확실히 큰 납작 '봉지'는 과제 비닐 6종이 아니므로
+    종이 상자로 보내고 치수는 상자 맞춤(refit)으로 다시 잰다. 묶은 비닐(vinyl_bundle)은 크기 정의가 없어 건드리지 않는다.
+    """
+    ids: Set[int] = set()
+    notes: List[str] = []
+    if not cfg.get("enabled", False):
+        return ids, notes
+    max_long = float(cfg.get("max_long_side_cm", 17.0))
+    for i, o in enumerate(objects):
+        if o.material != "vinyl" or o.kind != "snack_bag":
+            continue
+        long_side = max(float(o.width_cm), float(o.length_cm))
+        if long_side <= max_long:
+            continue
+        objects[i] = replace(o, material="paper", kind="carton", posture="lying", known_object="")
+        ids.add(int(o.track_id))
+        notes.append(f"#{o.track_id} 과자봉지 크기 검사: 긴 변 {long_side:.1f}cm > {max_long:.1f}cm(과제 '초코파이 이하') "
+                     f"→ 종이 상자(누움)로 변경, 상자 치수 재맞춤")
+    return ids, notes
 
 
 def assign_soft_vinyl_kind(objects: List[Any]) -> List[str]:

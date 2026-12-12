@@ -318,8 +318,12 @@ def refit_boxes(
     cfg: Mapping[str, Any],
     *,
     track_ids: Optional[Sequence[int]] = None,
+    skip_catalog_ids: Optional[Sequence[int]] = None,
 ) -> None:
     """상자형 물체의 발자국 치수를 치수 자유 직육면체 맞춤으로 바로잡는다(제자리 수정).
+
+    `skip_catalog_ids`: 음료 종이팩 크기 후보표를 건너뛰고 치수 자유 맞춤만 쓸 물체(과자봉지 크기 검사로 상자가 된 물체:
+    후보표 최대 크기보다 커서 2026-12-12 21:40 23cm 과자상자가 13.5cm 팩으로 잘못 맞춰짐).
 
     대상: `track_ids`(관문 불통과로 상자로 다시 분류된 물체) + 종이 누움·세움 중 발자국 짧은 변이 `width_trigger_cm`
     (집게 최대 열림 − 여유) 이상인 물체(Task1 규격 물체는 제외, 그쪽은 규격 맞춤이 이미 있다).
@@ -340,7 +344,7 @@ def refit_boxes(
             continue
         # 상자 실루엣은 볼록하다 → 마스크 윤곽의 홈(열린 팩 윗면 등)은 상자가 아니므로 볼록 껍질로 맞춘다.
         hull = cv2.convexHull(np.asarray(poly, dtype=np.float32).reshape(-1, 1, 2)).reshape(-1, 2)
-        if dict(cfg.get("carton_catalog") or {}).get("enabled", False):
+        if dict(cfg.get("carton_catalog") or {}).get("enabled", False) and tid not in set(int(t) for t in (skip_catalog_ids or ())):
             try:
                 cf = fit_carton(hull, obj.posture, pixel_to_robot_fn, robot_to_pixel_fn, cfg)
             except Exception as exc:  # 맞춤 오류로 판을 멈추지 않는다(아래 치수 자유 맞춤으로 넘어간다).
