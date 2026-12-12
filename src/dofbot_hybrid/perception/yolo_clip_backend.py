@@ -269,6 +269,9 @@ class YoloClipSceneDetector(SceneDetector):
             self._sam3 = Sam3TextProposer(
                 str(sc["model_dir"]),
                 endpoint=sc.get("endpoint") or None,
+                endpoints=list(sc.get("endpoints") or []) or None,
+                probe_timeout_s=float(sc.get("probe_timeout_s", 1.5)),
+                reprobe_interval_s=float(sc.get("reprobe_interval_s", 60.0)),
                 remote_timeout_s=float(sc.get("remote_timeout_s", 3.0)),
                 local_fallback=bool(sc.get("local_fallback", True)),
                 prompt=str(sc.get("prompt", "object")),
@@ -292,6 +295,9 @@ class YoloClipSceneDetector(SceneDetector):
         if sam3 is not None:
             try:
                 info["sam3_warmup_ms"] = sam3.warmup()
+                # 실제로 예열을 처리한 쪽을 적는다(원격이 실패해 로컬로 갔으면 "local").
+                info["sam3_backend"] = getattr(sam3, "last_backend", "")
+                info["sam3_endpoint"] = (getattr(sam3, "endpoint", None) or "local") if info["sam3_backend"] == "remote" else "local"
             except Exception as exc:
                 info["sam3_warning"] = f"SAM3 예열 실패: {exc}"
         if sam3 is None:

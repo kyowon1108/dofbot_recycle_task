@@ -101,10 +101,15 @@ Test2 한 판정자 원칙(`configs/vision.json` `test2_single_judge`, 2026-12-1
 - **과자봉지 크기 검사**(`test2_snack_bag_size_guard`): 과제 PDF가 과자봉지를 "초코파이 이하"로 정의한다. 그래서 비닐 과자봉지로 본 물체의 긴 변이 17cm를 넘으면 종이 상자(누움)로 바꾼다. 17cm는 우리 초코파이 33회 실측 최대 13.2cm와 비닐 묶음 최대 16.1cm 위로 잡은 값이다. 근거는 `experiments/20261212_paperbox_clip/`에 있다.
 - **SAM3 색종이 오검출 제외**: SAM3 제안 마스크가 어느 색종이든 50% 넘게 걸치면 버린다(`sam3_sheet_overlap_max`).
 
-**SAM3 원격 서버**:
-- 기본: diglab-ub22 GPU(Tailscale) `tools/sam3_remote/sam3_server.py`. 2026-12-12 실측 왕복은 0.66~0.85초다.
-- 폴백: 원격이 실패하면 맥북 MPS(약 2.7초), 그것도 실패하거나 마감 여유가 4초 미만이면 YOLOE로 넘어간다.
-- Colab T4(2026-12-12 실측): 중앙값 1.13초로 diglab보다 느려 예비로만 둔다. 가중치는 Google Drive `MyDrive/LKW_dofbot/sam3`에 올려 두어, 새 세션에서는 Drive만 마운트하면 된다. 설정에는 연결하지 않았다.
+**SAM3 원격 서버**(`configs/vision.json` `yolo_clip_fastpath.sam3.endpoints`, 2026-12-13 사용자 지시 "L4 빌려서 사용하고 둘 다 선택지로"):
+- 후보를 적힌 순서대로 `/health`에 물어 처음 응답한 서버를 쓴다(`probe_timeout_s` 1.5초).
+  1. Colab L4: `scripts/sam3_colab_up.sh`가 세션·Drive·서버·SSH 터널을 올리고 `127.0.0.1:8767`로 연결한다. 2026-12-13 실측 왕복 중앙 0.87초(GPU 추론 0.26초). 가중치는 Google Drive `MyDrive/LKW_dofbot/sam3`에 있고, Drive 마운트는 세션마다 사람이 승인해야 한다.
+  2. diglab-ub22 GPU(Tailscale) `tools/sam3_remote/sam3_server.py`. 2026-12-12 실측 왕복 0.66~0.85초.
+- 쓰던 서버가 호출 중 실패하면 나머지 후보를 물어 살아 있는 쪽으로 한 번 더 보낸다. 그것도 안 되면 그 호출은 맥북 MPS로 가고, 원격은 60초(`reprobe_interval_s`) 건너뛴 뒤 다시 묻는다.
+- 원격이 실패한 뒤 판 마감까지 4초(`min_deadline_s`)가 안 남았으면 MPS를 기다리지 않고 YOLOE로 넘어간다.
+- 실행 순서: `scripts/sam3_colab_up.sh`를 실기보다 먼저 실행한다. 예열 결과의 `sam3_backend`가 `remote`인지 확인한다.
+- 폴백: 후보가 모두 응답하지 않으면 원격을 건너뛰고 맥북 MPS(약 2.7초)로 간다. 그것도 실패하거나 마감 여유가 4초 미만이면 YOLOE로 넘어간다.
+- 참고: Colab T4는 2026-12-12 실측 중앙값 1.13초였다(기록 파일 없음, 당시 세션 보고값). L4 측정 기록은 `experiments/20261213_sam3_l4_bench/`에 있다.
 
 ### 5.2 선택·계획·실행
 
