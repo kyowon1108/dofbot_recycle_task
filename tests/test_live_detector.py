@@ -131,6 +131,9 @@ class TestLiveDetectorGeometry(unittest.TestCase):
         from dofbot_hybrid.orchestrator import HardwareArm, OracleOrchestrator, plan_pick
 
         st = load_orchestrator_settings(profile="conservative")
+        # 보상 닫기 /joints 경로 검사: 재질 단위 제자리 닫기(2026-12-12)를 뺀 설정
+        from dataclasses import replace as _replace
+        st = _replace(st, close_in_place={k: v for k, v in dict(st.close_in_place).items() if k != "materials"})
         paper = DetectedObject(3, "paper", 0.95, 2.9, 14.0, 4.5, 4.8, 3.4, "yolo_v10", "mound", 0.0)
         plan = plan_pick(paper, [paper], st.park_pose_deg, st)
 

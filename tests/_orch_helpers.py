@@ -91,7 +91,11 @@ class OrchestratorTestBase(unittest.TestCase):
         self.addCleanup(p2.stop)
         self.tmp = Path(tempfile.mkdtemp(prefix="orch_"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.settings = replace(load_orchestrator_settings(), settle_s=0.0, record_fps=50, record_join_timeout_s=0.3)
+        base = load_orchestrator_settings()
+        # 실행기 공용 시험은 6축 보상 닫기(/joints·중간 닫기·패드 고정) 규약을 검사한다. 2026-12-12 재질 단위 제자리 닫기
+        # (플라스틱·비닐·종이)는 test_plastic_close_in_place·오프라인 재계획으로 따로 검증하므로 여기서는 재질 규칙을 뺀다.
+        cip = {k: v for k, v in dict(base.close_in_place).items() if k != "materials"}
+        self.settings = replace(base, settle_s=0.0, record_fps=50, record_join_timeout_s=0.3, close_in_place=cip)
 
     def make(self, recorder_cls=EpisodeRecorder, *, fail_at=None, world=None, recorder=True, faults=None,
              time_scale=TIME_SCALE):

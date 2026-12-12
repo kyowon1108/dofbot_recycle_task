@@ -3247,6 +3247,14 @@ class LiveRibbonDetector:
                         is_cup_like=True, posture="upright",
                         reason=f"YOLO 세움 채택(컵 기하 {cup_obs.posture}는 자세 구분 불가)",
                     )
+                elif cup_obs.posture != expected_cup_posture and expected_cup_posture == "inverted":
+                    # 2026-12-12 20:12 대시보드(사용자 지적, 카메라 쪽 가까운 뒤집힌 요플레 판정 흔들림): YOLO 뒤집힘 99%인데
+                    # 발자국 컵 기하가 unknown → '형상 불신' → 뒤집힌 몸통 파지 후보 없음 → 계획 불가. 뒤집힌 몸통 감싸기는
+                    # 림·끝점 없이 물체 중심과 윗몸통 폭만 쓰므로 세운 컵과 같이 YOLO 뒤집힘을 믿는다.
+                    cup_obs = CupObservation(
+                        is_cup_like=True, posture="inverted",
+                        reason=f"YOLO 뒤집힘 채택(컵 기하 {cup_obs.posture}는 자세 구분 불가)",
+                    )
                 elif cup_obs.posture != expected_cup_posture:
                     cup_obs = CupObservation(
                         is_cup_like=True, posture="unknown", shape_untrusted=True,

@@ -19,8 +19,8 @@ def test_plastic_closes_in_place_even_without_kind():
     assert _close_in_place(_search("plastic"))
 
 
-def test_vinyl_keeps_close_compensation():
-    assert not _close_in_place(_search("vinyl"))
+def test_vinyl_and_paper_close_in_place():
+    assert _close_in_place(_search("vinyl")) and _close_in_place(_search("paper"))
 
 
 def test_small_mask_inside_large_is_duplicate():

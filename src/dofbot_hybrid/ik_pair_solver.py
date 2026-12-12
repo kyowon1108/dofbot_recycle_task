@@ -410,6 +410,7 @@ def _vinyl_closed_pair(
     plan_close_fn: Callable[..., Optional[Servo]] = _plan_close_path,
 ) -> Optional[_IKPair]:
     """3-4a 안쪽: 열린 자세 1개에 대해 닫힘 오프셋을 차례로 풀어 처음 통과한 비대칭 스쿱 쌍(비용 키 -1, 최우선)을 돌려준다."""
+    in_place = _close_in_place(s)
     open_pz = s.pad_z if open_pad_z is None else float(open_pad_z)
     close_pz = s.pad_z if close_pad_z is None else float(close_pad_z)
     mid_pz = 0.5 * (open_pz + close_pz)
@@ -450,6 +451,20 @@ def _vinyl_closed_pair(
             continue
         mid_off_v = min(0.5 * (open_off + close_off), s.mid_pad_cap)
         dj34_v = _droop_j34_for_load(s.settings, open_cand.shoulder_load)
+        if in_place:
+            # 제자리 닫기(2026-12-12 사용자 지시 '비닐·종이공도 빼'): 닫힌 스쿱 자세에서 팔은 그대로 두고 집게만 연 자세로
+            # 내려간 뒤 집게만 닫는다. 열면 손끝이 짧아져 위로 물러나므로 바닥 쪽은 닫힌 자세 검사가 더 엄격하다.
+            opened_ip = solution_with_gripper(closed_cand, s.open_deg, min_pad_low_cm=s.min_low_pad)
+            if opened_ip is None:
+                continue
+            try:
+                plan_close_fn(tuple(opened_ip.servo_deg), tuple(closed_cand.servo_deg), s.others, s.profile, None,
+                              s.settings.j2_gravity_droop_deg, droop_j34_deg=dj34_v)
+            except PlanError as exc:
+                s.last_err = str(exc)
+                continue
+            cost_ip: Tuple[Any, ...] = (-1, 0.0, 0, round(float(closed_cand.tip_cm[2]), 3), float(closed_cand.shoulder_load))
+            return (cost_ip, close_pz, opened_ip, None, closed_cand)
         try:
             mid_q_c = plan_close_fn(
                 tuple(open_cand.servo_deg),
