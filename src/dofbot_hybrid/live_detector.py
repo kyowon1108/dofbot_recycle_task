@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from .config import PACKAGE_ROOT, default_yolo_weights, load_json_config, load_ribbon_pose, load_sheets_5cm, load_task_spec
+from .cup_posture import CupPosturePolicy, VERTICAL_HYPOTHESES
 from .depth_height import correct_box_sidewall_geometry, fuse_cylinder_posture_log_odds, fuse_height_cm
 from .grasp_policies import ObjectClass, load_object_classes
 from .oblique_observer import (
@@ -1042,6 +1043,8 @@ class CupObservation:
     axis_only: bool = False
     # 규격 재맞춤(곧은 몸통) 누운 컵: 물체 중심=몸통 중심, axis_xy=몸통 축. 몸통 감싸기 목표를 이것으로 정한다.
     known_body: bool = False
+    # 같은 물체의 YOLO 세움·뒤집힘 마스크가 충돌하면 재관측에서 검증할 두 가설을 보존한다.
+    posture_hypotheses: tuple[str, ...] = ()
 
 
 def _footprint_axis_ends(
@@ -1657,6 +1660,7 @@ class LiveRibbonDetector:
             if kindpose_cfg is not None and kindpose_cfg.get("enabled", True) else None
         )
         self._kindpose_duplicate_mask_iou = vision.get("kindpose_duplicate_mask_iou")
+        self._cup_posture_policy = CupPosturePolicy.from_config(vision.get("cup_vertical_conflict"))
         self._pouch_box_guard = _StandingBoxPouchGuard.from_config(vision.get("standing_box_pouch_guard"))
         # Test2(yolo_clip) 팩토리가 True로 켠다: 형상이 맞지 않는 납작 봉지 검출을 종이로 바꾸지 않고 CLIP 판정(other)으로 넘긴다.
         self.pouch_guard_defer_to_judge = False
@@ -2398,6 +2402,7 @@ class LiveRibbonDetector:
             )
 
         duplicate_iou = self._kindpose_duplicate_mask_iou
+        cup_policy = self._cup_posture_policy
         if kindpose_classes and duplicate_iou is not None:
             # 같은 종류의 서로 다른 자세 마스크로 한 물체가 두 장애물이 되는 것을 막는다.
             kept: list[Dict[str, Any]] = []
@@ -2413,6 +2418,10 @@ class LiveRibbonDetector:
                         if overlap >= duplicate_iou:
                             duplicates.add(idx)
                             latent_notes.append(f"YOLO 중복 마스크 raw{idx} {cls.name} → raw{j} {prior_cls.name} 유지 (IoU={overlap:.3f})")
+                            if cup_policy is not None and cls.kind == "cup" and (
+                                cls.posture in VERTICAL_HYPOTHESES and prior_cls.posture in VERTICAL_HYPOTHESES
+                            ):
+                                prior["cup_vertical_conflict"] = True
                             break
                 if idx not in duplicates:
                     kept.append(item)
@@ -2960,10 +2969,21 @@ class LiveRibbonDetector:
                 self._pose_hist[tid] = pose_track
 
             observed_posture = posture
+            cup_decision = None
             if kindpose is not None:
                 corrected = None
                 policy = self._kindpose_geometry
-                if policy is not None and kindpose.kind == "carton" and carton_top is None and cuboid_fit_applied and cuboid_res is not None:
+                if cup_policy is not None and kindpose.kind == "cup" and item.get("cup_vertical_conflict"):
+                    cup_decision = cup_policy.decide(
+                        shape_fit, crop_img, mask_in_crop, (x1, y1), self.robot_to_pixel_3d,
+                        arm_occluded=arm_clipped is not None and arm_clipped.occluded,
+                    )
+                    # 모호하면 보류(집기 포기)하지 않고 기존처럼 YOLO 자세로 집는다(사용자 원칙: 못 집는 물체 없음).
+                    # 확정한 경우에만 YOLO를 덮어쓴다. 두 가설은 cup_obs.posture_hypotheses로 남겨 재시도 전환에 쓴다.
+                    corrected = cup_decision.posture if cup_decision.posture != "unknown" else None
+                    latent_notes.append(f"#{tid} 컵 세움·뒤집힘 마스크 충돌 → {corrected or 'YOLO ' + kindpose.posture}: "
+                                        f"{cup_decision.reason}")
+                elif policy is not None and kindpose.kind == "carton" and carton_top is None and cuboid_fit_applied and cuboid_res is not None:
                     scores = cuboid_res[10]
                     opposite = (max(scores.get("lying_wide", 0.0), scores.get("lying_narrow", 0.0))
                                 if observed_posture == "standing" else scores.get("standing", 0.0))
@@ -2982,7 +3002,7 @@ class LiveRibbonDetector:
                     note = (
                         f"#{tid} 종류·자세 이견 {kindpose.name}: YOLO={kindpose.posture}, 기하={observed_posture}, "
                         f"높이={height_cm:.2f}cm, 발자국={width_cm:.2f}×{length_cm:.2f}cm → {posture} "
-                        f"({'기하 채택' if corrected is not None else 'YOLO 유지'})"
+                        f"({'컵 충돌 판정' if cup_decision is not None else '기하 채택' if corrected is not None else 'YOLO 유지'})"
                     )
                     latent_notes.append(note)
                     LOG.info("%s", note)
@@ -3209,6 +3229,8 @@ class LiveRibbonDetector:
                         is_cup_like=True, posture="unknown", shape_untrusted=True,
                         reason=f"종류·자세 {posture}와 컵 기하 {cup_obs.posture} 불일치: 림/끝점 미확인",
                     )
+                if cup_decision is not None:
+                    cup_obs = replace(cup_obs, posture_hypotheses=VERTICAL_HYPOTHESES)
             cup_observations[tid] = cup_obs
             if center_shift is not None:
                 grasp_center_shifts[tid] = center_shift

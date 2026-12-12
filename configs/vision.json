@@ -26,6 +26,21 @@
   "_kindpose_geometry_basis": "강한 형상 이견에서만 YOLO 자세를 덮어쓴다. 최소 IoU 0.75와 가림 18%는 기존 일반 맞춤 0.55·22%보다 보수적인 초깃값(추정). IoU 차 0.025는 oblique_view.json의 컵 자세 근거, 고정 직육면체 0.05는 fit_cuboid_postures_3d의 이견 동률 범위. 팩 높이/발자국 장변 비는 기존 세움 1.15를 채택하고, 누움은 규격 3.5~5/12보다 여유 있는 0.75까지 인정한다(추정). 두 문턱 사이와 높이 후보 범위가 문턱을 넘나들 때는 YOLO 유지.",
   "kindpose_duplicate_mask_iou": 0.85,
   "_kindpose_duplicate_mask_iou_basis": "평가 img_0004·img_0006에서 같은 팩·병에 서로 다른 자세 검출이 중복되어 파지 시 유령 장애물이 될 수 있다. 같은 종류의 서로 다른 클래스에서 실제 두 마스크가 IoU 0.85 이상일 때만 고신뢰 하나를 유지한다. 독립 물체 오합침 위험은 실기 미확인.",
+  "cup_vertical_conflict": {
+    "enabled": true,
+    "min_iou": 0.80,
+    "min_iou_margin": 0.055,
+    "max_hidden_frac": 0.08,
+    "_geometry_basis": "2026-12-12 첫 프레임 조정셋: 다른 조 컵의 양 자세 중복 2장에 3D IoU 0.904~0.915, 다음 컵 원형과 차 0.089~0.096. 0.80/0.055는 진단용 초기 문턱(추정). 가림 8%는 oblique_view.json의 기존 림 신뢰 상한. 세움·뒤집힘 YOLO 마스크가 겹친 경우에만 쓰고 누움이 우세하거나 신뢰 부족이면 보류한다.",
+    "inner_radius_fraction": 0.50,
+    "face_sample_grid": 41,
+    "min_sample_span_px": 12,
+    "min_median_gray": 30,
+    "closed_max_contrast": 0.05,
+    "open_min_contrast": 0.09,
+    "open_max_contrast": 0.35,
+    "_image_basis": "2026-12-12 첫 프레임 조정셋에서 3D 윗면 안쪽 절반 반지름의 명암 대비가 열린 입구 0.112~0.175, 단색으로 막힌 바닥 0.010~0.017. 낮은 명암은 평탄한 바닥, 중간 명암은 보이는 안쪽 벽의 간접 단서다. 강한 그림자·무늬, 저조도(중앙값 30 미만), 작은 투영(짧은 축 12px 미만)은 보류한다. 41×41 표본 격자·문턱은 초기값(추정), 조명·컵 규격이 다른 실기 미확인."
+  },
   "standing_box_pouch_guard": {
     "enabled": true,
     "min_footprint_aspect": 1.75,

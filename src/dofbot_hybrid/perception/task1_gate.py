@@ -193,9 +193,12 @@ def route_non_task1(batch: Any, gate: Task1ExemplarGate, judge: Any, *, accept_c
             str(obj.kind), str(obj.material), new_mat, str(new_obj.posture), float(new_obj.height_cm),
             carton_min_height_cm=gate.carton_min_height_cm))
         if new_mat == "plastic":
-            cup = analyze_cup_observation(new_obj, batch.footprints_cm.get(tid), crop_bgr=crop)
-            if cup is not None:
-                batch.cup_observations[tid] = cup
+            previous_cup = batch.cup_observations.get(tid)
+            # 재질을 유지했으면 이미 비교한 두 자세와 윗면 판정을 다시 해석하지 않는다.
+            if previous_cup is None or not previous_cup.posture_hypotheses:
+                cup = analyze_cup_observation(new_obj, batch.footprints_cm.get(tid), crop_bgr=crop)
+                if cup is not None:
+                    batch.cup_observations[tid] = cup
         else:
             batch.cup_observations.pop(tid, None)
         batch.objects[i] = new_obj
