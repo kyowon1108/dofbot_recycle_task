@@ -56,7 +56,6 @@ def test_geometry_and_grayscale_must_agree(policy, fit_posture, opening, expecte
     {"scores": {"cup_inverted": 0.92}},
     {"scores": {"cup_upright": 0.90, "cup_lying": 0.79}},
     {"scores": {"cup_upright": 0.80, "cup_lying": 0.90}},
-    {"ambiguous": True},
     {"occluded_frac": 0.15},
 ])
 def test_uncertain_geometry_preserves_both_hypotheses(policy, changes):
@@ -64,6 +63,15 @@ def test_uncertain_geometry_preserves_both_hypotheses(policy, changes):
         replace(_fit(), **changes), _image(False), np.ones((96, 96), np.uint8), (0, 0), _project, arm_occluded=False,
     )
     assert result.posture == "unknown"
+
+
+@pytest.mark.parametrize(("opening", "expected"), [(False, "inverted"), (True, "standing")])
+def test_ambiguous_geometry_uses_clear_top_face(policy, opening, expected):
+    # 2026-12-12 Test2 실기: 3D 모호해도 윗면 명암이 막힘·열림 범위에 확실히 들면 그 자세로 정한다.
+    result = policy.decide(
+        replace(_fit(), ambiguous=True), _image(opening), np.ones((96, 96), np.uint8), (0, 0), _project, arm_occluded=False,
+    )
+    assert result.posture == expected
 
 
 @pytest.mark.parametrize("cause", ["mask", "border", "dark", "arm", "small"])

@@ -296,7 +296,9 @@ class TestGraspStrategy(unittest.TestCase):
         approach_step = next(s for s in plan_y.steps if s.label == "집기 하강")
         from dofbot_hybrid.kinematics import tip_state
         tip_open_m, _, _ = tip_state(servo_to_real(approach_step.servo_deg))
-        self.assertLessEqual(float(tip_open_m[2]) * 100.0, 2.5)
+        # 2026-12-12 플라스틱 제자리 닫기: 팔을 고정하고 집게만 닫으므로 열린 손끝은 닫힐 때보다 높다. 병 윗면(3.95cm)보다
+        # 아래로 내려가 옆을 감싸면 된다(종전 보상 닫기 기준 2.5cm).
+        self.assertLess(float(tip_open_m[2]) * 100.0, float(yakult.height_cm))
 
         # 2) 짧은 변(5.3cm <= 5.47cm)인 누운 컵도 allow_rim_pinch 시 center_enclose가 가로채지 않고 컵 전략을 선택해야 함
         narrow_lying_cup = DetectedObject(2, "plastic", 0.94, -6.0, 18.0, 5.3, 6.9, 5.6, "yolo", "lying", 130.0)

@@ -1564,6 +1564,23 @@ class _PoseTrack:
     shapes: tuple[ShapeFit, ...] = ()
 
 
+_CUP_BOTTLE_KINDS = frozenset({"cup", "bottle"})
+
+
+def _pose_mask_containment(a: np.ndarray, b: np.ndarray) -> float:
+    """작은 마스크가 큰 마스크 안에 든 비율(교집합 / 작은 쪽 면적)."""
+    pa, pb = np.rint(a).astype(np.int32), np.rint(b).astype(np.int32)
+    lo = np.minimum(pa.min(axis=0), pb.min(axis=0))
+    hi = np.maximum(pa.max(axis=0), pb.max(axis=0))
+    iw, ih = hi - lo + 1
+    mask_a = np.zeros((ih, iw), dtype=np.uint8)
+    mask_b = np.zeros_like(mask_a)
+    cv2.fillPoly(mask_a, [pa - lo], 1)
+    cv2.fillPoly(mask_b, [pb - lo], 1)
+    small = min(np.count_nonzero(mask_a), np.count_nonzero(mask_b))
+    return np.count_nonzero(mask_a & mask_b) / small if small else 0.0
+
+
 def _pose_mask_iou(a: np.ndarray, b: np.ndarray) -> float:
     """오목 다각형도 포함해 두 마스크가 차지하는 픽셀의 IoU를 구한다."""
     pa, pb = np.rint(a).astype(np.int32), np.rint(b).astype(np.int32)
@@ -2412,9 +2429,14 @@ class LiveRibbonDetector:
                 if idx < len(masks_xy) and len(masks_xy[idx]) >= 3:
                     for prior in kept:
                         j, prior_cls = prior["idx"], prior["kindpose"]
-                        if cls.kind != prior_cls.kind or cls.id == prior_cls.id or j >= len(masks_xy) or len(masks_xy[j]) < 3:
+                        # 2026-12-12 19:47 Test2 실기: 같은 뒤집힌 컵이 cup_standing(0.97)과 bottle_standing(0.58)으로 따로 잡혀
+                        # 병 쪽이 야쿠르트 규칙으로 4회 빈손, 컵 쪽은 '이웃(자기 자신) 충돌'로 계획 불가. 컵·병은 서로 다른 종류여도 겹치면 한 물체.
+                        cross = {cls.kind, prior_cls.kind} <= _CUP_BOTTLE_KINDS and cls.kind != prior_cls.kind
+                        if (cls.kind != prior_cls.kind and not cross) or cls.id == prior_cls.id or j >= len(masks_xy) or len(masks_xy[j]) < 3:
                             continue
                         overlap = _pose_mask_iou(item["pts_src"], prior["pts_src"])
+                        if cross:
+                            overlap = max(overlap, _pose_mask_containment(item["pts_src"], prior["pts_src"]))
                         if overlap >= duplicate_iou:
                             duplicates.add(idx)
                             latent_notes.append(f"YOLO 중복 마스크 raw{idx} {cls.name} → raw{j} {prior_cls.name} 유지 (IoU={overlap:.3f})")

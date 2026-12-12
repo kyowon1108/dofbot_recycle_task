@@ -941,7 +941,11 @@ class TestPlanExecFixes(OrchestratorTestBase):
         self.assertIn(J6_SETTLE_REREAD_WAIT_S, sleeps_ambig)
 
     def test_fast_grasp_j6_stall_retries_gripper_once_and_recovers_or_aborts(self):
-        plan = self.yakult_plan()
+        # 6축 보상 닫기(/joints) 첫 닫기 stall을 재현하는 테스트: 플라스틱 재질 단위 제자리 닫기를 뺀 설정으로 계획한다.
+        from dataclasses import replace as _replace
+        cip = {k: v for k, v in dict(self.settings.close_in_place).items() if k != "materials"}
+        plan = plan_pick(LYING_YAKULT, [LYING_YAKULT], self.settings.park_pose_deg,
+                         _replace(self.settings, close_in_place=cip))
 
         class StallClient(HardwareClient):
             def __init__(self, recover_on_retry: bool) -> None:

@@ -716,6 +716,9 @@ def _close_in_place(s: _GraspSearch) -> bool:
         return True
     if str(getattr(s.target, "known_object", "") or "") in tuple(cfg.get("known_objects", ())):
         return True
+    # 재질 단위(2026-12-12 플라스틱): 종류표 폴백은 kind를 비워 kinds 조건에 안 걸리므로 재질로도 고른다.
+    if str(getattr(s.target, "material", "") or "") in tuple(cfg.get("materials", ())):
+        return True
     # 멀리 있는 이름 확인 물체(야쿠르트 등): 비스듬히 잡을수록 닫기 보상이 팔을 로봇 쪽으로 빼므로 제자리 닫기.
     rule = dict(cfg.get("far_known_objects") or {}).get(str(getattr(s.target, "known_object", "") or ""))
     return bool(rule) and math.hypot(float(s.tx), float(s.ty)) >= float(rule["min_radius_cm"])

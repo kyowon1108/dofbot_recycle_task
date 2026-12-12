@@ -47,6 +47,16 @@ class CupPosturePolicy:
         """겹친 두 YOLO 자세는 실루엣과 윗면 영상이 일치할 때만 확정한다."""
         if arm_occluded or fit is None:
             return CupPostureDecision("unknown", "가림 또는 3D 근거 부족")
+        if fit.family == "cyl_up" and fit.profile in _PROFILES.values() and fit.ambiguous:
+            # 2026-12-12 19:44~19:48 Test2 실기: 뒤집힌 컵(바닥 플랜지가 판 위)이 3D 모호 → YOLO 세움 → 입구 안쪽 림 집기로
+            # 안쪽 손가락이 막힌 바닥에 걸려 정지. 같은 장면 4장의 윗면 명암 대비 0.008~0.017(막힌 바닥 문턱 0.05 이하,
+            # 열린 입구 조정셋 0.112~0.175)로 영상 단서는 뚜렷했다. 3D가 모호해도 윗면 명암이 한쪽 범위에 확실히 들면 그 자세로 정한다.
+            contrast = self.face_contrast(fit, crop_bgr, mask, origin_px, project)
+            if contrast is not None and contrast <= self.closed_max_contrast:
+                return CupPostureDecision("inverted", f"3D 모호·윗면 막힘(명암 대비={contrast:.3f})")
+            if contrast is not None and self.open_min_contrast <= contrast <= self.open_max_contrast:
+                return CupPostureDecision("standing", f"3D 모호·윗면 열림(명암 대비={contrast:.3f})")
+            return CupPostureDecision("unknown", f"3D 원형 모호(명암 대비={contrast})")
         if fit.ambiguous or fit.family != "cyl_up" or fit.profile not in _PROFILES.values():
             return CupPostureDecision("unknown", "3D 원형 모호")
 

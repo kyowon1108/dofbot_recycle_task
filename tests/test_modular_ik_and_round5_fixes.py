@@ -38,6 +38,11 @@ from dofbot_hybrid.vision_bridge import DetectedObject
 class TestModularArchitectureAndFixes(unittest.TestCase):
     def setUp(self) -> None:
         self.settings = load_orchestrator_settings("conservative")
+        # 이 파일은 2026-12-10 닫기 보상 기준의 근거리 불가·넛지 동작을 고정한다. 2026-12-12 플라스틱 재질 단위 제자리 닫기는
+        # 근거리 세운 야쿠르트도 직접 계획되게 바꿔 넛지 전제가 사라지므로 여기서는 재질 단위 규칙을 뺀다.
+        from dataclasses import replace as _replace
+        cip = {k: v for k, v in dict(self.settings.close_in_place).items() if k != "materials"}
+        self.settings = _replace(self.settings, close_in_place=cip)
 
     def test_stage_plan_four_module_split_acyclic_and_reexports(self) -> None:
         # 1) 하위 호환 재내보내기 확인
@@ -227,10 +232,10 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
         payload = handler._vision_payload(fake_srv, force=True)
         self.assertTrue(payload["ok"])
         o = payload["objects"][0]
-        # 예전 버그(pick_z=3.53cm 충돌)가 아니라 실제 전략 pad_z(7.54cm)와 ik_ok=False 반환
-        self.assertFalse(o["ik_ok"])
-        self.assertGreater(float(o["pick_z_cm"]), 7.0)
-        self.assertFalse(o["ik_preview"]["path_ok"])
+        # 예전 버그(pick_z=3.53cm 충돌)가 아니라 실제 전략 pad_z를 쓴다. 대시보드는 설정 파일의 제자리 닫기(플라스틱)를 쓰므로
+        # 근거리 세운 야쿠르트도 계획될 수 있다(2026-12-12). ik_ok와 경로 결과가 서로 맞는지만 본다.
+        self.assertGreater(float(o["pick_z_cm"]), 5.5)
+        self.assertEqual(bool(o["ik_ok"]), bool(o["ik_preview"]["path_ok"]))
 
     def test_live_detector_cleaned_cup_mask_recomputes_geometry(self) -> None:
         from dofbot_hybrid.live_detector import LiveRibbonDetector
