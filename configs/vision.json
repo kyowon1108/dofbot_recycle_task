@@ -12,12 +12,16 @@
   "_yolo_weights_v13_rollback": "models/yolo/seg26m_v13_oblique_best.pt",
   "_yolo_weights_v13_basis": "새 비스듬 시점 v13: v12에서 Colab L4 30epoch(freeze 10, lr0 0.002, 새 시점 34장×5 + 기존 435장). 평가 20장 v12 118/120·중복 2·seg mAP50-95 0.913 → v13 120/120·중복 0·0.926. 옛 직하방 v12 108/110→v13 109/110. 이전 모델: models/yolo/seg26m_v12_task1_best.pt (2026-12-10 종이팩·초코파이 보강)와 models/yolo/seg26m_v10_best.pt.",
   "kindpose_geometry": {
+    "enabled": false,
+    "_enabled_basis": "2026-12-12 사용자 결정: Task1·Task2 모두 자세는 YOLO 클래스가 최종. 기하(사선 3D 모형 맞춤)는 높이·크기 측정에만 쓰고 자세를 덮어쓰지 않는다. 오늘 실기 집계: 서 있는 요플레를 YOLO는 31번 전부 standing, 기하는 전부 lying으로 봄(Task2에서 18번 기하 채택으로 오판). 알려진 위험: 누운 야쿠르트를 YOLO가 standing으로 본 사례(Task1 real_t1a, 학습 자료의 누운 병 6개) — 이때는 기하가 맞았다.",
     "min_iou": 0.75,
     "max_hidden_frac": 0.18,
     "min_pose_iou_margin": 0.025,
     "min_cuboid_iou_margin": 0.05,
     "carton_standing_min_ratio": 1.15,
-    "carton_lying_max_ratio": 0.75
+    "carton_lying_max_ratio": 0.75,
+    "yolo_final_kinds": ["cup"],
+    "_yolo_final_kinds_basis": "2026-12-12 요플레 컵은 지름·높이가 6.0~6.7cm로 비슷해 서 있든 누워 있든 기하 맞춤 발자국이 거의 같다(Task2 실기 real_t2c: 서 있는 컵을 11번 중 7번 '기하 채택'으로 누움 판정, 같은 날 Task1 대시보드에서도 서 있는 컵을 누움으로 표시해 사용자 지적). 컵은 기하로 YOLO 자세를 뒤집지 않는다. 병(야쿠르트)은 길쭉해 기하가 가를 수 있어 유지(같은 날 Task1 실기: 누운 야쿠르트를 YOLO가 서 있다고 봤고 기하가 누움으로 바로잡음, 사용자 확인)."
   },
   "_kindpose_geometry_basis": "강한 형상 이견에서만 YOLO 자세를 덮어쓴다. 최소 IoU 0.75와 가림 18%는 기존 일반 맞춤 0.55·22%보다 보수적인 초깃값(추정). IoU 차 0.025는 oblique_view.json의 컵 자세 근거, 고정 직육면체 0.05는 fit_cuboid_postures_3d의 이견 동률 범위. 팩 높이/발자국 장변 비는 기존 세움 1.15를 채택하고, 누움은 규격 3.5~5/12보다 여유 있는 0.75까지 인정한다(추정). 두 문턱 사이와 높이 후보 범위가 문턱을 넘나들 때는 YOLO 유지.",
   "kindpose_duplicate_mask_iou": 0.85,
@@ -329,5 +333,77 @@
   "projection_correction": {
     "reproject_on_posture_change": false,
     "_basis": "D1.5(2026-12-10): hybrid 깊이 공유로 standing→lying 자세를 바꿀 때, 세움 평면에 투영한 발자국·중심을 같은 광선 위 누움 평면(0.5·h)으로 옮긴다(perception.geometry.RayPlaneReprojector). r=20cm·z=8.4cm에서 바닥 투영과 4.19cm 차이. 모든 물체 좌표에 영향을 줄 수 있어 12-14 시험 전에는 기본 꺼짐(검토 의견). 분석: experiments/20261210_oop_refactor/projection_bias.md"
+  },
+  "test2_paper_box_from_mound": {
+    "enabled": true,
+    "min_height_cm": 3.0,
+    "min_aspect": 1.8,
+    "_basis": "2026-12-12 Task2 3물체 실기: 다른 조 빨간 종이팩(누움)이 CLIP 종이 판정 뒤 '둔덕' 4.8cm·발자국 6.7x15.1cm(비 2.25)로 남아 종이공처럼 다뤄질 뻔함. 높이 3cm는 task1_gate.carton_min_height_cm과 같은 상자 경계(추정), 길쭉함 1.8은 둥근 종이공(대략 1~1.4, 추정)과 팩(2 이상)을 가르는 사이값(추정). 누운 팩으로 바꾼 물체는 치수 자유 직육면체(free_box_fit)로 다시 맞춘다."
+  },
+  "task1_gate": {
+    "enabled": true,
+    "bank_path_template": "src/dofbot_hybrid/assets/task1_exemplars_{model}.npz",
+    "threshold": {
+      "openai_clip": 0.85,
+      "siglip2": 0.8
+    },
+    "_basis": "2026-12-12 사용자 지시: 물체마다 Task1 물체인지 먼저 빠르게 가르고 아니면 Task2 경로. 사진첩=Task1 녹화(12-11~12-12 01:53 전) 첫 프레임 크롭. 같은 이름(다른 회차) 최대 유사도 최소: openai 0.891~0.962, siglip2 0.856~0.975. 다른 조 Picnic 음료팩→초코파이 사진첩: openai 0.810, siglip2 0.657. 문턱은 두 값 사이(우리 물체 쪽 여유를 더 둠, 추정). scripts/build_task1_exemplars.py로 다시 만든다",
+    "apply_in_task1": true,
+    "use_in_test2": false,
+    "_use_in_test2_basis": "2026-12-12 Task2 3물체 실기(다른 조 종이팩 2·흰 비닐 1) 사용자 지시 'task1 규칙 task2에서 꺼': 관문이 다른 조 분홍 팩을 우리 팩 사진첩과 0.92로 통과시키고 빨간 팩을 초코파이와 0.82~0.85로 오락가락 판정해 Task1 이름 규칙(초코파이 4.5cm 봉지·팩 규격)과 YOLO 재질(비닐)이 그대로 쓰였다. Test2(--test2, yolo_clip)는 관문 없이 기존 Test2 경로(Task1 규격 끄기 material_judge.task1_known_objects_enabled=false + CLIP 재질)로 돈다. Task1 단독 경로 관문(apply_in_task1)은 그대로.",
+    "carton_min_height_cm": 3.0,
+    "carton_min_height_basis": "관문 불통과로 종이로 바뀐 누움·세움 물체를 강체 팩(carton)으로 볼 최소 높이. 2026-12-12 오프라인 강건성 분석: 종류를 비우면 무른 종이 경로로 가 J5 비정렬·직육면체 검사 생략, 세운 팩은 32/32 계획 실패. 3cm는 분석 제안값(얇은 종이 조각과 팩을 가르는 추정 경계, 실측 미확인)",
+    "_apply_in_task1_basis": "Task1 기본 경로(yolo)에도 물체별 관문을 건다: 불통과 물체만 CLIP 재질(YOLOE 잔여 탐지 없음). 2026-12-12 Task1 녹화 130회차 비교: yolo_clip 전체 경로는 잔여 탐지가 가짜 other·플라스틱(높이 0.6~4.5cm)을 109회차에 추가하고 프레임 중앙 190→540ms라 Task1에 그대로 쓰지 않는다. --test2는 잔여 탐지까지 켠 yolo_clip+관문"
+  },
+  "yolo_clip_detector_judgment_final": {
+    "enabled": true,
+    "_basis": "2026-12-12 05:19 Task2 실기(사실): 검출기(yolo_clip)는 분홍 팩을 YOLO carton으로 확인해 CLIP 판정을 생략(paper 유지)했는데, 선택 단계(stage_select)가 latent OOD를 이유로 siglip2_cascade(openai_clip)에 다시 물어 'VLM 재라벨: paper#3 → plastic'으로 바꿨다. 종이 색종이에 잘 놓인 팩을 플라스틱으로 다시 집으려다 빈손 닫힘. 같은 판에서 검출기가 other로 둔 #4도 vinyl로 바뀜. 아까 '종이팩을 플라스틱으로 분류'도 같은 경로(추정). Test2는 검출기 안 CLIP 판정 1회를 최종으로 쓴다."
+  },
+  "test2_shape_to_task1_rules": {
+    "enabled": true,
+    "rules": [
+      {"material": "paper", "kinds": ["carton"], "task1_name": "paper_pack"},
+      {"material": "vinyl", "kinds": ["snack_bag"], "task1_name": "chocopie"}
+    ],
+    "_basis": "2026-12-12 사용자 지시 'task2에서 새로운 물체가 나와도 형상이 task1과 비슷한 물체들을 최대한 맵핑해서 룰을 적용': Test2(yolo_clip)에서 이름 없는 물체에 형상이 같은 Task1 이름 규칙을 붙인다. 종이 상자(carton) → 보라팩(paper_pack) 규칙, 납작·둔덕 비닐 → 초코파이(chocopie) 중앙 저손끝 규칙. 치수는 free_box_refit 등 카메라 추정값(규격 덮어쓰기 아님). 2026-12-12 Task2 실기에서 이름 없는 비닐·종이가 초코파이에서 폐기한 모서리 집기(edge_pinch)로 떨어져 실패한 것이 계기. 플라스틱(요플레·야쿠르트)은 형상 규칙이 이미 이름 없이 도는 부분이 많고 크기 판별 기준이 미확인이라 아직 넣지 않았다. 손교시 고정값(누운 보라팩 패드 z·피치 등)이 크기가 다른 물체에서 맞는지는 미확인."
+  },
+  "test2_single_judge": {
+    "enabled": true,
+    "latent_off": true,
+    "yolo_posture_final": true,
+    "_basis": "2026-12-12 사용자 지시('뱃사공이 많으니 배가 산으로 감, task2는 CLIP만, 틀리는 것만 따로 고치기'). Test2(yolo_clip)에서 질문마다 한 판정자: 위치=YOLO(+YOLOE 잔여), 재질=CLIP(+clip_correction_memory) 단독, 자세=YOLO 클래스, 치수=기하(자세를 뒤집지 않음). YOLO 종류는 CLIP 재질과 같을 때만 쓰고 다르면 kind_after_reroute로 재질·형상에서 다시 정한다. 끄는 층: latent(보조 분류기), Task1 관문·이름 규격(색 규칙), 납작 봉지 형상 관문, kindpose_geometry 자세 뒤집기, 확인된 YOLO 종류의 CLIP 생략. 근거(05:25~05:28 Task2 실기 real_t2c 로그·녹화, 사실): 같은 Picnic 팩이 11번 판정 중 5번 종이·6번 비닐(윤곽 길쭉함 관문 통과 여부로 CLIP 호출이 갈림), 서 있는 요플레가 7/11번 기하로 누움(가로·세로·높이 6.0~6.7cm로 기하 구분 불가), 묶은 흰 비닐이 YOLO paper_ball 0.64 '확인된 종류'로 CLIP 생략·latent 종이 → 파랑(종이) 판에 놓임. latent는 Task2 물체 거의 전부 ood=True. false면 종전 경로."
+  },
+  "clip_correction_memory": {
+    "enabled": true,
+    "dir": "datasets/clip_corrections",
+    "labels": ["paper", "vinyl", "plastic", "not_object"],
+    "min_cos": 0.85,
+    "min_margin": 0.03,
+    "_threshold_basis": "2026-12-12 오늘 Task2 녹화 29장(04:06~05:28) 첫 프레임을 단일 판정 검출기로 다시 판정한 물체 크롭 87개(사람이 정답 라벨: 종이 45·플라스틱 22·비닐 20). CLIP 단독 79/87(틀림: 묶은 흰 비닐 5개 종이·플라스틱, 누운 분홍 BR 팩 2개 비닐, 포도팩 1개 플라스틱). 같은 녹화를 뺀 나머지를 기억으로 쓰는 교차검증: min_cos 0.85·min_margin 0.03 → 84/87, 맞던 것을 틀리게 덮은 것 0건. margin 0이면 3건을 틀리게 덮음(흰 비닐 vs 구긴 흰 종이 유사도 최대 0.928로 겹침 → 두 라벨 예시를 함께 넣고 차이로 가름). 같은 날 같은 물체끼리라 실제보다 낙관적일 수 있음(추정). 기억 초기 예시 = 이 87개(datasets/clip_corrections, git 제외).",
+    "_basis": "2026-12-12 사용자 지시 'CLIP이 틀리는거마다 고치게'. CLIP이 틀린 크롭을 datasets/clip_corrections/<정답>/에 넣으면(scripts/clip_correct.py) 다음 판정부터 CLIP 이미지 임베딩 최근접 예시가 min_cos 이상·다른 라벨보다 min_margin 이상 높을 때 그 라벨을 쓴다(Test2 단일 판정에서만). 문턱 근거는 아래 _threshold_basis."
+  },
+  "dashboard_render_live_run": {
+    "enabled": true,
+    "max_state_age_s": 120.0,
+    "max_snapshot_age_s": 600.0,
+    "_basis": "2026-12-12 사용자 지시('브라우저도 판정하는거를 렌더만', '중복 호출 없게'): 실기(run_real_round)가 판정할 때마다 experiments/live_vision_snapshot.pkl(프레임 JPEG + 판정 배치)을 쓰고, experiments/live_run_state.json이 진행 단계(done·aborted 아님)면 대시보드는 카메라 재요청·YOLO·CLIP·IK 미리보기를 하지 않고 이 스냅샷을 그린다. 120s = 한 물체 1분 제한의 2배(상태가 이보다 오래 안 바뀌면 실기가 죽은 것으로 보고 자체 판정으로 돌아감, 추정)."
+  },
+  "free_box_refit": {
+    "enabled": true,
+    "test2_all_cartons": true,
+    "_test2_all_cartons_basis": "2026-12-12 Task2 3물체 실기 사용자 지시(Task2에서 Task1 규칙 끄기): 이름 없는 세운 분홍 팩이 우리 팩 규격 3.5x5.0x12cm로 나와 기울기·깊이 계획이 규격 기준이 됨. Test2(yolo_clip)는 종이 상자(carton) 전부 치수 자유 직육면체로 실측한다.",
+    "width_trigger_cm": 5.3,
+    "width_range_cm": [2.0, 8.0],
+    "length_range_cm": [4.0, 18.0],
+    "height_range_cm": [1.5, 10.0],
+    "standing_height_range_cm": [6.0, 22.0],
+    "coarse_step_cm": [1.5, 3.0, 2.0],
+    "refine_top_k": 3,
+    "refine_rounds": 3,
+    "posture_keep_iou": 0.02,
+    "posture_basis": "누움·세움 높이 범위로 둘 다 맞춰 IoU가 0.02 넘게 높은 쪽 자세를 쓴다(세움은 높이가 바닥 긴 변보다 클 때만). 친구 조 원리(2026-12-10 세운 우유팩을 누움으로 오분류 → 맞춤으로 자세 측정) 재구현. 마스크는 볼록 껍질로 맞춘다(열린 팩 윗면 홈 대응, 같은 출처)",
+    "tie_iou": 0.01,
+    "min_iou": 0.85,
+    "_basis": "2026-12-12 Picnic 종이팩(넓은 면 위로 누움): 바닥 투영 발자국 짧은 변 6.7cm → 계획 불가였으나 사용자 실측 윗면 폭 4.3cm. 보정 투영(robot_to_pixel_3d) 직육면체를 치수 자유로 맞추면 폭 4.0~5.5cm가 IoU 0.94~0.96(오프라인). 폭·높이가 한 시점에서 서로 바뀌므로 최고 IoU−tie_iou 이내 해 중 최대 폭을 집기 폭으로 씀. width_trigger_cm 5.3 = 집게 J6 40° 내폭 5.824cm(grasp_policies 실측 메시) − 여유 0.5cm. 대상: 관문 불통과로 상자(carton)가 된 물체 + 발자국 짧은 변이 trigger 이상인 종이 상자(Task1 규격 물체 제외)"
   }
 }

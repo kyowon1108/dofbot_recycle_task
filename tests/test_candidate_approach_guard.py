@@ -66,8 +66,12 @@ def test_diagonal_standing_pack_uses_rotated_side_j5() -> None:
     closed = [st for st in plan.steps if st.label == "집게 닫기"][0]
     j5_real = float(servo_to_real(closed.servo_deg)[4])
     # 2026-12-11 21시 사용자 지시: 넓게 벌려(J6 10°) 수평(J5 90°)으로 잡는다. 넓은 열림이 꺼지면 제한 회전 J5.
+    from dofbot_hybrid import pack_axis_grasp
     from dofbot_hybrid.grasp_policies import PaperPackPolicy
-    if PaperPackPolicy.task1_side_wide_open() is not None:
+    if pack_axis_grasp.enabled_for(pack):
+        # 2026-12-12 축 관통 감싸기(기울여 좌우 감싸기)가 세운 팩 옆잡기를 대체했다 — 수평 J5 90° 기대는 꺼졌을 때만.
+        assert str(plan.plan_note).startswith("세운 팩 축 관통"), plan.plan_note
+    elif PaperPackPolicy.task1_side_wide_open() is not None:
         assert abs(j5_real - 90.0) <= 0.5
     else:
         assert 0.5 < abs(j5_real - 90.0) <= 55.0 + 1e-6

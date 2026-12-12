@@ -64,11 +64,12 @@ def _srv(det):
 
 
 class TestDashboardArmVision(unittest.TestCase):
-    def _payload(self, det, run_state, robot):
+    def _payload(self, det, run_state, robot, snapshot=None):
         from dofbot_hybrid.dashboard import server as srv_mod
 
         handler = srv_mod.DashboardHandler.__new__(srv_mod.DashboardHandler)
         handler._read_live_run_state = lambda: run_state
+        handler._live_run_snapshot = lambda _rs: snapshot  # 디스크의 실기 스냅샷과 무관하게(밀폐) 시험한다.
         with mock.patch.object(srv_mod, "fetch_robot_state", return_value=robot):
             return handler._vision_payload(_srv(det), force=True)
 
@@ -99,6 +100,23 @@ class TestDashboardArmVision(unittest.TestCase):
         self.assertEqual(payload["arm_mask_mode"], "visual")
         self.assertEqual(payload["occupied_sheets_used"], ["paper"])
 
+    def test_live_run_snapshot_is_rendered_without_camera_or_model_calls(self) -> None:
+        """2026-12-12 사용자 지시: 실기 중 대시보드는 실기 판정을 그리기만 한다(카메라 재요청·검출 0회)."""
+
+        class _NoCallDetector(_ArmAwareDetector):
+            def grab_frame(self, *_a, **_k):
+                raise AssertionError("실기 중 카메라를 다시 부르면 안 된다")
+
+        det = _NoCallDetector()
+        batch = _ArmAwareDetector().detect(None)
+        snapshot = {"epoch": 123.0, "backend": "yolo_clip", "frame": np.zeros((972, 1296, 3), dtype=np.uint8), "batch": batch}
+        run_state = {"phase": "detect", "occupied_sheets": [], "age_s": 2.0}
+        payload = self._payload(det, run_state, {"online": False, "actual_deg": None, "busy": False}, snapshot=snapshot)
+        self.assertTrue(payload["ok"], payload.get("reason"))
+        self.assertEqual(det.calls, [])
+        self.assertEqual(payload["render_source"], "live_run")
+        self.assertEqual(payload["live_backend"], "yolo_clip")
+
     def test_legacy_detector_without_arm_kwargs_still_works(self) -> None:
         det = _LegacyDetector()
         robot = {"online": True, "actual_deg": [90.0] * 6, "busy": False}
@@ -113,6 +131,7 @@ class TestDashboardArmVision(unittest.TestCase):
         det = _ArmAwareDetector()
         handler = srv_mod.DashboardHandler.__new__(srv_mod.DashboardHandler)
         handler._read_live_run_state = lambda: None
+        handler._live_run_snapshot = lambda _rs: None
         with mock.patch.object(srv_mod, "fetch_robot_state", side_effect=RuntimeError("timeout")):
             payload = handler._vision_payload(_srv(det), force=True)
         self.assertTrue(payload["ok"], payload.get("reason"))

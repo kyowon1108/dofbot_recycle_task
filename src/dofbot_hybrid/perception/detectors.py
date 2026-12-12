@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from .geometry import RayPlaneReprojector, RimPatchGate
-from ..config import load_json_config
+from ..config import PACKAGE_ROOT, load_json_config
 from ..latent_classifier import latent_detector_kwargs
 from ..latent_fusion import latent_dispute_reason
 from ..live_detector import (
@@ -109,8 +109,12 @@ class YoloSceneDetector(SceneDetector):
 
     supports_arm_mask: bool = True
 
-    def __init__(self, detector: Optional[LiveRibbonDetector] = None) -> None:
+    def __init__(self, detector: Optional[LiveRibbonDetector] = None, *, task1_router: Optional[Callable[[Any], Any]] = None) -> None:
+        """`task1_router`: 검출 결과를 받아 물체별 Task1 관문을 적용하고 Task2로 다시 분류한 track_id를 돌려주는 함수
+        (perception.task1_gate.route_non_task1)."""
         self.detector = detector or LiveRibbonDetector()
+        self.task1_router = task1_router
+        self.free_box_cfg: Dict[str, Any] = dict(load_json_config("vision.json").get("free_box_refit") or {})
 
     def drift_projector(self) -> VirtualNadirProjector:
         return VirtualNadirProjector()
@@ -156,12 +160,19 @@ class YoloSceneDetector(SceneDetector):
         arm_busy: bool = False,
     ) -> DetectionBatch:
         del fast_only, arm_busy  # 단일 추론 경로. 호출자가 해당 프레임의 관절각을 검증한다.
-        return self.detector.detect_frame(
+        batch = self.detector.detect_frame(
             frame_bgr,
             occupied_sheets=occupied_sheets,
             use_state_judge=use_state_judge,
             **({"arm_joints_deg": arm_joints_deg} if arm_joints_deg is not None else {}),
         )
+        rerouted = self.task1_router(batch) if self.task1_router is not None else None
+        if self.free_box_cfg.get("enabled", False):
+            from .free_box_fit import refit_boxes
+
+            refit_boxes(batch, self.pixel_to_robot_plane, self.robot_to_pixel_3d, self.free_box_cfg,
+                        track_ids=list(rerouted or ()))
+        return batch
 
     def reset_history(self) -> None:
         self.detector.reset_posture_history()
@@ -578,6 +589,24 @@ class HybridSceneDetector(SceneDetector):
         )
 
 
+def _build_task1_router(clip_model: Optional[str] = None) -> Optional[Callable[[Any], None]]:
+    """Task1 단독 경로용 물체별 관문(configs/vision.json task1_gate.apply_in_task1). 판정기·사진첩이 없으면 None(기존 동작)."""
+    vision_cfg = load_json_config("vision.json")
+    gate_cfg = dict(vision_cfg.get("task1_gate") or {})
+    if not (gate_cfg.get("enabled", False) and gate_cfg.get("apply_in_task1", False)):
+        return None
+    from .task1_gate import Task1ExemplarGate, route_non_task1
+    from .yolo_clip_backend import load_yolo_clip_config
+
+    judge_cfg = load_yolo_clip_config(vision_cfg).material_judge
+    judge = _build_yolo_clip_material_judge(judge_cfg, clip_model)
+    gate = Task1ExemplarGate.from_config(judge, vision_cfg)
+    if gate is None:
+        return None
+    acc, low = float(judge_cfg.accept_confidence_min), float(judge_cfg.low_confidence)
+    return lambda batch: route_non_task1(batch, gate, judge, accept_conf=acc, low_conf=low)
+
+
 def _build_yolo_clip_material_judge(judge_cfg: Any, clip_model: Optional[str] = None) -> Optional[Any]:
     """yolo_clip 재질 판정용 CLIP 판정기를 만들고 회차 타이머 전에 가중치를 미리 올린다(Test2 전용).
 
@@ -635,25 +664,57 @@ class DetectorFactory:
         if resolved == "yolo":
             l_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_classifier, latent_mode)
             yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)
-            return YoloSceneDetector(yolo_det)
+            return YoloSceneDetector(yolo_det, task1_router=_build_task1_router(clip_model))
 
         if resolved == "yolo_clip":
             from .yolo_clip_backend import YoloClipSceneDetector, load_yolo_clip_config
 
+            single = dict(load_json_config("vision.json").get("test2_single_judge") or {})
+            single_on = bool(single.get("enabled", False))
+            if single_on and single.get("latent_off", True):
+                # Test2 단일 판정: latent(Task1 물체 감시용 보조 분류기)는 처음 보는 물체를 거의 다 OOD로 보고 신뢰도만 깎는다.
+                latent_classifier, latent_mode = None, "off"
             l_kwargs = latent_detector_kwargs(LiveRibbonDetector, latent_classifier, latent_mode)
             yolo_det = LiveRibbonDetector(state_judge=state_judge, **l_kwargs)
             yolo_scene = YoloSceneDetector(yolo_det)
             vision_cfg = load_json_config("vision.json")
             yc_cfg = load_yolo_clip_config(vision_cfg)
             judge_cfg = yc_cfg.material_judge
-            if not judge_cfg.task1_known_objects_enabled:
+            judge = _build_yolo_clip_material_judge(judge_cfg, clip_model) if judge_cfg.enabled else None
+            from .task1_gate import Task1ExemplarGate
+
+            # 2026-12-12 Task2 3물체 실기 사용자 지시: "task1 규칙 task2에서 꺼". 관문을 켜면 다른 조 종이팩이 사진첩(우리 팩·초코파이)과
+            # 0.82~0.92로 닮아 Task1 이름 규칙(초코파이 4.5cm 봉지·팩 규격)을 그대로 받고 CLIP 재질 판정도 건너뛰었다.
+            gate_cfg = dict(vision_cfg.get("task1_gate") or {})
+            task1_gate = (Task1ExemplarGate.from_config(judge, vision_cfg)
+                          if bool(gate_cfg.get("use_in_test2", True)) else None)
+            if task1_gate is None and not judge_cfg.task1_known_objects_enabled:
                 # Task1 규격 덮어쓰기(종이팩·초코파이 색 규칙)는 Test2에서 끈다. keep 목록의 이름만 남긴다(live_detector 무수정).
                 keep = set(judge_cfg.task1_known_objects_keep)
                 kept_known = {k: v for k, v in dict(getattr(yolo_det, "task1_known_cfg", {}) or {}).items() if k in keep}
                 yolo_det.task1_known_cfg = kept_known
             # Test2: 납작 봉지(snack_bag)로 나왔지만 형상이 맞지 않는 처음 보는 물체는 종류·이름 없이 other로 넘겨 CLIP이 재질을 정한다
             # (configs/vision.json standing_box_pouch_guard.test2_defer_to_material_judge).
-            yolo_det.pouch_guard_defer_to_judge = True
+            # 관문이 있으면 Task1 물체(통과)는 YOLO 종류를 그대로 믿으므로 납작 봉지 보류를 하지 않는다(Task1 단독 경로와 같게).
+            yolo_det.pouch_guard_defer_to_judge = task1_gate is None
+            correction_memory = None
+            if single_on:
+                task1_gate = None
+                # 무엇인지(재질)는 CLIP 하나가 정한다: Task1 이름 규격(색 규칙)·납작 봉지 형상 관문을 끈다.
+                yolo_det.task1_known_cfg = {}
+                yolo_det._pouch_box_guard = None
+                if single.get("yolo_posture_final", True):
+                    # 자세는 YOLO 클래스가 최종: 기하 맞춤은 치수만 잰다(자세를 뒤집지 않는다).
+                    yolo_det._kindpose_geometry = None
+                mem_cfg = dict(vision_cfg.get("clip_correction_memory") or {})
+                if judge is not None and mem_cfg.get("enabled", False):
+                    from .clip_correction import ClipCorrectionMemory
+
+                    correction_memory = ClipCorrectionMemory(
+                        PACKAGE_ROOT / str(mem_cfg["dir"]), mem_cfg["labels"],
+                        min_cos=float(mem_cfg["min_cos"]), min_margin=float(mem_cfg["min_margin"]),
+                        embed_fn=judge.embed_crops,
+                    )
             escalation = dict(vision_cfg.get("latent_vlm_escalation") or {})
             escalation.setdefault("plastic_enabled", True)
             return YoloClipSceneDetector(
@@ -663,7 +724,11 @@ class DetectorFactory:
                 latent_mode=latent_mode,
                 vlm_conf_threshold=float(vision_cfg.get("vlm_yolo_conf_threshold", 0.55)),
                 latent_escalation=escalation,
-                material_judge=_build_yolo_clip_material_judge(judge_cfg, clip_model) if judge_cfg.enabled else None,
+                material_judge=judge,
+                task1_gate=task1_gate,
+                single_judge=single_on,
+                correction_memory=correction_memory,
+                carton_min_height_cm=float(dict(vision_cfg.get("task1_gate") or {}).get("carton_min_height_cm", 3.0)),
             )
 
         if resolved == "hybrid":

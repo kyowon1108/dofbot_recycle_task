@@ -254,9 +254,12 @@ function renderVision(data) {
   const runTxt = run?.phase ? `실행상태: ${run.phase} (${run.updated_at || "-"}) · ` : "";
   // 팔 이동 중(arm_busy)이면 팔 마스크로 가려진 영역이 있어 검출이 일시적으로 줄 수 있음을 알린다.
   const armTxt = data.arm_busy ? "팔 이동 중(팔 영역 마스킹) · " : "";
-  const modeTxt = data.vision_mode === "task2_yolo_clip"
-    ? `[Task2 yolo_clip + ${data.clip_model || "siglip2"}] `
-    : `[Task1 ${data.proposal_backend || "yolo"} + v3.1] `;
+  // 실기 중이면 대시보드는 실기 판정을 그리기만 한다(카메라·모델 재호출 없음). 토글은 실기에 영향이 없다.
+  const modeTxt = data.render_source === "live_run"
+    ? `[실기 판정 렌더 · ${data.live_backend === "yolo_clip" ? "Task2" : "Task1"} ${data.live_backend || ""}] `
+    : data.vision_mode === "task2_yolo_clip"
+      ? `[대시보드 판정 · Task2 yolo_clip + ${data.clip_model || "siglip2"}] `
+      : `[대시보드 판정 · Task1 ${data.proposal_backend || "yolo"} + v3.1] `;
   const occTxt = Array.isArray(data.occupied_sheets_used) && data.occupied_sheets_used.length
     ? `점유 색종이 ${data.occupied_sheets_used.join(",")} · `
     : "";
@@ -286,7 +289,7 @@ function renderVision(data) {
     taper_body_enclose: "몸통 집기",
     inverted_body_enclose: "뒤집힌 몸통",
     lying_bottom_enclose: "바닥 감싸기",
-    side_enclose: "측면 수평",
+    side_enclose: "옆 감싸기",
     edge_pinch: "모서리 집기",
     reposition: "사전 재배치",
     center_enclose: "중앙",

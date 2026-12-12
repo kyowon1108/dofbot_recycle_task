@@ -36,7 +36,8 @@ from .pipeline.catalog import DEADLINE, OUTER_PAPER, PROFILE, RECOVERY, REPOSITI
 from .pipeline.stages import PIPELINE, SelectionMemory
 from .stage_execute import PickExecutor, PickResult
 from .stage_plan import PickPlan, PlanError, RepositionRequired, plan_pick_with_fallback, plan_reposition
-from .stage_select import select_candidates
+from .sheet_blocking import ChainMemory, learn_drop_blocker, plan_order as sheet_chain_order
+from .stage_select import _tall_neighbor_radius, select_candidates
 from .vision_bridge import DetectedObject, VisionBridge
 
 __all__ = ["OracleOrchestrator", "PickResult", "RoundResult"]
@@ -100,6 +101,11 @@ def _spot_key(obj: DetectedObject) -> _SpotKey:
     )
 
 
+def _loop_until_deadline() -> bool:
+    """`grasp_tamp_overhaul.round_loop.until_deadline`: 시간 초과·물체 없음 전에는 판을 끝내지 않는다(기본 켬)."""
+    return bool(OverhaulConfig.section("round_loop").get("until_deadline", True))
+
+
 @dataclass
 class _RoundMemory:
     """판 안의 물체 기억(위치 키 및 완료 재질 기준)."""
@@ -109,6 +115,7 @@ class _RoundMemory:
     repositioned_materials: Set[str] = field(default_factory=set)  # 사전 재배치를 이미 한 재질(컵 1회 제한용)
     placed_materials: Set[str] = field(default_factory=set)  # 이번 판에서 이미 성공 배치한 재질(경계 지터 재집기 방지)
     placed_adjacent_spots: List[Tuple[str, float, float]] = field(default_factory=list)  # 인접 놓기로 배치 완료한 (재질, x, y) 좌표
+    placed_drop_spots: List[Tuple[str, float, float]] = field(default_factory=list)  # 성공 배치한 모든 (재질, 놓기 x, y)
     pull_attempts: Dict[_SpotKey, int] = field(default_factory=dict)  # 원거리/대형 끌어오기·근거리 전도 위치별 시도 횟수
     abandoned_spots: Dict[_SpotKey, int] = field(default_factory=dict)  # 위치 키 → 포기 횟수
     profile_fallback_disabled: bool = False  # 서버가 한계 밖으로 폴백 계획을 거부한 뒤 같은 판에서 폴백 끔
@@ -116,13 +123,22 @@ class _RoundMemory:
     # hook_pull 4연속) 같은 재질 그룹이고 반경(`reposition_same_object.same_object_radius_cm`) 안이면 같은 물체로 본다.
     # paper·vinyl은 한 그룹(VLM이 끌 때마다 paper/vinyl을 번갈아 답해도 상한이 나뉘지 않게). 성공 배치하면 지운다.
     repos_history: List[List[Any]] = field(default_factory=list)
-    # 같은 자리 계획 실패 누적(장면이 바뀌어도 비우지 않음). 상한(`grasp_tamp_overhaul.unplannable_retry`)에 닿으면 missed로 옮긴다
+    # 같은 자리 계획 실패 누적. 상한(`grasp_tamp_overhaul.unplannable_retry`)에 닿으면 missed로 옮긴다
     # (90490172 판: 세운 야쿠르트 (9.6,19.2)가 '놓기 IK 해 없음'으로 5회 반복 계획).
+    # 다른 물체를 성공 배치하면 장면이 바뀐 것이므로 계획 실패로 제외한 자리만 풀어 준다(`plan_missed_spots`). 실행 빈손 등
+    # 다른 사유로 제외한 자리는 그대로 둔다. 성공 배치 횟수만큼만 풀리므로 무한 재계획은 없다(물체 수 이하).
     plan_failures: Dict[_SpotKey, int] = field(default_factory=dict)
+    plan_missed_spots: Set[_SpotKey] = field(default_factory=set)
     # TEMP_BUFFER 임시 대피 기록(위치 키 → 대피 횟수)과 이번 판 대피 총 횟수
     buffer_evicted: Dict[_SpotKey, int] = field(default_factory=dict)
     # 다른 물체 계획을 '이웃 X 충돌'로 막은 물체의 위치 키(다음 스캔에서 먼저 시도). 성공 배치되면 장면에서 사라진다.
     blocker_spots: Set[_SpotKey] = field(default_factory=set)
+    # 직전 제외 초기화 시각(고정 시계 무한 반복 방지)과 이번 판 제외 기억 초기화 횟수(판 간 누수 방지를 위해 _RoundMemory에 보관)
+    last_reset_clock: Optional[float] = None
+    exclusion_resets: int = 0
+    # 목적지 색종이 막힘 사슬 기억(학습한 놓기 막힘 간선·고리별 대피/완화 판정). 성공 배치 때 비운다.
+    chain: ChainMemory = field(default_factory=ChainMemory)
+    transient_errors: int = 0  # 연속 일시 오류(비전·자세 읽기) 횟수
 
 
 _NEIGHBOR_NAME_RE = re.compile(r"이웃 '([a-z_]+)#(\d+)'")
@@ -302,6 +318,7 @@ class OracleOrchestrator(PickExecutor):
                 setter(wall_deadline)
         picks: List[PickResult] = []
         mem = _RoundMemory()
+        self._last_ranked = []
         stop_reason = ""
         decisions = self.decision_log.active()
 
@@ -315,6 +332,8 @@ class OracleOrchestrator(PickExecutor):
                 try:
                     scene = PIPELINE.perception.run(self.vision)
                 except Exception as exc:
+                    if self._transient_retry(mem, f"비전 오류: {exc}"):
+                        continue
                     stop_reason = f"비전 오류: {exc}"
                     break
                 if decisions is not None:
@@ -324,18 +343,26 @@ class OracleOrchestrator(PickExecutor):
                 if decisions is not None:
                     decisions.selection(cands, self.log[note_start:])
                 if not cands:
+                    if _loop_until_deadline() and getattr(self, "_last_ranked", None) \
+                            and self._reset_exclusions(mem, "남은 물체가 모두 제외됨"):
+                        continue
                     stop_reason = "남은 대상 없음"
                     break
                 start = self._read_start_state()
                 if start is None:
+                    if self._transient_retry(mem, "현재 자세 읽기 실패"):
+                        continue
                     stop_reason = "현재 자세 읽기 실패(계획 시작점 없음)"
                     break
+                mem.transient_errors = 0
                 plan = PIPELINE.grasp.run(
                     lambda: self._plan_first_feasible(cands, scene, start, mem, remaining_s=(round_deadline - self.clock()))
                 )
                 if plan is None:
                     if len(cands) < len(cands_all):
                         continue  # 새 대상이 모두 계획 불가 → 다음 바퀴에서 포기했던 물체를 다시 시도
+                    if _loop_until_deadline() and self._reset_exclusions(mem, "보이는 물체가 모두 계획 불가"):
+                        continue
                     stop_reason = "계획 가능한 대상 없음"
                     break
                 if decisions is not None:
@@ -353,7 +380,15 @@ class OracleOrchestrator(PickExecutor):
                 res = PIPELINE.execution.run(self._execute_with_deadline, plan, start, round_deadline)
                 if is_buffer_plan(plan):
                     # TEMP_BUFFER 대피 이동은 성공 개수에 넣지 않는다(D4). 위치 키를 기록해 같은 물체를 다시 대피하지 않는다.
-                    mem.buffer_evicted[_spot_key(plan.target)] = mem.buffer_evicted.get(_spot_key(plan.target), 0) + 1
+                    if res.motion_ok:
+                        # 대피 상한은 실제로 옮긴 경우만 센다. 색종이가 풀렸으니 계획 불가·막음 기억과 고리 판정을 새로 본다.
+                        mem.buffer_evicted[_spot_key(plan.target)] = mem.buffer_evicted.get(_spot_key(plan.target), 0) + 1
+                        mem.unplannable.clear()
+                        mem.plan_failures.clear()
+                        mem.missed_spots.difference_update(mem.plan_missed_spots)
+                        mem.plan_missed_spots.clear()
+                        mem.blocker_spots.clear()
+                        mem.chain.clear()  # 대피로 장면이 바뀌었으니 놓기 막힘 간선·고리 판정도 새로 본다
                     res = replace(res, success=False, failure_mode="temp_buffer",
                                   reason=f"TEMP_BUFFER 대피({'이동 완료' if res.motion_ok else '이동 실패'}, 성공 미합산)")
                     picks.append(res)
@@ -393,6 +428,39 @@ class OracleOrchestrator(PickExecutor):
         return result
 
     # --- run_round 하위 단계 ------------------------------------------------
+    def _transient_retry(self, mem: _RoundMemory, why: str) -> bool:
+        """비전·자세 읽기 일시 오류는 판을 끝내지 않고 다시 시도한다(연속 `round_loop.transient_retry`회까지, 기본 3)."""
+        limit = int(OverhaulConfig.section("round_loop").get("transient_retry", 3))
+        mem.transient_errors += 1
+        if mem.transient_errors > limit:
+            return False
+        self._note(f"[경고] {why} → 다시 시도 {mem.transient_errors}/{limit}")
+        self.sleep(0.5)
+        return True
+
+    def _reset_exclusions(self, mem: _RoundMemory, why: str) -> bool:
+        """판 안 제외 기억(계획 불가·놓침·포기·계획 실패 누적)을 비워 남은 물체를 처음부터 다시 시도한다.
+
+        2026-12-12 사용자 지시: 판은 정해진 시간 안에서 무한히 돈다. 끝나는 경우는 시간 초과와 판 위에 집을 물체가 안 보일
+        때뿐이다. 재계획 제한은 한 물체에 오래 붙잡히지 말라는 뜻이지 남은 물체를 포기하라는 뜻이 아니다(6차 실기: 152s/360s에
+        종이공·야쿠르트·팩을 남기고 '남은 대상 없음' 종료).
+        직전 초기화 뒤 시계가 전혀 흐르지 않았으면(시험용 고정 시계) 무한 반복을 막으려고 False를 돌려 판을 끝낸다.
+        """
+        now = self.clock()
+        if mem.last_reset_clock == now:
+            return False
+        mem.last_reset_clock = now
+        mem.unplannable.clear()
+        mem.missed_spots.clear()
+        mem.abandoned_spots.clear()
+        mem.plan_failures.clear()
+        mem.plan_missed_spots.clear()
+        mem.blocker_spots.clear()
+        mem.buffer_evicted.clear()  # 교착이 남았으면 대피를 다시 쓸 수 있게(판은 시간 안에서 계속 돈다)
+        mem.exclusion_resets += 1
+        self._note(f"제외 기억 초기화 {mem.exclusion_resets}회째({why}) → 남은 물체 다시 시도")
+        return True
+
     def _round_limit_reason(self, t0: float, picks: Sequence[PickResult], limit: int) -> str:
         """6-1: 판 종료 조건(외부 정지 → 시간 제한 → 성공 수 → 실패 포함 총 시도 → 엔드게임 남은 시간). 계속이면 빈 문자열."""
         elapsed = self.clock() - t0
@@ -405,7 +473,8 @@ class OracleOrchestrator(PickExecutor):
             return f"목표 {limit}개 성공 완료"
         pick_attempts = [p for p in picks if p.plan is None or p.plan.strategy_primitive != "reposition"]
         repos_attempts = len(picks) - len(pick_attempts)
-        if len(pick_attempts) >= limit * MAX_OBJECT_ATTEMPTS or repos_attempts >= max(limit * 2, 4):
+        if not _loop_until_deadline() and (
+                len(pick_attempts) >= limit * MAX_OBJECT_ATTEMPTS or repos_attempts >= max(limit * 2, 4)):
             return f"실패 포함 총 시도 {len(picks)}회 도달(성공 {n_success}개)"
         remaining = self.settings.time_limit_s - elapsed
         if self.endgame_min_remaining_s is not None and remaining < self.endgame_min_remaining_s:
@@ -415,7 +484,7 @@ class OracleOrchestrator(PickExecutor):
     def _round_candidates(self, scene: Sequence[DetectedObject],
                           mem: _RoundMemory) -> Tuple[List[DetectedObject], List[DetectedObject]]:
         """6-2: (계획 불가·놓침 위치를 뺀 전체 후보, 이번 바퀴 후보). 포기했던 물체는 다른 대상이 없을 때만 이번 후보에 든다."""
-        ranked = PIPELINE.material.run(
+        ranked = self._last_ranked = PIPELINE.material.run(
             lambda: select_candidates(
                 scene,
                 self.settings,
@@ -427,6 +496,7 @@ class OracleOrchestrator(PickExecutor):
                 vlm_other_policy=getattr(self, "vlm_other_policy", "allow"),
                 placed_materials=mem.placed_materials,
                 placed_adjacent_spots=tuple(mem.placed_adjacent_spots),
+                placed_drop_spots=tuple(mem.placed_drop_spots),
                 vlm_context_fn=getattr(self.vision, "vlm_context_for", None),
             )
         )
@@ -459,6 +529,16 @@ class OracleOrchestrator(PickExecutor):
         # 이웃 충돌 거부는 물리상 근거가 있어 완화하지 않고, 대신 막고 있는 물체를 먼저 시도한다.
         blocker_first = _blocker_first_enabled()
         order = _blocker_first_order(cands, mem.blocker_spots) if blocker_first else list(cands)
+        evict_ids: List[int] = []
+        relax_ids: Set[int] = set()  # 이번 사슬이 '덜 덮인 쪽 먼저(완화)'로 정한 고리 구성원
+        evict_failed: Set[int] = set()  # 이번 패스에서 대피 계획이 이미 실패한 물체(같은 대피 계산 반복 방지)
+        side_plans: List[PickPlan] = []  # 색종이 옆 놓기 계획(막은 물체를 먼저 옮겨 보고 안 되면 마지막에 쓴다)
+        chain = self._sheet_chain(order, scene, mem)
+        if chain is not None:
+            order = list(chain.order)
+            evict_ids = [int(o.track_id) for o in chain.evict]
+            relax_ids = set(chain.relax_ids)
+            self._note(chain.note)
         idx = 0
         while idx < len(order):
             c = order[idx]
@@ -489,16 +569,29 @@ class OracleOrchestrator(PickExecutor):
                     REPOSITION, "허용" if allow_repo_for_c else "불허", radius_cm=r_c, remaining_s=remaining_s,
                     same_object_attempts=repos_done, pull_candidate=is_pull_candidate, near_candidate=is_near_standing,
                 )
-            fp = self.footprint_fn(c) if self.footprint_fn is not None else None
-            rh = self.rim_hint_fn(c) if self.rim_hint_fn is not None else None
-            co = self.cup_obs_fn(c) if self.cup_obs_fn is not None else None
+            fp = self._safe_hint(self.footprint_fn, c)
+            rh = self._safe_hint(self.rim_hint_fn, c)
+            co = self._safe_hint(self.cup_obs_fn, c)
             ov = self.strategy_overrides.get(c.track_id)
+            if int(c.track_id) in evict_ids:
+                buffer_plan = self._plan_chain_eviction(c, scene, start, mem, fp, rh, co, ov)
+                if buffer_plan is not None:
+                    plan = buffer_plan
+                    break
+                evict_failed.add(int(c.track_id))
             try:
                 plan_settings = (
                     replace(self.settings, profile_fallbacks=())
                     if mem.profile_fallback_disabled
                     else self.settings
                 )
+                n_any = int(getattr(self.settings, "profile_fallback_any_reason_after_resets", 0) or 0)
+                if n_any > 0 and mem.exclusion_resets >= n_any and not mem.profile_fallback_disabled:
+                    # 2026-12-12 Task1 6물체 실기: 보이는 물체가 모두 계획 불가인 채 같은 장면을 8번 다시 계획(약 20s씩, 3분 15초).
+                    # 누운 팩은 확장 프로필로 풀리는 자리였는데 실패 문구가 'IK 해 없음'이 아니라 폴백이 막혔고, 검출 흔들림으로
+                    # 문구가 바뀐 순간에야 풀렸다. 교착(초기화 뒤)에는 사유와 상관없이 폴백 프로필까지 시도한다. 폴백 계획도
+                    # 충돌·바닥 검사와 서버 등가 검사를 똑같이 거치므로 안전 근거는 그대로다.
+                    plan_settings = replace(plan_settings, profile_fallback_any_reason=True)
                 plan = plan_pick_with_fallback(  # 기본 프로필 IK 실패면 config의 폴백 프로필로 1회 더(stage_plan)
                     c, scene, start, plan_settings,
                     allow_rim_pinch=self.allow_rim_pinch,
@@ -508,6 +601,9 @@ class OracleOrchestrator(PickExecutor):
                     cup_obs=co,
                     strategy_override=ov,
                 )
+                if self._defer_side_drop(plan, c, scene, order, idx, mem, side_plans):
+                    plan = None
+                    continue
                 break
             except RepositionRequired as rep_exc:
                 if decisions is not None:
@@ -546,7 +642,10 @@ class OracleOrchestrator(PickExecutor):
                         if decisions is not None:
                             decisions.failure(REPOSITION, str(pull_err), "다음 대상")
                         continue
-                buffer_plan = self._try_temp_buffer(c, scene, start, mem, exc, fp, rh, co, ov)
+                buffer_plan = None
+                if int(c.track_id) not in evict_failed and int(c.track_id) not in relax_ids:
+                    # 완화로 정한 고리 구성원은 이번 패스에서 대피하지 않는다(학습 간선 → 다음 스캔에서 대피로 올림)
+                    buffer_plan = self._try_temp_buffer(c, scene, start, mem, exc, fp, rh, co, ov)
                 if buffer_plan is not None:
                     plan = buffer_plan
                     break
@@ -555,6 +654,9 @@ class OracleOrchestrator(PickExecutor):
                 self._note(f"계획 불가: {c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f}): {exc}")
                 if decisions is not None:
                     decisions.failure(STRATEGY, str(exc), "다음 대상")
+                if "놓기" in str(exc):
+                    for b in _named_blockers(str(exc), scene):
+                        learn_drop_blocker(mem.chain, c, b, SPATIAL_MEMORY_GRID_CM)
                 if blocker_first:
                     for b in _named_blockers(str(exc), scene):
                         mem.blocker_spots.add(_spot_key(b))
@@ -563,8 +665,113 @@ class OracleOrchestrator(PickExecutor):
                             order.remove(b)
                             order.insert(idx, b)
                             self._note(f"막은 물체 먼저: {b.material}#{b.track_id} ← {c.material}#{c.track_id} 계획을 막음")
+            except Exception as exc:  # noqa: BROAD_EXCEPT_OK 한 물체 계획의 예상 밖 오류로 판을 끝내지 않는다.
+                mem.unplannable.add(spot)
+                self._note(f"[경고] 계획 중 예상 밖 오류, 다음 물체로: {c.material}#{c.track_id}: {type(exc).__name__}: {exc}")
+                if decisions is not None:
+                    decisions.failure(STRATEGY, str(exc), "다음 대상")
+        if plan is None and side_plans:
+            plan = self._resolve_side_plans(side_plans, scene, start, mem, evict_failed)
         if plan is None and decisions is not None:
             decisions.end_attempt()
+        return plan
+
+    @staticmethod
+    def _safe_hint(fn: Optional[Callable[[DetectedObject], Any]], c: DetectedObject) -> Any:
+        """윤곽·림·컵 관측 조회. 실패하면 None(계획은 그 정보 없이 계속)."""
+        if fn is None:
+            return None
+        try:
+            return fn(c)
+        except Exception:  # noqa: BROAD_EXCEPT_OK 보조 관측 실패가 판을 끝내지 않게 한다.
+            return None
+
+    def _resolve_side_plans(self, side_plans: List[PickPlan], scene: Sequence[DetectedObject], start: Sequence[float],
+                            mem: _RoundMemory, evict_failed: Set[int]) -> PickPlan:
+        """보류한 옆 놓기 계획만 남았을 때: 서로의 목적지를 막는 쌍이면 대피를 먼저 시도하고, 안 되면 첫 옆 놓기."""
+        targets = {int(p.target.track_id): p for p in side_plans}
+        for p in side_plans:
+            others = [b for b in _named_blockers(str(p.plan_note), scene) if int(b.track_id) in targets]
+            if not others or int(p.target.track_id) in evict_failed:
+                continue
+            c = p.target
+            ev = self._plan_chain_eviction(c, scene, start, mem, self._safe_hint(self.footprint_fn, c),
+                                           self._safe_hint(self.rim_hint_fn, c), self._safe_hint(self.cup_obs_fn, c),
+                                           self.strategy_overrides.get(c.track_id))
+            if ev is not None:
+                self._note(f"서로 옆 놓기만 남음 → {c.material}#{c.track_id} 대피 먼저")
+                return ev
+            evict_failed.add(int(c.track_id))
+        plan = side_plans[0]
+        self._note(f"막은 물체를 먼저 옮길 수 없음 → 색종이 옆 놓기: {plan.target.material}#{plan.target.track_id}")
+        return plan
+
+    def _defer_side_drop(self, plan: PickPlan, c: DetectedObject, scene: Sequence[DetectedObject],
+                         order: List[DetectedObject], idx: int, mem: _RoundMemory, side_plans: List[PickPlan]) -> bool:
+        """색종이 옆 놓기(시험상 실패) 계획이면 막은 이웃을 먼저 시도하도록 순서를 바꾸고 True(이 계획은 보류).
+
+        2026-12-12 사용자 설계: 목적지 색종이를 막은 물체를 먼저 집는다. 막은 이웃이 이번 후보에 없으면(이미 제외 등) 보류하지
+        않는다(False → 옆 놓기 그대로 실행).
+        """
+        if str(getattr(getattr(plan, "drop", None), "method", "")) != "adjacent_collision_fallback":
+            return False
+        blockers = _named_blockers(str(plan.plan_note), scene)
+        for b in blockers:
+            learn_drop_blocker(mem.chain, c, b, SPATIAL_MEMORY_GRID_CM)
+        rest = order[idx:]
+        movable = [b for b in blockers if any(b is r for r in rest)]
+        pending = [b for b in blockers if any(int(b.track_id) == int(p.target.track_id) for p in side_plans)]
+        if not movable and not pending:
+            return False
+        side_plans.append(plan)
+        if not movable:
+            self._note(f"색종이 옆 놓기 보류: {c.material}#{c.track_id} 목적지를 막은 물체도 옆 놓기 보류 중(서로 막음)")
+            return True
+        for b in reversed(movable):
+            order.remove(b)
+            order.insert(idx, b)
+        self._note(f"색종이 옆 놓기 보류: {c.material}#{c.track_id} 목적지를 막은 "
+                   + ", ".join(f"{b.material}#{b.track_id}" for b in movable) + " 먼저")
+        return True
+
+    def _sheet_chain(self, order: Sequence[DetectedObject], scene: Sequence[DetectedObject], mem: _RoundMemory):
+        """목적지 색종이 막힘 사슬 순서(`sheet_blocking`). 설정 꺼짐·막힘 없음이면 None."""
+        cfg = dict(getattr(self.settings, "sheet_block_chain", {}) or {})
+        contact = dict(getattr(self.settings, "neighbor_contact_ok", {}) or {})
+        rolling_mats = tuple(contact.get("strict_materials_lying", ("plastic",)))
+
+        def is_rolling(o: DetectedObject) -> bool:
+            return str(o.posture) == "lying" and str(o.material) in rolling_mats
+
+        def is_tall(o: DetectedObject) -> bool:
+            return _tall_neighbor_radius(o, self.settings) is not None
+
+        try:
+            return sheet_chain_order(order, scene, self.settings, self.footprint_fn, mem.chain, cfg,
+                                     is_rolling=is_rolling, is_tall=is_tall, grid_cm=SPATIAL_MEMORY_GRID_CM)
+        except Exception as exc:  # noqa: BROAD_EXCEPT_OK 순서 계산 실패는 기존 순서로 계속한다(판 중단 금지).
+            self._note(f"[경고] 목적지 막힘 사슬 계산 실패, 기존 순서 유지: {exc}")
+            return None
+
+    def _plan_chain_eviction(self, c: DetectedObject, scene: Sequence[DetectedObject], start: Sequence[float],
+                             mem: _RoundMemory, fp: Any, rh: Any, co: Any, ov: Any) -> Optional[PickPlan]:
+        """서로 막기 고리에서 대피 대상으로 정한 물체를 빈 곳(TEMP_BUFFER)으로 옮기는 계획. 안 되면 None."""
+        planner = TempBufferPlanner(self.settings)
+        if not planner.enabled:
+            self._note("서로 막기 대피 생략: temp_buffer 꺼짐")
+            return None
+        if sum(mem.buffer_evicted.values()) >= planner.max_evictions():
+            self._note(f"서로 막기 대피 생략: 판당 대피 상한 {planner.max_evictions()}회 도달")
+            return None
+        plan = planner.plan_eviction(
+            c, scene, start, plan_pick_with_fallback, footprint_of=self.footprint_fn,
+            allow_rim_pinch=self.allow_rim_pinch, allow_reposition=False,
+            footprint_cm=fp, rim_hint_xy_cm=rh, cup_obs=co, strategy_override=ov,
+        )
+        if plan is None:
+            self._note(f"서로 막기 대피 계획 불가: {c.material}#{c.track_id} → 다음 고리 물체")
+        else:
+            self._note(f"서로 막기 대피: {c.material}#{c.track_id} → {plan.plan_note}")
         return plan
 
     def _try_temp_buffer(self, c: DetectedObject, scene: Sequence[DetectedObject], start: Sequence[float],
@@ -579,10 +786,14 @@ class OracleOrchestrator(PickExecutor):
         if mem.buffer_evicted.get(spot, 0) > 0:
             return None
         blocked_sheet = planner.occupied_foreign_sheet(c, fp)
+        if blocked_sheet is None and spot in mem.blocker_spots:
+            # 다른 물체 집기를 막는데(이웃 충돌) 자기 놓기도 막힌 물체: 서로 막는 교착이므로 비켜 준다
+            # (2026-12-12 6차 실기: 세운 팩 놓기는 누운 컵에, 컵 집기는 팩에 막힘).
+            blocked_sheet = "이웃 집기 막음"
         if blocked_sheet is None:
             return None
         plan = planner.plan_eviction(
-            c, scene, start, plan_pick_with_fallback,
+            c, scene, start, plan_pick_with_fallback, footprint_of=self.footprint_fn,
             allow_rim_pinch=self.allow_rim_pinch, allow_reposition=False,
             footprint_cm=fp, rim_hint_xy_cm=rh, cup_obs=co, strategy_override=ov,
         )
@@ -604,6 +815,7 @@ class OracleOrchestrator(PickExecutor):
         mem.plan_failures[spot] = mem.plan_failures.get(spot, 0) + 1
         if limit is not None and mem.plan_failures[spot] >= int(limit) and spot not in mem.missed_spots:
             mem.missed_spots.add(spot)
+            mem.plan_missed_spots.add(spot)
             self._note(f"같은 자리 계획 실패 {mem.plan_failures[spot]}회 누적 → 이 판에서 재계획 안 함: "
                        f"{c.material}#{c.track_id} ({c.x_cm:.1f},{c.y_cm:.1f})")
 
@@ -633,12 +845,25 @@ class OracleOrchestrator(PickExecutor):
             cleared = bool(getattr(getattr(self.success_fn, "__self__", None), "last_verify_cleared", False))
             if not cleared:
                 mem.placed_materials.add(plan.target.material)
+                mem.placed_drop_spots.append((plan.target.material, float(plan.drop.target_xy_cm[0]),
+                                              float(plan.drop.target_xy_cm[1])))
             if not cleared and plan.target.material in self.settings.sheet_centers_cm:
                 sx, sy = self.settings.sheet_centers_cm[plan.target.material]
                 dx, dy = float(plan.drop.target_xy_cm[0]), float(plan.drop.target_xy_cm[1])
                 if "adjacent" in str(plan.drop.method) or math.hypot(dx - sx, dy - sy) > 2.6:
                     mem.placed_adjacent_spots.append((plan.target.material, dx, dy))
             _forget_reposition(mem, plan.target, _repos_cfg(self.settings)[1])
+            mem.chain.clear()  # 장면이 바뀌었으니 놓기 막힘 간선·고리 판정을 새로 본다
+            mem.blocker_spots.clear()
+            if mem.plan_missed_spots or mem.plan_failures:
+                # 2026-12-12 6차 실기: 종이공 (-9.3,7.4)가 파란 색종이 옆 누운 컵 때문에 놓기 계획 2회 실패 → 제외된 뒤 컵이 치워져도
+                # 다시 계획하지 않아 '남은 대상 없음'으로 끝남(종이공·야쿠르트 남음). 성공 배치로 장면이 바뀌면 계획 실패 기억을 비운다.
+                released = sorted(mem.plan_missed_spots)
+                mem.missed_spots.difference_update(mem.plan_missed_spots)
+                mem.plan_missed_spots.clear()
+                mem.plan_failures.clear()
+                if released:
+                    self._note(f"성공 배치로 장면 변경 → 계획 실패로 제외했던 자리 {len(released)}곳 다시 계획")
         self._note(f"결과: {res.material}#{res.track_id} motion_ok={res.motion_ok} success={res.success} "
                    f"fail={res.failure_mode or '-'} 포기={res.abandoned} 치명={res.fatal} 경고={len(res.warnings)} "
                    f"프로필={res.profile or '-'} 재파지={res.regrasps} "

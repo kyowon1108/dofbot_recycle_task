@@ -58,20 +58,65 @@ class Task1MujocoPolicyTests(unittest.TestCase):
         self.assertIn("Task1 R12 center_fb_z20_c28", plan.spec.reason)
 
     def test_far_yakult_refuses_unsafe_legacy_even_when_experiment_is_off(self) -> None:
+        from dofbot_hybrid import task1_mujoco_policy as tmp_mod
+        from dofbot_hybrid.config import load_json_config
+
+        # 1) 현행 설정(yakult_standing_slant.enabled=True)에서는 저상 실패 후 비스듬 감싸기(center_enclose)로 계획 성공
         for x, y in ((-9.12, 21.52), (8.1, 23.0)):
             obj = _yakult(x, y)
+            plan = plan_pick_with_fallback(obj, [obj], self.start, self.settings, task1_mujoco=False)
+            self.assertEqual(plan.strategy_primitive, "center_enclose")
+
+        # 2) slant·legacy 폴백을 모두 끈 설정에서는 여전히 저상 정면 파지 포기(PlanError)
+        orig_cfg = load_json_config("task1_mujoco_proposed.json")
+        no_fallback_cfg = {
+            **orig_cfg,
+            "yakult_standing_legacy_fallback": False,
+            "yakult_standing_slant": {**orig_cfg.get("yakult_standing_slant", {}), "enabled": False},
+        }
+
+        def _cfg(name: str):
+            return no_fallback_cfg if name == "task1_mujoco_proposed.json" else load_json_config(name)
+
+        with patch.object(tmp_mod, "load_json_config", side_effect=_cfg):
+            for x, y in ((-9.12, 21.52), (8.1, 23.0)):
+                obj = _yakult(x, y)
+                with self.assertRaisesRegex(PlanError, "세운 야쿠르트 저상 정면 파지 포기"):
+                    plan_pick_with_fallback(obj, [obj], self.start, self.settings, task1_mujoco=False)
             with self.assertRaisesRegex(PlanError, "세운 야쿠르트 저상 정면 파지 포기"):
-                plan_pick_with_fallback(obj, [obj], self.start, self.settings, task1_mujoco=False)
-        with self.assertRaisesRegex(PlanError, "세운 야쿠르트 저상 정면 파지 포기"):
-            plan_pick(obj, [obj], self.start, self.settings)
+                plan_pick(obj, [obj], self.start, self.settings)
 
     def test_yakult_rejection_only_retries_lower_centered_radial_candidates(self) -> None:
+        from dofbot_hybrid import task1_mujoco_policy as tmp_mod
+        from dofbot_hybrid.config import load_json_config
+
         obj = _yakult(-9.12, 21.52)
+        # 1) 현행 설정: 저상 side_enclose(4.25, 3.85 × 프로필별) 우선 시도 후 실패 시 center_enclose(slant/legacy)로 이어짐
         with patch("dofbot_hybrid.stage_plan._plan_with_spec", side_effect=PlanError("계획 모의 거부")) as plan:
             with self.assertRaisesRegex(PlanError, "계획 모의 거부"):
                 plan_pick_with_fallback(obj, [obj], self.start, self.settings)
+        first_four = [c.args[5] for c in plan.call_args_list[:4]]
+        self.assertEqual([s.grasp_primitive for s in first_four], ["side_enclose"] * 4)
+        self.assertEqual(list(dict.fromkeys(s.pad_z_cm for s in first_four)), [4.25, 3.85])
+        self.assertIn("center_enclose", [c.args[5].grasp_primitive for c in plan.call_args_list[4:]])
+
+        # 2) slant·legacy 폴백을 끄면 오직 저상 side_enclose(4.25, 3.85)만 시도
+        orig_cfg = load_json_config("task1_mujoco_proposed.json")
+        no_fallback_cfg = {
+            **orig_cfg,
+            "yakult_standing_legacy_fallback": False,
+            "yakult_standing_slant": {**orig_cfg.get("yakult_standing_slant", {}), "enabled": False},
+        }
+
+        def _cfg(name: str):
+            return no_fallback_cfg if name == "task1_mujoco_proposed.json" else load_json_config(name)
+
+        with patch.object(tmp_mod, "load_json_config", side_effect=_cfg):
+            with patch("dofbot_hybrid.stage_plan._plan_with_spec", side_effect=PlanError("계획 모의 거부")) as plan2:
+                with self.assertRaisesRegex(PlanError, "계획 모의 거부"):
+                    plan_pick_with_fallback(obj, [obj], self.start, self.settings)
         heights = []
-        for call in plan.call_args_list:
+        for call in plan2.call_args_list:
             _, _, _, _, settings, spec = call.args
             heights.append(spec.pad_z_cm)
             self.assertEqual(spec.grasp_primitive, "side_enclose")

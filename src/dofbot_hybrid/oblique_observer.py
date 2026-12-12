@@ -19,6 +19,7 @@ class FitContext:
     material: str
     posture: str
     height_cm: float
+    yolo_posture: str = ""  # YOLO 종류·자세 클래스의 자세(없으면 ""). 누운 컵 재맞춤은 YOLO가 누움이라 할 때만 한다.
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,8 +90,10 @@ def fit_mask_geometry(
     loss = float(fitter.cfg.height_policy.get("yolo_lying_refit_max_iou_loss", 0.0))
     if (
         fit is not None and loss > 0.0 and context.material == "plastic" and context.posture == "lying"
-        and fit.family == "cyl_up"
+        and fit.family == "cyl_up" and context.yolo_posture in ("", "lying")
     ):
+        # 2026-12-12 Task1 6물체 실기: YOLO는 뒤집힌 요플레(빨간 바닥 보임)인데 앞의 누운 팩에 가려 윤곽이 길어지자
+        # 간이 자세가 '누움'이 되어 누운 원통만으로 재맞춤 → YOLO 판정을 덮어써 4분간 계획 불가 반복. YOLO가 세움·뒤집힘이면 재맞춤 금지.
         lying_priors = tuple(p for p in shape_priors(context) if p.family == "cyl_lying")
         refit = fitter.fit(silhouette, material=context.material, families=("cyl_lying",),
                            ignore_z0=visibility.other_silhouettes, outside_fn=visibility.outside, priors=lying_priors)

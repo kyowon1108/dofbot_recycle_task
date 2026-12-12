@@ -95,12 +95,33 @@ def _tall_neighbor_radius(obj: DetectedObject, settings: OrchestratorSettings) -
     return 0.5 * math.hypot(w, l) + settings.obstacle_margin_cm + float(cfg.get("extra_margin_cm", 0.0))
 
 
+def _contact_press_cm(obj: DetectedObject, settings: OrchestratorSettings) -> float:
+    """계획 실패 후 이 이웃에 허용한 눌림 깊이(cm). 기본 0(엄격). 굴러가는 누운 플라스틱은 상한 적용.
+
+    설정 orchestrator.json neighbor_contact_ok. 실패 시 stage_plan.plan_pick_with_fallback이 `relaxed_cm`(이름→cm)을 채운다.
+    """
+    cfg = dict(getattr(settings, "neighbor_contact_ok", {}) or {})
+    if not cfg.get("enabled", False):
+        return 0.0
+    press = float(dict(cfg.get("relaxed_cm", {}) or {}).get(f"{obj.material}#{obj.track_id}", 0.0))
+    if str(obj.posture) == "lying" and str(obj.material) in tuple(cfg.get("strict_materials_lying", ())):
+        press = min(press, float(cfg.get("rolling_max_press_cm", 0.0)))
+    return max(0.0, press)
+
+
 def object_obstacles(obj: DetectedObject, settings: OrchestratorSettings) -> Tuple[Obstacle, ...]:
     """이웃 장애물 목록. `multi_cylinder_obstacles.enabled`(기본 꺼짐)이면 장축비 1.5 이상 물체를 2~3개 원기둥으로 나눈다(D2.1).
 
     세운 키 큰 이웃(`tall_neighbor_obstacle`)은 모서리까지 덮는 외접 원기둥 1개로 본다(기하평균 반경은 모서리를 못 덮음).
     """
     tall_r = _tall_neighbor_radius(obj, settings)
+    press = _contact_press_cm(obj, settings) if tall_r is None else 0.0  # 세운 키 큰 물체는 넘어지므로 완화하지 않는다
+    if press > 0.0:
+        base = object_obstacle(obj, settings)
+        narrow = max(min(float(obj.width_cm), float(obj.length_cm)), 0.5)
+        floor_r = 0.5 * narrow * float(dict(settings.neighbor_contact_ok).get("min_radius_frac_of_narrow", 0.5))
+        return (Obstacle(x_cm=base.x_cm, y_cm=base.y_cm, radius_cm=max(floor_r, base.radius_cm - press),
+                         height_cm=base.height_cm, name=base.name),)
     if tall_r is not None:
         base = object_obstacle(obj, settings)
         return (Obstacle(x_cm=base.x_cm, y_cm=base.y_cm, radius_cm=max(base.radius_cm, tall_r),
@@ -386,6 +407,14 @@ def _resolve_materials(
     for obj in objects:
         tag = f"{obj.material}#{obj.track_id}"
         yolo_known = obj.material in sheets
+        if not getattr(settings, "select_material_rejudge", True):
+            # 2026-12-12 Task2 실기: 검출기(yolo_clip)가 CLIP으로 이미 판정한 종이팩을 여기서 CLIP에 다시 물어 plastic으로 바꿨고,
+            # 종이 색종이에 잘 놓인 팩을 플라스틱으로 다시 집으려 했다(같은 판에서 other 판 그림자도 vinyl로 바꿈). 중복 판정 금지.
+            if yolo_known:
+                resolved_objects.append(obj)
+            else:
+                notes.append(f"제외: {tag} 검출기 최종 판정 {obj.material}(재판정 안 함, 장애물 유지)")
+            continue
         if not yolo_known and vlm_other_policy == "skip":
             notes.append(f"제외: {tag} 안전 OOD 정책(vlm_other_policy=skip, VLM 미상정)")
             continue
@@ -488,6 +517,7 @@ def _rank_by_blocking(
     *,
     placed_materials: Optional[Set[str]] = None,
     placed_adjacent_spots: Optional[Sequence[Tuple[str, float, float]]] = None,
+    placed_drop_spots: Optional[Sequence[Tuple[str, float, float]]] = None,
 ) -> List[Tuple[bool, DetectedObject]]:
     """2-2: 이미 자기 색종이 위·배치 완료 이탈 히스테리시스·실제 인접 배치 구역이면 제외하고, 다른 색종이를 점유(중심 또는 외곽선)하면 True로 표시한다."""
     placed_set = set(placed_materials or ())
@@ -503,10 +533,11 @@ def _rank_by_blocking(
         if sheet is None and obj.material in placed_set and obj.material in settings.sheet_centers_cm:
             sx, sy = settings.sheet_centers_cm[obj.material]
             hx, hy = settings.sheet_half_cm[obj.material]
-            if abs(obj.x_cm - sx) <= hx + exit_margin and abs(obj.y_cm - sy) <= hy + exit_margin:
+            if abs(obj.x_cm - sx) <= hx + exit_margin and abs(obj.y_cm - sy) <= hy + exit_margin \
+                    and _near_placed_drop(obj, math.hypot(hx, hy), placed_drop_spots):
                 notes.append(f"제외: {obj.material}#{obj.track_id} 이미 배치 완료(이탈 히스테리시스)")
                 continue
-            if _footprint_overlaps_mat(fp, sx, sy, hx, hy):
+            if _footprint_overlaps_mat(fp, sx, sy, hx, hy) and _covers_placed_drop(obj, fp, placed_drop_spots):
                 notes.append(f"제외: {obj.material}#{obj.track_id} 이미 배치 완료(자기 색종이 외곽선 겹침)")
                 continue
         if sheet is None and adj_spots and any(
@@ -524,6 +555,37 @@ def _rank_by_blocking(
             notes.append(f"우선 회수: {obj.material}#{obj.track_id}가 {sheet} 색종이 위를 점유")
         ranked.append((blocking_other, obj))
     return ranked
+
+
+def _near_placed_drop(obj: DetectedObject, radius_cm: float,
+                      placed_drop_spots: Optional[Sequence[Tuple[str, float, float]]]) -> bool:
+    """중심 히스테리시스 대상인지: 같은 재질을 놓은 자리(놓기 좌표)에서 색종이 반대각(`radius_cm`) 안인가.
+
+    2026-12-12 검토(재현): 종이 하나를 파랑에 놓은 뒤, 파랑 중심에서 (+4,−1)cm인 두 번째 종이(색종이 밖)가 재질 단위
+    히스테리시스로 빠져 '남은 대상 없음'으로 판이 끝났다. 놓은 물체는 놓기 좌표 근처에 있으니, 놓기 좌표에서 색종이
+    반대각보다 먼 물체는 다른 물체(또는 색종이 밖으로 밀려난 물체 → 다시 집는 게 맞음)로 본다. 기록이 없으면(None) 기존 동작.
+    """
+    if placed_drop_spots is None:
+        return True
+    return any(m == obj.material and math.hypot(obj.x_cm - x, obj.y_cm - y) <= radius_cm
+               for m, x, y in placed_drop_spots)
+
+
+def _covers_placed_drop(obj: DetectedObject, fp: Any,
+                        placed_drop_spots: Optional[Sequence[Tuple[str, float, float]]]) -> bool:
+    """외곽선 히스테리시스 대상인지: 이 물체 외곽선이 같은 재질을 실제로 놓은 자리(놓기 좌표)를 덮는가.
+
+    2026-12-12 오프라인 판 모의(063444 장면): 비닐 뭉치를 초록에 놓은 뒤, 초록 모서리에 살짝 걸친 다른 비닐(과자 봉지,
+    중심이 색종이에서 6cm 밖)이 '이미 배치 완료'로 빠져 끝까지 안 집혔다. 재질 단위 기억이라 같은 재질 두 번째 물체를
+    놓친 것. 놓은 물체는 놓기 좌표 위에 있으므로 외곽선이 그 좌표를 덮을 때만 배치 완료로 본다.
+    놓기 좌표 기록이 없으면(None) 기존 동작(재질 단위) 그대로.
+    """
+    if placed_drop_spots is None:
+        return True
+    if not fp or len(fp) < 3:
+        return False
+    pts = [(float(p[0]), float(p[1])) for p in fp]
+    return any(m == obj.material and _point_in_polygon(float(x), float(y), pts) for m, x, y in placed_drop_spots)
 
 
 def _sheet_blocks_behind(
@@ -672,6 +734,7 @@ def select_candidates(
     vlm_other_policy: str = "allow",
     placed_materials: Optional[Set[str]] = None,
     placed_adjacent_spots: Optional[Sequence[Tuple[str, float, float]]] = None,
+    placed_drop_spots: Optional[Sequence[Tuple[str, float, float]]] = None,
     vlm_context_fn: Callable[[DetectedObject], CascadeInputs | None] | None = None,
 ) -> List[DetectedObject]:
     """집을 후보를 고른다: 재질 확정(VLM 보조) 후 자기 색종이 위 물체 제외, 다른 색종이 점유·걸침 물체 최우선 회수.
@@ -705,6 +768,7 @@ def select_candidates(
         notes,
         placed_materials=placed_materials,
         placed_adjacent_spots=placed_adjacent_spots,
+        placed_drop_spots=placed_drop_spots,
     )
 
     ranked_snapshot = list(ranked)

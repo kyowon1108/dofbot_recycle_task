@@ -43,15 +43,45 @@ class TestKinematicsContinuous(unittest.TestCase):
         self.assertGreaterEqual(sol.pad_low_cm, 0.3)
 
     def test_far_pose_blocked_in_conservative_but_reachable_in_extended(self):
-        # r=26.6cm, z=1.5cm: conservative(load<=65.1)에서는 거부, extended(load<=76.44)에서는 frontal/angled 도달
-        sol_cons = solve_continuous_pitch(-1.8, 26.5, 1.5, profile="conservative", preferred_mode="auto")
-        self.assertIsNone(sol_cons)
+        from unittest import mock
+        from dofbot_hybrid import config
+        from dofbot_hybrid.kinematics import clear_ik_memo
+        from dofbot_hybrid.safety import check_pose
 
-        sol_ext = solve_continuous_pitch(-1.8, 26.5, 1.5, profile="extended_unverified", preferred_mode="auto")
-        self.assertIsNotNone(sol_ext)
-        self.assertIn(sol_ext.approach_class, ("frontal", "angled"))
-        self.assertGreater(sol_ext.shoulder_load, 65.1)
-        self.assertLessEqual(sol_ext.shoulder_load, 78.0 * 0.98)
+        # 1) 옛 conservative(max_shoulder_load=70.0, ik_load_ratio=0.93 -> 65.1) 기준 부하 격리 검증
+        orig_limits = config.load_arm_limits()
+        legacy_limits = {
+            **orig_limits,
+            "profiles": {
+                **orig_limits["profiles"],
+                "conservative": {
+                    **orig_limits["profiles"]["conservative"],
+                    "max_shoulder_load": 70.0,
+                    "ik_load_ratio": 0.93,
+                },
+            },
+        }
+        clear_ik_memo()
+        try:
+            with mock.patch.object(config, "load_arm_limits", return_value=legacy_limits):
+                sol_cons = solve_continuous_pitch(-1.8, 26.5, 1.5, profile="conservative", preferred_mode="auto")
+                self.assertIsNone(sol_cons)
+
+                sol_ext = solve_continuous_pitch(-1.8, 26.5, 1.5, profile="extended_unverified", preferred_mode="auto")
+                self.assertIsNotNone(sol_ext)
+                self.assertIn(sol_ext.approach_class, ("frontal", "angled"))
+                self.assertGreater(sol_ext.shoulder_load, 65.1)
+                self.assertLessEqual(sol_ext.shoulder_load, 78.0 * 0.98)
+        finally:
+            clear_ik_memo()
+
+        # 2) 현행 설정(reach_max_cm: conservative=29.0 vs extended_unverified=30.5) 반경 경계 검증
+        sol_far_cons = solve_continuous_pitch(0.0, 29.5, 4.5, profile="conservative", preferred_mode="auto")
+        if sol_far_cons is not None:
+            self.assertFalse(check_pose(sol_far_cons.servo_deg, profile="conservative").ok)
+        sol_far_ext = solve_continuous_pitch(0.0, 29.5, 4.5, profile="extended_unverified", preferred_mode="auto")
+        self.assertIsNotNone(sol_far_ext)
+        self.assertTrue(check_pose(sol_far_ext.servo_deg, profile="extended_unverified").ok)
 
     def test_explicit_mode_switching_at_mid_range(self):
         # 중간 거리 (0, 20.5, 4.5)에서 vertical / angled / frontal 명시 전환 검증

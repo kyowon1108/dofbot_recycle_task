@@ -9,7 +9,7 @@ _TESTS = Path(__file__).resolve().parent
 if str(_TESTS) not in sys.path:
     sys.path.insert(0, str(_TESTS))
 
-from _orch_helpers import FAST_SCALE, OrchestratorTestBase, SimulatedArm  # noqa: E402
+from _orch_helpers import FAST_SCALE, OrchestratorTestBase, SimulatedArm, patch_round_loop  # noqa: E402
 
 from dofbot_hybrid.arm_ports import MoveAck  # noqa: E402
 from dofbot_hybrid.grasp_strategy import select_grasp_strategy  # noqa: E402
@@ -151,7 +151,7 @@ class TestPaperBoxAndPullRake(OrchestratorTestBase):
         self.assertEqual([p.plan.strategy_primitive for p in res_ok.picks], ["reposition", "center_enclose"])
         self.assertEqual(res_ok.n_success, 1)
 
-        # (c) 움직이지 않아도 위치별 끌어오기는 최대 2회까지만 허용
+        # (c) until_deadline=False 기준: 움직이지 않아도 위치별 끌어오기는 최대 2회까지만 허용
         arm_cap = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
         orch_cap = OracleOrchestrator(
             arm_cap,
@@ -159,6 +159,7 @@ class TestPaperBoxAndPullRake(OrchestratorTestBase):
             settings=self.settings,
             allow_reposition=True,
         )
-        res_cap = orch_cap.run_round(max_picks=1)
+        with patch_round_loop(False):
+            res_cap = orch_cap.run_round(max_picks=1)
         self.assertEqual([p.plan.strategy_primitive for p in res_cap.picks], ["reposition", "reposition"])
         self.assertEqual(res_cap.stop_reason, "남은 대상 없음")

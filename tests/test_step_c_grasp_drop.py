@@ -43,6 +43,17 @@ def test_compensated_xy_places_eccentric_object_center_for_each_j5(j5: float) ->
 
 
 def test_edge_pinch_plans_drop_beside_recorded_vinyl_neighbor() -> None:
+    from _edge_pinch_on import edge_pinch_enabled
+
+    ctx = edge_pinch_enabled()
+    ctx.__enter__()  # 2026-12-12 실기 설정은 꺼짐 — 기능 시험에서만 켠다
+    try:
+        _test_edge_pinch_plans_drop_beside_recorded_vinyl_neighbor_body()
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def _test_edge_pinch_plans_drop_beside_recorded_vinyl_neighbor_body() -> None:
     settings = load_orchestrator_settings()
     sheet = settings.sheet_centers_cm["vinyl"]
     neighbor = object_obstacle(VINYL_1, settings)
@@ -109,11 +120,39 @@ def test_outer_high_tilt_cost_prefers_symmetric_wrist_over_aligned_wrist() -> No
 
 
 def test_unstable_outer_paper_proposes_inward_pull() -> None:
-    # 실기에서 관측한 +1.0cm 상향만 허용해 직접 파지 불안정 조건을 재현한다.
-    settings = replace(load_orchestrator_settings(), grasp_z_raise_steps_cm=(1.0,))
+    from unittest import mock
+    from dofbot_hybrid import config
+    from dofbot_hybrid.kinematics import clear_ik_memo
 
-    with pytest.raises(RepositionRequired) as proposal:
-        plan_pick(PAPER_2, (PAPER_2,), settings.park_pose_deg, settings, allow_reposition=True)
+    # 실기에서 관측한 +1.0cm 상향만 허용 + 옛 conservative 부하 한계(65.1) 및 mound 상한 미적용 조건에서 불안정 전이를 재현한다.
+    orig_limits = config.load_arm_limits()
+    legacy_limits = {
+        **orig_limits,
+        "profiles": {
+            **orig_limits["profiles"],
+            "conservative": {
+                **orig_limits["profiles"]["conservative"],
+                "max_shoulder_load": 70.0,
+                "ik_load_ratio": 0.93,
+            },
+        },
+    }
+    base_settings = load_orchestrator_settings()
+    paper_cfg = {k: v for k, v in base_settings.materials["paper"].items() if k != "mound_max_pad_z_cm"}
+    settings = replace(
+        base_settings,
+        grasp_z_raise_steps_cm=(1.0,),
+        materials={**base_settings.materials, "paper": paper_cfg},
+    )
+
+    clear_ik_memo()
+    try:
+        with mock.patch.object(config, "load_arm_limits", return_value=legacy_limits), \
+                mock.patch("dofbot_hybrid.ik_pair_solver.soft_ball_pad_cap_cm", return_value=None):
+            with pytest.raises(RepositionRequired) as proposal:
+                plan_pick(PAPER_2, (PAPER_2,), settings.park_pose_deg, settings, allow_reposition=True)
+    finally:
+        clear_ik_memo()
 
     assert proposal.value.spec.grasp_primitive == "reposition"
     reposition = plan_reposition(PAPER_2, (PAPER_2,), settings.park_pose_deg, settings)
@@ -123,10 +162,38 @@ def test_unstable_outer_paper_proposes_inward_pull() -> None:
 
 
 def test_unstable_outer_paper_does_not_force_direct_grip_when_pull_disabled() -> None:
-    settings = replace(load_orchestrator_settings(), grasp_z_raise_steps_cm=(1.0,))
+    from unittest import mock
+    from dofbot_hybrid import config
+    from dofbot_hybrid.kinematics import clear_ik_memo
 
-    with pytest.raises(PlanError) as rejected:
-        plan_pick(PAPER_2, (PAPER_2,), settings.park_pose_deg, settings, allow_reposition=False)
+    orig_limits = config.load_arm_limits()
+    legacy_limits = {
+        **orig_limits,
+        "profiles": {
+            **orig_limits["profiles"],
+            "conservative": {
+                **orig_limits["profiles"]["conservative"],
+                "max_shoulder_load": 70.0,
+                "ik_load_ratio": 0.93,
+            },
+        },
+    }
+    base_settings = load_orchestrator_settings()
+    paper_cfg = {k: v for k, v in base_settings.materials["paper"].items() if k != "mound_max_pad_z_cm"}
+    settings = replace(
+        base_settings,
+        grasp_z_raise_steps_cm=(1.0,),
+        materials={**base_settings.materials, "paper": paper_cfg},
+    )
+
+    clear_ik_memo()
+    try:
+        with mock.patch.object(config, "load_arm_limits", return_value=legacy_limits), \
+                mock.patch("dofbot_hybrid.ik_pair_solver.soft_ball_pad_cap_cm", return_value=None):
+            with pytest.raises(PlanError) as rejected:
+                plan_pick(PAPER_2, (PAPER_2,), settings.park_pose_deg, settings, allow_reposition=False)
+    finally:
+        clear_ik_memo()
 
     assert not isinstance(rejected.value, RepositionRequired)
 

@@ -90,6 +90,8 @@ from dofbot_hybrid.vision_bridge import DetectedObject, VLMResult, VisionBridge
 from dofbot_hybrid.vlm_ood_router import VisualInputs
 
 LIVE_RUN_STATE_PATH = PACKAGE_ROOT / "experiments" / "live_run_state.json"
+# 대시보드 렌더 전용 스냅샷(실기 판정 프레임·배치). 대시보드는 실기 중 이것만 그리고 카메라·모델을 따로 부르지 않는다.
+LIVE_VISION_SNAPSHOT_PATH = PACKAGE_ROOT / "experiments" / "live_vision_snapshot.pkl"
 ROUND_DECISIONS_PATH = PACKAGE_ROOT / "logs" / "round_decisions"
 
 # `--test2-policy` 값. assist(기본)=YOLO other·저신뢰만 VLM에 묻고 YOLO 고신뢰 라벨은 유지, force=예전 강제 재판정(모든 물체).
@@ -553,6 +555,36 @@ def _write_run_state(payload: Dict[str, Any]) -> None:
     tmp = LIVE_RUN_STATE_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(LIVE_RUN_STATE_PATH)
+
+
+def _write_vision_snapshot(frame_bgr: Any, batch: Any, objects: List[DetectedObject], backend: str) -> None:
+    """실기가 방금 판정한 프레임·배치를 대시보드 렌더용으로 원자적 저장한다(2026-12-12 사용자 지시: 대시보드는 렌더만).
+
+    크롭은 배치에서 빼고 CLIP 교정 등록용 JPEG(crops_jpeg)로만 남긴다. 실패는 경고만 남긴다(실기 진행 우선).
+    """
+    try:
+        import pickle
+
+        ok, jpg = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            return
+        data = {
+            "epoch": round(time.time(), 3),
+            "backend": backend,
+            "frame_jpeg": jpg.tobytes(),
+            "batch": replace(batch, objects=list(objects), crops_bgr={}),
+            # CLIP 교정 등록(scripts/clip_correct.py)용: 판정에 쓴 크롭 그대로(JPEG).
+            "crops_jpeg": {
+                int(tid): cv2.imencode(".jpg", c, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tobytes()
+                for tid, c in dict(getattr(batch, "crops_bgr", {}) or {}).items()
+                if c is not None and getattr(c, "size", 0)
+            },
+        }
+        tmp = LIVE_VISION_SNAPSHOT_PATH.with_suffix(".tmp")
+        tmp.write_bytes(pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL))
+        tmp.replace(LIVE_VISION_SNAPSHOT_PATH)
+    except Exception as exc:  # noqa: BROAD_EXCEPT_OK 대시보드 렌더용 기록 실패가 실기를 막지 않게 한다.
+        print(f"[경고] 대시보드 스냅샷 기록 실패: {exc}", flush=True)
 
 
 def _configure_logging() -> None:
@@ -1112,6 +1144,7 @@ class LiveVisionSession:
                 "grasp_center_shifts": shifts,
             }
         )
+        _write_vision_snapshot(frame, self.latest_batch or batch, objs_out, str(getattr(self.detector, "name", "")))
         return objs_out
 
     def crop_for(self, obj: DetectedObject) -> np.ndarray | None:
@@ -1265,6 +1298,9 @@ class LiveVisionSession:
         except Exception as exc:
             reason = f"verify_err:{exc}"
 
+        # 2026-12-12 Task1 6물체 실기: 과자 봉지가 실제로는 색종이에 놓였는데 실패로 기록됐고 사유가 로그에 없어 원인을 못 봤다.
+        logging.getLogger("dofbot_hybrid.run_real_round").info(
+            "도착 검증 %s#%s: %s (%s)", plan.target.material, plan.target.track_id, "성공" if verified else "실패", reason)
         # 치워져서 성공한 경우 색종이는 실제로 비어 있으므로 점유로 표시하지 않는다(같은 재질 두 번째 물체를 그대로 놓음).
         self.last_verify_cleared = bool(verified and reason.startswith(CLEARED_REASON_PREFIX))
         if verified and not self.last_verify_cleared:
@@ -1403,6 +1439,10 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
         raise SystemExit("오류: 실기 팔 구동을 위해서는 --approved 플래그가 필요합니다.")
 
     st = load_orchestrator_settings(profile=args.profile, n_objects=args.n_objects)
+    if args.proposal_backend == "yolo_clip" and bool(
+            (load_json_config("vision.json").get("yolo_clip_detector_judgment_final") or {}).get("enabled", False)):
+        # Test2: 재질은 검출기 안의 CLIP 판정이 최종. 선택 단계의 두 번째 CLIP 재판정(중복 호출·덮어쓰기)을 끈다.
+        st = replace(st, select_material_rejudge=False)
     decisions.round_meta["time_limit_s"] = st.time_limit_s
     print(json.dumps({"n_objects": args.n_objects, "time_limit_s": st.time_limit_s, "max_picks": args.max_picks},
                      ensure_ascii=False), flush=True)

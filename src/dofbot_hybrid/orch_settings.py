@@ -103,10 +103,16 @@ class OrchestratorSettings:
     task1_drop_above_cm: Optional[float] = None
     profile_fallbacks: Tuple[str, ...] = ()  # 기본 프로필 계획이 IK 해 없음 계열로 실패했을 때 순서대로 다시 계획할 프로필
     profile_fallback_on_reasons: Tuple[str, ...] = ()  # 폴백을 허용하는 실패 사유 문구(부분 일치)
+    # 거짓이면 선택 단계(stage_select)가 재질을 다시 묻지 않고 검출기 판정을 최종으로 쓴다(Test2 yolo_clip: 검출기 안에서 CLIP 판정 끝).
+    select_material_rejudge: bool = True
+    profile_fallback_any_reason: bool = False  # 참이면 사유와 상관없이 폴백(판 교착 시 라운드 실행기가 켠다)
+    profile_fallback_any_reason_after_resets: int = 0  # 제외 기억 초기화가 이 횟수 이상이면 사유 무관 폴백(0 = 안 함)
     profile_fallback_server_check_profile: Optional[str] = None  # 폴백 계획의 실행 구간을 다시 검사할 서버 등가 프로필(None = 안 함)
     lying_body_enclose_min_tilt: Mapping[str, Any] = field(default_factory=dict)
     drop_fail_fast: Mapping[str, Any] = field(default_factory=dict)  # 놓기 자리 막힘 조기 포기
     close_in_place: Mapping[str, Any] = field(default_factory=dict)  # 팔 고정·집게만 닫기(닫기 보상 생략) 대상 전략
+    neighbor_contact_ok: Mapping[str, Any] = field(default_factory=dict)  # 굴러가지 않는 이웃은 약간 닿아도 허용
+    sheet_block_chain: Mapping[str, Any] = field(default_factory=dict)  # 목적지 색종이 막힘 사슬·서로 막기 해소
     tall_neighbor_obstacle: Mapping[str, Any] = field(default_factory=dict)  # 세운 키 큰 이웃 외접 원기둥 장애물
     approach_via_lift: Mapping[str, Any] = field(default_factory=dict)  # 대기→위 대기가 이웃을 쓸면 들기 자세 경유
     tall_first: Mapping[str, Any] = field(default_factory=dict)  # 세운 키 큰 물체 먼저 집기
@@ -202,6 +208,8 @@ def load_orchestrator_settings(profile: str = "conservative", n_objects: Optiona
         lying_body_enclose_min_tilt=dict(orch.get("lying_body_enclose_min_tilt") or {}),
         drop_fail_fast=dict(orch.get("drop_fail_fast") or {}),
         close_in_place=dict(orch.get("close_in_place") or {}),
+        neighbor_contact_ok=dict(orch.get("neighbor_contact_ok") or {}),
+        sheet_block_chain=dict(orch.get("sheet_block_chain") or {}),
         tall_neighbor_obstacle=dict(orch.get("tall_neighbor_obstacle") or {}),
         approach_via_lift=dict(orch.get("approach_via_lift") or {}),
         tall_first=dict(orch.get("tall_first") or {}),
@@ -209,6 +217,7 @@ def load_orchestrator_settings(profile: str = "conservative", n_objects: Optiona
         lying_body_enclose_pad_raise_cm=tuple(float(v) for v in orch.get("lying_body_enclose_pad_raise_cm") or ()),
         profile_fallbacks=tuple(str(p) for p in orch.get("profile_fallbacks") or ()),
         profile_fallback_on_reasons=tuple(str(r) for r in orch.get("profile_fallback_on_reasons") or ()),
+        profile_fallback_any_reason_after_resets=int(orch.get("profile_fallback_any_reason_after_resets") or 0),
         profile_fallback_server_check_profile=(
             str(orch["profile_fallback_server_check_profile"])
             if orch.get("profile_fallback_server_check_profile")

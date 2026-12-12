@@ -137,7 +137,8 @@ def test_hybrid_and_yolo_clip_forward_joints_and_remap_occlusion_id(monkeypatch:
     monkeypatch.setattr(clip, "_extract_residual_objects", extraction)
     result = clip.detect(frame, arm_joints_deg=angles)
     assert result.arm_occluded_ids == {1}
-    assert result.objects == [replace(obj, track_id=1)]
+    # 2026-12-12 Test2 형상 매핑: 종이 상자(carton)는 보라팩 이름 규칙(paper_pack)을 받는다(vision.json test2_shape_to_task1_rules).
+    assert result.objects == [replace(obj, track_id=1, known_object="paper_pack")]
     assert extraction.call_args.kwargs["arm_joints_deg"] == angles
     assert [call.kwargs["arm_joints_deg"] for call in boundary.call_args_list] == [angles, angles]
     assert all(call.args[0] is frame for call in boundary.call_args_list)

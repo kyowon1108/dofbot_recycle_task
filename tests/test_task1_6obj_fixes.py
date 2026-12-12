@@ -150,22 +150,44 @@ class Task1SixObjFixesTests(unittest.TestCase):
         self.assertNotAlmostEqual(spec.recommended_j5_deg, 90.0, delta=3.0)
 
     def test_standing_paper_pack_strict_narrow_face_no_90deg_diagonal(self) -> None:
-        # 서 있는 보라 종이팩(3.5x5.0x12.0cm)은 대각선(6.1cm) 충돌 방지를 위해 90° 중립으로 빠지지 않고
-        # 3.5cm 짧은 변 정렬 J5(≈49.4°)와 standing_top_clear(pad_z>=10.5cm)로 계획되어야 한다.
-        far_pack = DetectedObject(
+        # 현행 paper_pack 정책(task1_side_wide_open: J6=5°, pad_z=7.0cm / task1_side_horizontal_max_eff_width_cm=5.95cm):
+        # 1) yaw=10.0°는 수평 유효 폭(5.91 <= 5.95cm) 안이라 넓은 열림 수평 옆잡기(open=5°, pad_z=7.0cm)를 쓴다.
+        far_pack_horiz = DetectedObject(
             1, "paper", 0.96, 12.0, 20.3, 3.5, 5.0, 12.0, "yolo_v10", "standing", 10.0, known_object="paper_pack"
         )
-        plan = plan_pick_with_fallback(
-            far_pack,
-            [far_pack],
+        plan_horiz = plan_pick_with_fallback(
+            far_pack_horiz,
+            [far_pack_horiz],
             self.settings.park_pose_deg,
             self.settings,
             allow_rim_pinch=True,
             allow_reposition=False,
         )
-        self.assertTrue(plan.drop.ok)
-        self.assertGreaterEqual(plan.grasp_pad_z_cm, 10.5)
-        self.assertNotAlmostEqual(float(plan.grasp.real_deg[4]), 90.0, delta=10.0)
+        self.assertTrue(plan_horiz.drop.ok)
+        self.assertEqual(plan_horiz.strategy_primitive, "side_enclose")
+        from dofbot_hybrid import pack_axis_grasp
+        if pack_axis_grasp.enabled_for(far_pack_horiz):
+            # 2026-12-12 축 관통 감싸기가 세운 팩 옆잡기를 대체했다(1물체 실기 040752, 사용자 관찰). 수평 넓은 열림 기대는 꺼졌을 때만.
+            self.assertTrue(str(plan_horiz.plan_note).startswith("세운 팩 축 관통"), plan_horiz.plan_note)
+            return
+        self.assertAlmostEqual(float(plan_horiz.open_deg), 5.0, places=1)
+        self.assertAlmostEqual(float(plan_horiz.grasp_pad_z_cm), 7.0, places=1)
+
+        # 2) 대각선 유효 폭이 5.95cm를 넘는 yaw=25.0°에서는 90° 중립으로 빠지지 않고 회전 J5 옆잡기를 선택한다.
+        far_pack_diag = DetectedObject(
+            1, "paper", 0.96, 12.0, 20.3, 3.5, 5.0, 12.0, "yolo_v10", "standing", 25.0, known_object="paper_pack"
+        )
+        plan_diag = plan_pick_with_fallback(
+            far_pack_diag,
+            [far_pack_diag],
+            self.settings.park_pose_deg,
+            self.settings,
+            allow_rim_pinch=True,
+            allow_reposition=False,
+        )
+        self.assertTrue(plan_diag.drop.ok)
+        self.assertEqual(plan_diag.strategy_primitive, "side_enclose")
+        self.assertNotAlmostEqual(float(plan_diag.grasp.real_deg[4]), 90.0, delta=10.0)
 
     def test_yoplait_cup_high_red_and_asym_045_stays_inverted(self) -> None:
         cup = DetectedObject(5, "plastic", 0.94, -18.5, 10.8, 5.6, 7.8, 6.2, "yolo_v10", "lying", -82.0)

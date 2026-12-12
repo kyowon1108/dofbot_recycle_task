@@ -197,6 +197,11 @@ class TestStageSelectEscalation(OrchestratorTestBase):
 
 class TestEdgePinch(OrchestratorTestBase):
     def setUp(self):
+        from _edge_pinch_on import edge_pinch_enabled
+
+        self._edge_ctx = edge_pinch_enabled()
+        self._edge_ctx.__enter__()  # 2026-12-12 실기 설정은 꺼짐 — 기능 시험에서만 켠다
+        self.addCleanup(self._edge_ctx.__exit__, None, None, None)
         super().setUp()
         self.gap = finger_gap_cm(self.settings.open_deg)
         self.pouch = replace(CHOCO, material="vinyl", posture="flat_pouch", height_cm=1.6)
@@ -306,7 +311,8 @@ class TestSameObjectRepositionCap(OrchestratorTestBase):
             return [replace(CHOCO, x_cm=x, y_cm=y)]
 
         arm = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
-        orch = OracleOrchestrator(arm, vision, settings=self.settings, allow_reposition=True)
+        # 고정 시계(clock=lambda: 0.0)로 180s 대기 없이 재배치 상한 도달 후 종료를 검증한다
+        orch = OracleOrchestrator(arm, vision, settings=self.settings, allow_reposition=True, clock=lambda: 0.0)
         orig = orch.execute
 
         def wrap(plan, st, **kw):

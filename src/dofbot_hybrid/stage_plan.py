@@ -11,16 +11,23 @@
 
 from __future__ import annotations
 
+import logging
+
+LOG = logging.getLogger(__name__)
+
 import dataclasses
 
 import math
+import re
 from dataclasses import replace
-from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .grasp_policies import LyingCupPlacePolicy, PaperPackPolicy, TargetApproachGuard, VinylGraspGuardPolicy
 from .grasp_strategy import GraspTargetSpec, is_named_task1_object, select_grasp_strategy, task1_grasp_candidates
 from .ik_pair_solver import (
     soft_ball_pad_cap_cm,
+    _close_in_place,
+    _in_place_contact_j6,
     _DIRECT_PRIMITIVES,
     _Chosen,
     _GraspSearch,
@@ -48,7 +55,7 @@ from .ik_pair_solver import (
     _top_clear_violation,
     _vinyl_closed_pair,
 )
-from .kinematics import IKSolution, solve_continuous_pitch, solve_continuous_pitch_candidates
+from .kinematics import IKSolution, solution_with_gripper, solve_continuous_pitch, solve_continuous_pitch_candidates
 from .live_detector import CupObservation
 from .non_prehensile import (
     _PushPoses,
@@ -78,7 +85,7 @@ from .plan_types import (
 )
 from .safety import Obstacle, check_segment
 from .grasp_policies import OverhaulConfig
-from .stage_select import object_obstacle, object_obstacles
+from .stage_select import _tall_neighbor_radius, object_obstacle, object_obstacles
 from .vision_bridge import DetectedObject
 
 __all__ = [
@@ -358,6 +365,39 @@ def _task1_taught_pairs(search: _GraspSearch) -> list[_IKPair]:
                     s.tx, s.ty, z, gripper_deg=s.open_deg, pad_offset_cm=s.open_pad_cap,
                     min_pad_low_cm=s.min_low_pad, **common,
                 )
+                if _close_in_place(s):
+                    # 2026-12-12 세운 팩 축 관통 1물체 실기(035417·035437): 열림·닫힘을 따로 풀자 닫는 동안 팔이 로봇 쪽으로
+                    # 1.7~1.9cm 물러나고 1.1~1.3cm 올라가(J2 +9°, J4 −9°) 1차 시도에서 팩 가장자리만 물고 놓쳤다.
+                    # 일반 경로와 같이 '손가락이 팩에 닿는 J6'에서 패드가 목표에 오도록 팔을 풀고, 그 팔 그대로 열고 닫는다.
+                    for _ko, opened0 in open_candidates:
+                        j6c = _in_place_contact_j6(s, opened0)
+                        contact = solve_continuous_pitch(
+                            s.tx, s.ty, z, profile=s.profile, j5_deg=j5, gripper_deg=j6c, pitch_candidates=[pitch],
+                            pad_offset_cm=s.open_pad_cap, min_pad_low_cm=s.min_low_pad, min_servo_j34_deg=s.min_j34,
+                            preferred_tilt_deg=pitch,
+                        )
+                        if contact is None:
+                            continue
+                        opened = solution_with_gripper(contact, s.open_deg, min_pad_low_cm=s.min_low_pad)
+                        closed = solution_with_gripper(contact, s.close_deg, min_pad_low_cm=s.min_low_pad)
+                        if opened is None or closed is None:
+                            continue
+                        rejection = _side_fk_width_violation(s, opened) or _top_clear_violation(s, opened, closed)
+                        if rejection is not None:
+                            s.last_err = rejection
+                            continue
+                        try:
+                            mid = _plan_close_path(
+                                opened.servo_deg, closed.servo_deg, s.others, s.profile, None,
+                                s.settings.j2_gravity_droop_deg,
+                                droop_j34_deg=_droop_j34_for_load(s.settings, opened.shoulder_load),
+                            )
+                        except PlanError as exc:
+                            s.last_err = str(exc)
+                            continue
+                        pairs.append(((dz, abs(pitch - pitches[0]), opened.shoulder_load), z, opened, mid, closed))
+                        break
+                    continue
                 closed_candidates = solve_continuous_pitch_candidates(
                     s.tx, s.ty, z, gripper_deg=s.close_deg, pad_offset_cm=s.close_pad_cap,
                     min_pad_low_cm=s.min_low_pad, **common,
@@ -404,7 +444,9 @@ def _plan_with_spec(
     is_lying_rim = spec.grasp_primitive == "rim_pinch" and getattr(spec, "cup_posture", "") == "lying"
     lying_cup_rim = is_lying_rim and not _taught_only
     is_lying_body = spec.grasp_primitive == "taper_body_enclose" and getattr(spec, "cup_posture", "") == "lying"
-    if spec.task1_pitch_hints_deg and not is_lying_rim and not is_lying_body and (
+    # 세운 팩 축 관통 감싸기(pack_axis_grasp)는 검출 치수로 기울기를 정하므로 이름 없는 세운 팩(Task2 carton)에도 허용한다.
+    is_pack_axis = str(spec.reason).startswith("세운 팩 축 관통") and PaperPackPolicy.is_standing_pack(target)
+    if spec.task1_pitch_hints_deg and not is_lying_rim and not is_lying_body and not is_pack_axis and (
         target.known_object not in ("paper_pack", "yakult") or not is_named_task1_object(target)
     ):
         raise PlanError("손교시 피치 후보는 Task1 보라 종이팩·세운 야쿠르트·누운 컵 림 전용")
@@ -518,7 +560,9 @@ def _plan_with_spec(
 
 
 def _fallback_allowed(exc: PlanError, settings: OrchestratorSettings) -> bool:
-    """프로필 폴백 조건: 실패 사유에 config의 IK 해 없음 계열 문구가 있음."""
+    """프로필 폴백 조건: 실패 사유에 config의 문구가 있거나, 판 교착으로 사유 무관 폴백이 켜졌음."""
+    if settings.profile_fallback_any_reason:
+        return True
     text = str(exc)
     return any(marker and marker in text for marker in settings.profile_fallback_on_reasons)
 
@@ -543,6 +587,137 @@ def plan_pick_with_fallback(
     task1_confirmed_posture: Optional[str] = None,
     **kwargs: Any,
 ) -> PickPlan:
+    """1판 진행의 계획 함수(`_plan_pick_core`) + 폭 초과 최후 넓은 열림 폴백.
+
+    과제상 집을 수 없는 물체는 없다(사용자, 2026-12-12). 일반 계획이 모두 실패했고 물체 짧은 변이 기본 열림 간격을 넘지만
+    넓은 열림(J6 `open_deg`, 사용자 확인 간격 `gap_cm`) 안이면, 집게를 그 각으로 열고 다시 계획한다. 집게 메시 모델은
+    J6 30° 미만 자료가 없어 간격을 5.86cm로 본다 → 계획에서는 물체 짧은 변을 모델 간격 − `plan_margin_cm`로 줄여 검사하고,
+    실제 여유는 확인 간격으로 확보한다(`grasp_tamp_overhaul.last_resort_wide_open`).
+    """
+    kw = dict(task1_mujoco=task1_mujoco, task1_confirmed_posture=task1_confirmed_posture, **kwargs)
+    try:
+        return _plan_with_neighbor_relax(target, scene, start_servo, settings, kw)
+    except PlanError as exc:
+        wide = _last_resort_wide_inputs(target, settings)
+        if wide is None:
+            raise
+        wide_target, wide_settings, note = wide
+        wide_scene = [wide_target if obj is target else obj for obj in scene]
+        try:
+            plan = _plan_pick_core(wide_target, wide_scene, start_servo, wide_settings, **kw)
+        except PlanError:
+            raise exc
+        why = f"{note} (일반 계획 실패: {exc})"
+        return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
+
+
+_NEIGHBOR_RE = re.compile(r"이웃 '([^']+)'")
+
+
+def _plan_with_neighbor_relax(
+    target: DetectedObject, scene: Sequence[DetectedObject], start_servo: Sequence[float],
+    settings: OrchestratorSettings, kw: Mapping[str, Any],
+) -> PickPlan:
+    """엄격하게 먼저 계획하고, '이웃 X 충돌'로 막히면 그 이웃 여유만 단계적으로 풀어 다시 계획한다.
+
+    2026-12-12 사용자 지시(포기는 없는 경우의 수: 막힌 원인의 여유만 느슨하게 하고 다시 본다).
+    단계·상한은 orchestrator.json neighbor_contact_ok.
+    """
+    cfg = dict(getattr(settings, "neighbor_contact_ok", {}) or {})
+    steps = [float(v) for v in cfg.get("relax_steps_cm", ())] if cfg.get("enabled", False) else []
+    by_name = {f"{o.material}#{o.track_id}": o for o in scene if o.track_id != target.track_id}
+    names = set(by_name)
+    rolling_cap = float(cfg.get("rolling_max_press_cm", 0.0))
+
+    def _cap(n: str) -> float:
+        o = by_name[n]
+        if _tall_neighbor_radius(o, settings) is not None:
+            return 0.0  # 세운 키 큰 이웃(tall_neighbor_obstacle)은 넘어지므로 완화하지 않는다
+        rolling = str(o.posture) == "lying" and str(o.material) in tuple(cfg.get("strict_materials_lying", ()))
+        return rolling_cap if rolling else float("inf")
+
+    relaxed: Dict[str, float] = {}
+    # 엄격·완화 단계에서는 색종이 옆 놓기(adjacent_collision_fallback, 시험상 실패)를 막아 놓기를 막은 이웃 이름이 실패
+    # 문구로 드러나게 한다. 완화까지 실패하면 마지막에 한 번만 옆 놓기를 허용한다(2026-12-12 오프라인 판 모의 055851:
+    # 과자 봉지가 초록 옆 누운 병 때문에 완화·사슬 없이 바로 옆 놓기로 빠짐).
+    no_fallback = bool(steps)
+    strict_cfg = {**cfg, "allow_collision_fallback": False} if no_fallback else cfg
+    cur = replace(settings, neighbor_contact_ok=strict_cfg) if no_fallback else settings
+    first_exc: Optional[PlanError] = None
+    while True:
+        try:
+            plan = _plan_pick_core(target, scene, start_servo, cur, **kw)
+        except PlanError as exc:
+            if first_exc is None:
+                first_exc = exc
+            hit = [n for n in _NEIGHBOR_RE.findall(str(exc)) if n in names]
+            grown = False
+            for n in dict.fromkeys(hit):
+                nxt = next((min(v, _cap(n)) for v in steps if min(v, _cap(n)) > relaxed.get(n, 0.0) + 1e-9), None)
+                if nxt is not None:
+                    relaxed[n] = nxt
+                    grown = True
+            if not grown:
+                if no_fallback and ("놓기" in str(exc) or "놓기" in str(first_exc)):
+                    no_fallback = False
+                    blockers = list(dict.fromkeys(n for n in _NEIGHBOR_RE.findall(f"{first_exc} {exc}") if n in names))
+                    cur = replace(settings, neighbor_contact_ok={**cfg, "relaxed_cm": dict(relaxed)})
+                    try:
+                        plan = _plan_pick_core(target, scene, start_servo, cur, **kw)
+                    except PlanError:
+                        plan = None
+                    if plan is not None:
+                        why = "색종이 안 놓기 막힘" + (
+                            "(" + ", ".join(f"막은 이웃 '{n}'" for n in blockers) + ")" if blockers else "")
+                        if relaxed:
+                            why += " · 이웃 여유 완화 " + ", ".join(f"{n} -{v:.1f}cm" for n, v in relaxed.items())
+                        return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
+                if relaxed:
+                    # 엄격 단계 사유(놓기 막힘·막은 이웃 이름)도 함께 올려 호출자의 학습 간선·대피 판단이 빠지지 않게 한다
+                    raise PlanError(f"{exc} (이웃 여유 완화 {relaxed}까지 시도; 엄격 계획 실패: {first_exc})") from exc
+                raise
+            cur = replace(settings, neighbor_contact_ok={**strict_cfg, "relaxed_cm": dict(relaxed)})
+            continue
+        if relaxed:
+            why = "이웃 여유 완화 " + ", ".join(f"{n} -{v:.1f}cm" for n, v in relaxed.items()) + f" (엄격 계획 실패: {first_exc})"
+            plan = replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
+        return plan
+
+
+def _last_resort_wide_inputs(
+    target: DetectedObject, settings: OrchestratorSettings,
+) -> Optional[Tuple[DetectedObject, OrchestratorSettings, str]]:
+    """최후 넓은 열림 재계획 입력(물체·설정·메모). 조건 밖이면 None."""
+    cfg = OverhaulConfig.section("last_resort_wide_open")
+    if settings is None or not cfg.get("enabled", False):
+        return None  # 설정 없이 부른 계획(시험 대역 등)은 넓은 열림 재계획을 하지 않는다
+    wide_deg, gap = float(cfg["open_deg"]), float(cfg["gap_cm"])
+    if abs(float(settings.open_deg) - wide_deg) < 1e-6:
+        return None  # 이미 넓은 열림으로 계획했다
+    narrow = min(float(target.width_cm), float(target.length_cm))
+    base_gap = finger_gap_cm(settings.open_deg)
+    if narrow <= base_gap - float(cfg.get("trigger_margin_cm", 0.5)) or narrow > gap - float(cfg.get("real_margin_cm", 0.3)):
+        return None
+    plan_w = round(min(narrow, finger_gap_cm(wide_deg) - float(cfg.get("plan_margin_cm", 0.4))), 2)
+    if float(target.width_cm) <= float(target.length_cm):
+        wide_target = replace(target, width_cm=plan_w)
+    else:
+        wide_target = replace(target, length_cm=plan_w)
+    note = (f"최후 넓은 열림: 짧은 변 {narrow:.2f}cm > 기본 간격 {base_gap:.2f}cm → J6 {wide_deg:.0f}°(확인 간격 {gap:.1f}cm), "
+            f"계획 폭 {plan_w:.2f}cm")
+    return wide_target, replace(settings, open_deg=wide_deg), note
+
+
+def _plan_pick_core(
+    target: DetectedObject,
+    scene: Sequence[DetectedObject],
+    start_servo: Sequence[float],
+    settings: OrchestratorSettings,
+    *,
+    task1_mujoco: Optional[bool] = None,
+    task1_confirmed_posture: Optional[str] = None,
+    **kwargs: Any,
+) -> PickPlan:
     """1판 진행의 계획 함수. Task1 이름 후보 뒤 종류(`kind`)와 자세 파지표로 계획하고,
     표의 후보가 모두 실패하면 같은 물체를 종류 없이(기존 재질·이름 규칙) 한 번 더 계획한다.
 
@@ -552,6 +727,23 @@ def plan_pick_with_fallback(
     from .task1_mujoco_policy import is_standing_yakult, plan_standing_yakult
     if is_standing_yakult(target, task1_confirmed_posture):
         return plan_standing_yakult(target, scene, start_servo, settings)
+    from . import pack_axis_grasp
+    axis_failure: PlanError | None = None
+    if pack_axis_grasp.enabled_for(target) and kwargs.get("strategy_override") is None:
+        # 2026-12-12 사용자 지시: 세운 팩은 집게 축이 팩 중심축을 지나게, 가까우면 수직·멀면 비스듬히 감싼다(모서리 대각선 잡기 대신).
+        # 이름 있는 팩은 종류를 비워 이름 규칙 경로로, 이름 없는 세운 팩(Task2 carton)은 종류를 남겨 강체 팩으로 다룬다.
+        named = replace(target, kind="") if target.known_object else target
+        others = tuple(ob for o in scene if o.track_id != target.track_id for ob in object_obstacles(o, settings))
+        for profile in dict.fromkeys((settings.profile, *settings.profile_fallbacks)):
+            try:
+                plan, _why = pack_axis_grasp.plan_standing_pack_axis(
+                    named, others, object_obstacle(named, settings), start_servo,
+                    replace(settings, profile=profile), _plan_with_spec)
+                _server_equivalent_check(plan, start_servo, settings.profile_fallback_server_check_profile or settings.profile)
+                return plan
+            except PlanError as exc:
+                axis_failure = exc
+                LOG.info("축 관통 감싸기 실패(%s, %s#%s): %s", profile, target.material, target.track_id, str(exc)[:300])
     if task1_mujoco is None:
         # 명시 인자가 없으면 configs/task1_mujoco_proposed.json의 enabled로 켠다(2026-12-11 사용자 반영 지시).
         from .task1_mujoco_policy import policy_enabled

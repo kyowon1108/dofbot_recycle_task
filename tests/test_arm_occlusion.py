@@ -28,7 +28,8 @@ def _arm(projector: VirtualNadirProjector, *, x: float | None = None, y: float =
     core = np.zeros((NADIR_H, NADIR_W), np.uint8)
     if x is not None:
         uv = projector.robot_xy_to_nadir_px(np.array([[x, y]]), z_cm=3.5)[0]
-        cv2.circle(core, tuple(np.rint(uv).astype(int)), 18, 1, -1)
+        # configs/arm_occlusion.json hidden_overlap_ratio(0.15)를 넘겨 실제 가림 동결을 재현한다(이웃 x=13cm와는 미겹침).
+        cv2.circle(core, tuple(np.rint(uv).astype(int)), 30, 1, -1)
     return ArmSilhouette(core > 0, core > 0)
 
 

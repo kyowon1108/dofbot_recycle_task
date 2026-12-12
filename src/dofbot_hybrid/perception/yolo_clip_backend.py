@@ -37,6 +37,7 @@ from ..live_detector import (
 from ..oblique_observer import FitContext, ShapeVisibility, detected_height_posture, fit_mask_geometry
 from ..oblique_shape import ObliqueShapeFitter, ShapeFit, load_oblique_view_config, oblique_mode_active
 from ..vision_bridge import DetectedObject
+from .task1_gate import kind_after_reroute
 from .arm_masker import ArmMaskConfig, RobotArmMasker
 from .base import SceneDetector
 from .detectors import HybridDetectionBatch, YoloSceneDetector, _BATCH_ITEM_FIELDS, _KNOWN_MATERIALS, _pair_overlap_ratio
@@ -169,11 +170,24 @@ class YoloClipSceneDetector(SceneDetector):
         latent_escalation: Optional[Mapping[str, Any]] = None,
         fallback_proposer: Optional[Any] = None,
         material_judge: Optional[Any] = None,
+        task1_gate: Optional[Any] = None,
+        single_judge: bool = False,
+        correction_memory: Optional[Any] = None,
+        carton_min_height_cm: float = 3.0,
     ) -> None:
-        """`material_judge`: `classify_with_score(crop_bgr) -> (VLMResult, score|None)`를 가진 CLIP 판정기
+        """`task1_gate`: `Task1ExemplarGate`. 주어지면 YOLO 1차 물체마다 Task1 물체인지 먼저 가른다(통과 → YOLO·Task1 규칙
+        그대로, 불통과 → 종류·Task1 이름을 떼고 CLIP 재질 판정).
+
+        `material_judge`: `classify_with_score(crop_bgr) -> (VLMResult, score|None)`를 가진 CLIP 판정기
         (`SigLIP2MaterialJudge`). `config.material_judge.enabled`이고 판정기가 주어질 때만 재질 판정 단계를 돈다."""
         self.yolo = yolo
+        # Test2 단일 판정(configs/vision.json test2_single_judge): 재질은 CLIP(+교정 기억) 하나만 정하고 YOLO 종류는 재질이 맞을 때만 쓴다.
+        self.single_judge = bool(single_judge)
+        self.correction_memory = correction_memory
+        self.carton_min_height_cm = float(carton_min_height_cm)
         self.material_judge = material_judge
+        self.task1_gate = task1_gate
+        self._gate_passed_ids: Set[int] = set()
         self.config = config if config is not None else load_yolo_clip_config()
         self.projector = projector or VirtualNadirProjector()
         self._yoloe_injected = yoloe_proposer is not None
@@ -587,6 +601,54 @@ class YoloClipSceneDetector(SceneDetector):
             notes.append(f"latent 이견 강등 #{tid} {obj.material} {conf:.2f}→{demoted_conf:.2f}: {why} → VLM 재검증 대상")
         return out, notes
 
+    def _apply_task1_gate(
+        self,
+        yolo_batch: DetectionBatch,
+        kept_yolo: Sequence[DetectedObject],
+    ) -> Tuple[List[DetectedObject], Set[int], List[str], Dict[int, Tuple[str, str]]]:
+        """물체별 Task1 관문. 불통과 물체는 종류·Task1 이름을 떼서 CLIP 재질 판정 대상으로 만든다.
+        원래 (종류, 재질)을 돌려줘 판정 뒤 `kind_after_reroute`로 종류를 다시 붙이게 한다."""
+        out: List[DetectedObject] = []
+        orig: Dict[int, Tuple[str, str]] = {}
+        passed: Set[int] = set()
+        notes: List[str] = []
+        try:
+            verdicts = self.task1_gate.check_many(
+                list(kept_yolo), [yolo_batch.crops_bgr.get(int(o.track_id)) for o in kept_yolo])
+        except Exception as exc:  # 관문 오류로 판을 멈추지 않는다(기존 Task2 동작 유지).
+            LOGGER.warning("Task1 관문 실패: %s", exc)
+            verdicts = [None] * len(kept_yolo)
+        for obj, v in zip(kept_yolo, verdicts):
+            tid = int(obj.track_id)
+            if v is None:
+                notes.append(f"Task1 관문 #{tid} {obj.material}: 판정 불가 → 기존 경로")
+                out.append(obj)
+                continue
+            if v.is_task1:
+                passed.add(tid)
+                notes.append(f"Task1 관문 통과 #{tid} {obj.material}/{obj.known_object or obj.kind or obj.posture}: "
+                             f"유사도 {v.sim:.3f}≥{self.task1_gate.threshold:.2f} ({v.best_label})")
+                out.append(obj)
+                continue
+            notes.append(f"Task1 관문 불통과 #{tid} {obj.material}/{obj.known_object or obj.kind or obj.posture}: "
+                         f"{v.compared} 사진첩 유사도 {v.sim:.3f}<{self.task1_gate.threshold:.2f} → Task2(종류·이름 해제, CLIP 재질)")
+            yolo_batch.raw_material_evidence.setdefault(tid, (str(obj.material), float(obj.confidence)))
+            orig[tid] = (str(obj.kind), str(obj.material))
+            out.append(replace(obj, kind="", known_object=""))
+        return out, passed, notes, orig
+
+    def _correction_lookup(self, crop: Any) -> Optional[Any]:
+        """CLIP 교정 기억에서 닮은 예시를 찾는다. 기억이 없거나 오류면 None(CLIP 판정으로 진행)."""
+        mem = self.correction_memory
+        if mem is None or self.material_judge is None:
+            return None
+        try:
+            emb = self.material_judge.embed_crop(crop)
+            return mem.lookup(emb)
+        except Exception as exc:  # 교정 기억 오류로 판정을 멈추지 않는다.
+            LOGGER.warning("CLIP 교정 기억 조회 실패: %s", exc)
+            return None
+
     def _judge_materials(
         self,
         objects: Sequence[DetectedObject],
@@ -611,6 +673,11 @@ class YoloClipSceneDetector(SceneDetector):
         from ..stage_select import _relabeled  # 지연 import(순환 방지): 선정 단계와 같은 재라벨 규칙을 그대로 쓴다.
 
         model_key = str(getattr(getattr(judge, "config", None), "model_key", "clip"))
+        if self.single_judge and self.correction_memory is not None:
+            try:
+                self.correction_memory.refresh()
+            except Exception as exc:  # 교정 폴더 오류로 판정을 멈추지 않는다.
+                LOGGER.warning("CLIP 교정 기억 갱신 실패: %s", exc)
         keep_buckets = set(cfg.other_keep_buckets)
         out: List[DetectedObject] = []
         notes: List[str] = []
@@ -621,11 +688,15 @@ class YoloClipSceneDetector(SceneDetector):
             tag = f"#{tid} {obj.material}"
             crop = fields["crops_bgr"].get(tid)
             is_residual = tid in residual_ids
-            if obj.kind:
+            if tid in self._gate_passed_ids:
+                notes.append(f"CLIP 재질 판정 생략 {tag}: Task1 관문 통과(YOLO 재질 유지)")
+                out.append(obj)
+                continue
+            if obj.kind and not self.single_judge:
                 notes.append(f"CLIP 재질 판정 생략 {tag}: 검증된 YOLO 종류({obj.kind})")
                 out.append(obj)
                 continue
-            if getattr(obj, "known_object", ""):
+            if getattr(obj, "known_object", "") and not self.single_judge:
                 notes.append(f"CLIP 재질 판정 생략 {tag}: Task1 규격 물체({obj.known_object})")
                 out.append(obj)
                 continue
@@ -643,6 +714,37 @@ class YoloClipSceneDetector(SceneDetector):
             if self._deadline_monotonic is not None and time.monotonic() >= self._deadline_monotonic:
                 notes.append(f"CLIP 재질 판정 생략 {tag}: 마감 초과")
                 out.append(obj)
+                continue
+            memo = self._correction_lookup(crop) if self.single_judge else None
+            if memo is not None and memo.label not in _KNOWN_MATERIALS:
+                # not_object 교정: 물체가 아니라고 등록된 것과 닮았다 → 대상에서 뺀다.
+                judged.add(tid)
+                notes.append(f"교정 기억 #{tid}: 물체 아님(유사도 {memo.cos:.3f}, 예시 {memo.example}) → 제외")
+                continue
+            if memo is not None:
+                judged.add(tid)
+                fields["raw_material_evidence"].setdefault(tid, (str(obj.material), float(obj.confidence)))
+                conf = round(max(float(obj.confidence), cfg.accept_confidence_min), 4)
+                if memo.label == obj.material:
+                    out.append(replace(obj, confidence=conf, source="local_vlm"))
+                    notes.append(f"교정 기억 #{tid}: {memo.label} 유지(유사도 {memo.cos:.3f}, 예시 {memo.example})")
+                    continue
+                footprint = fields["footprints_cm"].get(tid)
+                relabel_notes: List[str] = []
+                new_obj = _relabeled(obj, memo.label, conf, "local_vlm", lambda _o, fp=footprint: fp, relabel_notes)
+                if memo.label == "plastic":
+                    cup_new = analyze_cup_observation(new_obj, footprint, crop_bgr=crop)
+                    if cup_new is not None:
+                        fields["cup_observations"][tid] = cup_new
+                else:
+                    fields["cup_observations"].pop(tid, None)
+                out.append(new_obj)
+                n_changed += 1
+                notes.append(
+                    f"교정 기억 #{tid}: {obj.material}→{memo.label} (유사도 {memo.cos:.3f}, 다음 라벨 {memo.runner_up_cos:.3f}, "
+                    f"예시 {memo.example}, 자세 {obj.posture}→{new_obj.posture})"
+                )
+                notes.extend(relabel_notes)
                 continue
             try:
                 res, score = judge.classify_with_score(crop)
@@ -738,7 +840,17 @@ class YoloClipSceneDetector(SceneDetector):
             for obj in yolo_batch.objects
             if obj.material in _KNOWN_MATERIALS and float(obj.confidence) >= self.config.primary_conf_min
         ]
-        escalated, esc_notes = self._escalate_latent_disputes(yolo_batch, kept_yolo)
+        gate_notes: List[str] = []
+        gate_passed_old: Set[int] = set()
+        gate_orig_old: Dict[int, Tuple[str, str]] = {}
+        if self.task1_gate is not None:
+            kept_yolo, gate_passed_old, gate_notes, gate_orig_old = self._apply_task1_gate(yolo_batch, kept_yolo)
+        passed_objs = [o for o in kept_yolo if int(o.track_id) in gate_passed_old]
+        others = [o for o in kept_yolo if int(o.track_id) not in gate_passed_old]
+        esc_others, esc_notes = self._escalate_latent_disputes(yolo_batch, others)
+        esc_by_id = {int(o.track_id): o for o in list(passed_objs) + list(esc_others)}
+        escalated = [esc_by_id[int(o.track_id)] for o in kept_yolo]
+        esc_notes = gate_notes + esc_notes
 
         residual_objs, res_fields, res_lat_notes, res_sheet_notes = self._extract_residual_objects(
             frame_bgr,
@@ -759,8 +871,14 @@ class YoloClipSceneDetector(SceneDetector):
         arm_occluded_ids: set[int] = set()
         oblique_fits: dict[int, ShapeFit] = {}
         residual_inputs: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._gate_passed_ids = set()
+        gate_stripped_new: Dict[int, Tuple[str, str]] = {}
         for obj in escalated:
             old_id = int(obj.track_id)
+            if old_id in gate_passed_old:
+                self._gate_passed_ids.add(next_id)
+            elif old_id in gate_orig_old:
+                gate_stripped_new[next_id] = gate_orig_old[old_id]
             merged_objects.append(replace(obj, track_id=next_id))
             if old_id in yolo_batch.arm_occluded_ids:
                 arm_occluded_ids.add(next_id)
@@ -784,7 +902,47 @@ class YoloClipSceneDetector(SceneDetector):
             next_id += 1
 
         residual_ids = frozenset(range(len(escalated) + 1, next_id))
+        pre_judge = {int(o.track_id): (str(o.kind), str(o.material)) for o in merged_objects}
         merged_objects, judge_notes, judged_ids = self._judge_materials(merged_objects, merged_fields, residual_ids)
+        if self.single_judge:
+            # 재질은 CLIP이 최종. YOLO 종류(자세 포함)는 재질이 같을 때만 쓰고, 다르면 종류를 재질·형상으로 다시 정한다.
+            for obj in merged_objects:
+                o_kind, o_mat = pre_judge.get(int(obj.track_id), ("", str(obj.material)))
+                if o_kind and o_mat != str(obj.material):
+                    gate_stripped_new[int(obj.track_id)] = (o_kind, o_mat)
+        for i, obj in enumerate(merged_objects):
+            # 관문 불통과 물체의 '납작 봉지' 자세는 YOLO 종류(snack_bag)·초코파이 규칙에서 왔다. CLIP이 비닐이 아니라고 하면
+            # 봉지 파지를 쓰지 않게 누운 물체로 돌린다(2026-12-12 Picnic 종이 음료팩: 비닐 납작봉지 → 종이 납작봉지로 남음).
+            if int(obj.track_id) not in gate_stripped_new:
+                continue
+            if obj.posture == "flat_pouch" and obj.material in ("paper", "plastic"):
+                obj = replace(obj, posture="lying")
+                judge_notes.append(f"Task1 관문 불통과 #{obj.track_id} {obj.material}: 납작 봉지 → 누움(봉지 아님)")
+            o_kind, o_mat = gate_stripped_new[int(obj.track_id)]
+            carton_h = self.task1_gate.carton_min_height_cm if self.task1_gate is not None else self.carton_min_height_cm
+            new_kind = kind_after_reroute(o_kind, o_mat, str(obj.material), str(obj.posture), float(obj.height_cm),
+                                          carton_min_height_cm=carton_h)
+            if new_kind:
+                why = "CLIP 재질과 YOLO 종류 불일치" if self.single_judge else "Task1 관문 불통과"
+                judge_notes.append(f"{why} #{obj.track_id}: 종류 {o_kind or '-'}({o_mat})→{new_kind}({obj.material})")
+            merged_objects[i] = replace(obj, kind=new_kind)
+        box_cfg = dict(load_json_config("vision.json").get("test2_paper_box_from_mound") or {})
+        if box_cfg.get("enabled", False):
+            # 2026-12-12 Task2 실기: 다른 조 빨간 종이팩(누움)이 YOLO 과자봉지 → CLIP 종이로 바뀌며 자세가 '둔덕'(종이공)이 됐다.
+            # 둔덕인데 상자 높이이고 발자국이 길쭉하면 누운 팩으로 보고 치수 자유 직육면체 재맞춤에 넣는다.
+            min_h, ratio = float(box_cfg["min_height_cm"]), float(box_cfg["min_aspect"])
+            for i, obj in enumerate(merged_objects):
+                # 재질이 바뀌어 종류를 다시 정한 물체(종이공으로 재배정)도 길쭉한 상자 높이면 누운 팩으로 본다.
+                rerouted_ball = obj.kind == "paper_ball" and int(obj.track_id) in gate_stripped_new
+                if (obj.material != "paper" or (obj.kind and not rerouted_ball) or obj.posture != "mound"
+                        or float(obj.height_cm) < min_h):
+                    continue
+                w, l = sorted((float(obj.width_cm), float(obj.length_cm)))
+                if w <= 0.0 or l / w < ratio:
+                    continue
+                merged_objects[i] = replace(obj, kind="carton", posture="lying")
+                gate_stripped_new.setdefault(int(obj.track_id), ("", str(obj.material)))
+                judge_notes.append(f"#{obj.track_id} 종이 둔덕 → 누운 팩(높이 {obj.height_cm:.1f}cm, 발자국 {w:.1f}x{l:.1f}cm)")
         if residual_inputs:
             cfg = load_oblique_view_config()
             fitter = ObliqueShapeFitter(self.projector.c_rob, cfg)
@@ -841,7 +999,7 @@ class YoloClipSceneDetector(SceneDetector):
         for obj in merged_objects:
             overlaps.setdefault(int(obj.track_id), [])
 
-        return HybridDetectionBatch(
+        out_batch = HybridDetectionBatch(
             objects=merged_objects,
             boxes_px=merged_fields["boxes_px"],
             crops_bgr=merged_fields["crops_bgr"],
@@ -868,3 +1026,64 @@ class YoloClipSceneDetector(SceneDetector):
             latent_demoted_ids=demoted_ids,
             oblique_fits=oblique_fits,
         )
+        free_cfg = getattr(self.yolo, "free_box_cfg", None)
+        refit_ids = set(gate_stripped_new)
+        if free_cfg and free_cfg.get("test2_all_cartons", False):
+            # 2026-12-12 Task2 실기: 다른 조 세운 분홍 팩이 이름 없이도 우리 팩 규격(3.5x5.0x12cm)으로 나왔다(YOLO carton 기본 치수).
+            # Test2의 종이 상자는 전부 실측 맞춤 치수를 쓴다.
+            refit_ids |= {int(o.track_id) for o in out_batch.objects
+                          if o.material == "paper" and o.kind == "carton" and not getattr(o, "known_object", "")}
+        if free_cfg and free_cfg.get("enabled", False) and refit_ids:
+            # 관문 불통과로 상자가 된 물체는 Task1 규격 치수가 남아 있다 → 보정 투영 직육면체로 치수를 다시 맞춘다.
+            from .free_box_fit import refit_boxes
+
+            refit_boxes(out_batch, self.yolo.pixel_to_robot_plane, self.yolo.robot_to_pixel_3d, free_cfg,
+                        track_ids=sorted(refit_ids))
+        if self.single_judge:
+            out_batch.latent_notes.extend(assign_soft_vinyl_kind(out_batch.objects))
+        out_batch.latent_notes.extend(apply_test2_task1_name_rules(
+            out_batch.objects, dict(load_json_config("vision.json").get("test2_shape_to_task1_rules") or {})))
+        return out_batch
+
+
+def assign_soft_vinyl_kind(objects: List[Any]) -> List[str]:
+    """종류 없는 비닐(YOLOE 잔여·재질이 바뀐 물체)을 Task1 묶은 비닐(vinyl_bundle/mound, 중앙 감싸기) 규칙으로 보낸다(제자리 수정).
+
+    2026-12-12 Task2 실기(사실): 묶은 흰 비닐이 종류 없이 '납작(flat)' 비닐로 남아 초코파이 이름 규칙을 받았고, 사용자가
+    "초코파이 아니고 그냥 비닐", "task1과 형상이 거의 같은데 왜 중앙을 안 잡나"라고 지적했다. 납작 봉지(snack_bag)는 YOLO가
+    봉지로 본 것만 남기고, 나머지 무른 비닐은 Task1 묶은 비닐 행(grasp_table vinyl_bundle/mound → center_enclose)을 쓴다.
+    """
+    notes: List[str] = []
+    for i, obj in enumerate(objects):
+        if obj.material != "vinyl" or obj.kind or getattr(obj, "known_object", ""):
+            continue
+        objects[i] = replace(obj, kind="vinyl_bundle", posture="mound")
+        notes.append(f"#{obj.track_id} 종류 없는 비닐({obj.posture}) → 묶은 비닐 규칙(vinyl_bundle/mound, 중앙 감싸기)")
+    return notes
+
+
+def apply_test2_task1_name_rules(objects: List[Any], cfg: Dict[str, Any]) -> List[str]:
+    """Test2 새 물체 중 형상이 Task1 물체와 같은 것에 Task1 이름 규칙(known_object)을 붙인다(제자리 수정, 메모 반환).
+
+    2026-12-12 사용자 지시: 'task2에서 새로운 물체가 나와도 형상이 task1과 비슷한 물체들을 최대한 맵핑해서 룰을 적용'.
+    치수는 카메라 맞춤 추정값을 그대로 둔다(규격 덮어쓰기 없음). 규칙은 `vision.json test2_shape_to_task1_rules.rules`
+    (재질 필수, 종류·자세는 지정 시만 검사). 이미 이름이 있는 물체는 건드리지 않는다.
+    """
+    notes: List[str] = []
+    if not cfg.get("enabled", False):
+        return notes
+    for i, o in enumerate(objects):
+        if getattr(o, "known_object", ""):
+            continue
+        for rule in cfg.get("rules") or ():
+            if o.material != rule.get("material"):
+                continue
+            if rule.get("kinds") and o.kind not in rule["kinds"]:
+                continue
+            if rule.get("postures") and o.posture not in rule["postures"]:
+                continue
+            objects[i] = replace(o, known_object=str(rule["task1_name"]))
+            notes.append(f"#{o.track_id} {o.material}/{o.kind or '-'}/{o.posture} → Task1 '{rule['task1_name']}' 잡기 규칙 "
+                         f"(추정 치수 {o.width_cm:.1f}x{o.length_cm:.1f}x{o.height_cm:.1f}cm)")
+            break
+    return notes

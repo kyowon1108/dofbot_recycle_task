@@ -18,7 +18,7 @@ _TESTS = Path(__file__).resolve().parent
 if str(_TESTS) not in sys.path:  # pytest --import-mode=importlib처럼 tests 폴더를 경로에 넣지 않는 실행기 대비
     sys.path.insert(0, str(_TESTS))
 
-from _orch_helpers import FAST_SCALE, FLOOR_400, OrchestratorTestBase, SCENE, TIME_SCALE  # noqa: E402  (src 경로도 여기서 추가)
+from _orch_helpers import FAST_SCALE, FLOOR_400, OrchestratorTestBase, SCENE, TIME_SCALE, patch_round_loop  # noqa: E402  (src 경로도 여기서 추가)
 
 from dofbot_hybrid.hw_client import HardwareClient  # noqa: E402
 from dofbot_hybrid.kinematics import servo_to_real, solve_continuous_pitch  # noqa: E402
@@ -50,7 +50,8 @@ class TestStepwiseVerification(OrchestratorTestBase):
             test_lift_check_fn=abort_lift,
             success_fn=lambda p: success_fn_calls.append(p) or True,
         )
-        res = orch.run_round(max_picks=1)
+        with patch_round_loop(False):
+            res = orch.run_round(max_picks=1)
         # 판 종료는 성공 수 기준(2026-12-08): 실패한 1회는 목표에 안 세므로 같은 물체를 1회 더 시도(총 시도 상한 1×MAX_OBJECT_ATTEMPTS)
         self.assertEqual(len(res.picks), MAX_OBJECT_ATTEMPTS)
         p = res.picks[0]
@@ -70,9 +71,13 @@ class TestStepwiseVerification(OrchestratorTestBase):
         # 손 교시 파지 자세([112.3, 57.4, ...])에서는 팔에 의해 자기가림
         hand_pose = (112.3, 57.4, 16.2, 64.5, 86.0, 65.0)
         self.assertFalse(is_spot_visible(hand_pose, cup_xy))
-        # 색종이 위(carry)로 이동하면 다시 비차폐 가시
+        # 색종이 위(carry)로 이동하면 다시 비차폐 가시(실제 placement.py와 동일한 J3/J4 비음수 여유 적용)
+        from dofbot_hybrid.placement import PLACEMENT_CONSERVATIVE_MIN_J34_DEG
+
         px, py = self.settings.sheet_centers_cm["plastic"]
-        carry_sol = solve_continuous_pitch(px, py, 14.0, profile="conservative", gripper_deg=65.0)
+        carry_sol = solve_continuous_pitch(
+            px, py, 14.0, profile="conservative", gripper_deg=65.0, min_servo_j34_deg=PLACEMENT_CONSERVATIVE_MIN_J34_DEG
+        )
         self.assertIsNotNone(carry_sol)
         self.assertTrue(is_spot_visible(carry_sol.servo_deg, cup_xy))
 
@@ -91,7 +96,8 @@ class TestStepwiseVerification(OrchestratorTestBase):
             carry_check_fn=lambda _p, _q, _j6: (False, "empty_close"),
             success_fn=lambda p: success_calls.append(p) or True,
         )
-        res = orch.run_round(max_picks=1)
+        with patch_round_loop(False):
+            res = orch.run_round(max_picks=1)
         self.assertEqual(len(res.picks), MAX_OBJECT_ATTEMPTS)  # 실패는 성공 목표에 안 셈 → 총 시도 상한까지 재시도
         p = res.picks[0]
         self.assertTrue(p.motion_ok, p.reason)
@@ -140,7 +146,8 @@ class TestStepwiseVerification(OrchestratorTestBase):
             settings=self.settings,
             sleep=lambda _: None,
         )
-        res = orch.run_round(max_picks=1)
+        with patch_round_loop(False):
+            res = orch.run_round(max_picks=1)
         self.assertEqual(len(res.picks), MAX_OBJECT_ATTEMPTS)  # 실패는 성공 목표에 안 셈 → 총 시도 상한까지 재시도
         self.assertEqual(res.picks[0].failure_mode, "empty_close")
         self.assertFalse(res.picks[0].success)
@@ -153,7 +160,8 @@ class TestStepwiseVerification(OrchestratorTestBase):
             settings=self.settings,
             carry_check_fn=lambda _p, _q, _j6: (False, "empty_close"),
         )
-        res2 = orch2.run_round(max_picks=1)
+        with patch_round_loop(False):
+            res2 = orch2.run_round(max_picks=1)
         self.assertEqual(res2.picks[0].failure_mode, "empty_close")
         self.assertNotIn("놓는 높이 하강", [lbl for lbl, _, _ in res2.picks[0].commands])
 
@@ -170,7 +178,8 @@ class TestStepwiseVerification(OrchestratorTestBase):
             shifting_id_vision,
             settings=self.settings,
         )
-        res3 = orch3.run_round(max_picks=2)
+        with patch_round_loop(False):
+            res3 = orch3.run_round(max_picks=2)
         self.assertEqual(res3.stop_reason, "계획 가능한 대상 없음")
 
     def test_execute_fast_hw_preserves_distinct_lift_carry_drop_phases_and_tols(self) -> None:

@@ -108,6 +108,14 @@ class _KindposeGeometryPolicy:
     min_cuboid_iou_margin: float
     carton_standing_min_ratio: float
     carton_lying_max_ratio: float
+    yolo_final_kinds: tuple = ()
+
+    @classmethod
+    def from_config(cls, cfg: Mapping[str, Any]) -> "_KindposeGeometryPolicy":
+        """설정에서 근거 메모(_로 시작)를 빼고 만든다."""
+        kw = {k: v for k, v in dict(cfg).items() if not str(k).startswith("_") and k != "enabled"}
+        kw["yolo_final_kinds"] = tuple(kw.get("yolo_final_kinds", ()) or ())
+        return cls(**kw)
 
     def agrees(
         self, *, geometry_posture: str, iou: float, hidden: float, pose_margin: float,
@@ -124,6 +132,8 @@ class _KindposeGeometryPolicy:
 
     def from_oblique_fit(self, entry: ObjectClass, fit: ShapeFit) -> str | None:
         """클래스 방향과 독립적으로 선택된 3D 원형이 반대 자세를 확증하는지 본다."""
+        if entry.kind in tuple(self.yolo_final_kinds or ()):
+            return None  # 이 종류는 기하로 자세를 가를 수 없다(vision.json kindpose_geometry.yolo_final_kinds)
         geometry_posture = fit.posture
         carton = entry.kind == "carton"
         if carton and fit.family == "box":
@@ -141,7 +151,12 @@ class _KindposeGeometryPolicy:
                 if opposite is None:
                     return None
             else:
-                opposite = fit.scores.get("cyl_lying" if fit.family == "cyl_up" else "cyl_up", 0.0)
+                # 반대 자세 원형을 아예 맞춰 보지 않은 결과(예: 누운 원통 재맞춤)는 차이를 잴 수 없으므로 YOLO를 유지한다.
+                # 2026-12-12 실기: 반대 점수가 없어 0으로 보고 IoU 차 0.82로 YOLO '뒤집힘'을 '누움'으로 덮어썼다.
+                key = "cyl_lying" if fit.family == "cyl_up" else "cyl_up"
+                if key not in fit.scores:
+                    return None
+                opposite = fit.scores[key]
         else:
             return None
         if geometry_posture != entry.posture and self.agrees(
@@ -1636,7 +1651,11 @@ class LiveRibbonDetector:
         self._yolo_device = _default_yolo_device()
         vision = load_json_config("vision.json")
         kindpose_cfg = vision.get("kindpose_geometry")
-        self._kindpose_geometry = _KindposeGeometryPolicy(**kindpose_cfg) if kindpose_cfg is not None else None
+        # vision.json kindpose_geometry.enabled=false면 자세는 YOLO 클래스가 최종(기하가 덮어쓰지 않음). 2026-12-12 사용자 결정.
+        self._kindpose_geometry = (
+            _KindposeGeometryPolicy.from_config(kindpose_cfg)
+            if kindpose_cfg is not None and kindpose_cfg.get("enabled", True) else None
+        )
         self._kindpose_duplicate_mask_iou = vision.get("kindpose_duplicate_mask_iou")
         self._pouch_box_guard = _StandingBoxPouchGuard.from_config(vision.get("standing_box_pouch_guard"))
         # Test2(yolo_clip) 팩토리가 True로 켠다: 형상이 맞지 않는 납작 봉지 검출을 종이로 바꾸지 않고 CLIP 판정(other)으로 넘긴다.
@@ -2854,7 +2873,8 @@ class LiveRibbonDetector:
 
             shape_fit = None
             if oblique is not None and not cuboid_fit_applied:
-                fitting = FitContext(mat, posture, height_cm)
+                fitting = FitContext(mat, posture, height_cm,
+                                     yolo_posture=kindpose.posture if kindpose is not None and kindpose.kind == "cup" else "")
                 visibility = ShapeVisibility(
                     tuple(it["pts_z0"] for i, it in enumerate(pre_items) if i != item_idx), outside,
                 )
@@ -3176,7 +3196,15 @@ class LiveRibbonDetector:
                 )
             if kindpose is not None and kindpose.kind == "cup":
                 expected_cup_posture = "upright" if posture == "standing" else posture
-                if cup_obs.posture != expected_cup_posture:
+                if cup_obs.posture != expected_cup_posture and expected_cup_posture == "upright":
+                    # 2026-12-12 Task1 실기(real_t1c): 서 있는 요플레를 기하가 lying으로 맞춰 '형상 불신' → 파지 후보 없음.
+                    # 컵은 지름·높이가 비슷해 기하로 자세를 못 가른다(vision.json kindpose_geometry.yolo_final_kinds).
+                    # 세운 컵 입구 집기는 발자국 직선 변만 쓰므로 YOLO 세움을 믿는다.
+                    cup_obs = CupObservation(
+                        is_cup_like=True, posture="upright",
+                        reason=f"YOLO 세움 채택(컵 기하 {cup_obs.posture}는 자세 구분 불가)",
+                    )
+                elif cup_obs.posture != expected_cup_posture:
                     cup_obs = CupObservation(
                         is_cup_like=True, posture="unknown", shape_untrusted=True,
                         reason=f"종류·자세 {posture}와 컵 기하 {cup_obs.posture} 불일치: 림/끝점 미확인",
@@ -3258,7 +3286,7 @@ class LiveRibbonDetector:
         for obj in batch.objects:
             col = sheet_cols.get(obj.material, (200, 200, 200))
             poly = batch.masks_px.get(obj.track_id)
-            if poly and len(poly) >= 3:
+            if poly is not None and len(poly) >= 3:
                 cv2.fillPoly(overlay, [np.asarray(poly, dtype=np.int32)], col)
         cv2.addWeighted(overlay, 0.25, vis, 0.75, 0.0, vis)
 
@@ -3266,7 +3294,7 @@ class LiveRibbonDetector:
             x1, y1, x2, y2 = batch.boxes_px[obj.track_id]
             col = sheet_cols.get(obj.material, (200, 200, 200))
             poly = batch.masks_px.get(obj.track_id)
-            if poly and len(poly) >= 3:
+            if poly is not None and len(poly) >= 3:
                 cv2.polylines(vis, [np.asarray(poly, dtype=np.int32)], True, col, 2, cv2.LINE_AA)
             else:
                 cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)

@@ -44,8 +44,8 @@ class TestGripperOpenAngle(unittest.TestCase):
         self.assertEqual(gripper_open_deg({"park_pose_deg": [170, 150, 10, 10, 86, 35.5]}), 35.5)
         self.assertEqual(gripper_open_deg({}), DEFAULT_GRIPPER_OPEN_DEG)
         self.assertEqual(gripper_open_deg({"park_pose_deg": [170, 150]}), 40.0)
-        with self.assertRaises(ValueError):  # J6 한계 [10, 165] 밖은 조용히 자르지 않음
-            gripper_open_deg({"park_pose_deg": [170, 150, 10, 10, 86, 5.0]})
+        with self.assertRaises(ValueError):  # J6 한계 [5, 165] 밖은 조용히 자르지 않음
+            gripper_open_deg({"park_pose_deg": [170, 150, 10, 10, 86, 4.0]})
         # 실제 설정 파일 값과 일치
         self.assertEqual(gripper_open_deg(), float(load_arm_limits()["park_pose_deg"][5]))
 
@@ -128,7 +128,7 @@ class TestPlanPickGraspDepth(OrchestratorTestBase):
 
         vinyl_far = DetectedObject(3, "vinyl", 0.94, -9.68, 17.94, 6.76, 14.76, 2.21, "yolo_v10", "flat", 64.0)
         p_vinyl = plan_pick(vinyl_far, [vinyl_far], self.settings.park_pose_deg, self.settings)
-        self.assertLessEqual(p_vinyl.grasp.tip_cm[2], 1.05)
+        self.assertLessEqual(p_vinyl.grasp.tip_cm[2], self.settings.vinyl_aligned_max_closed_tip_z_cm)
         self.assertGreaterEqual(p_vinyl.grasp.pad_low_cm, 0.48)
 
     def test_near_radius_vinyl_deep_grasp(self) -> None:
@@ -144,7 +144,8 @@ class TestPlanPickGraspDepth(OrchestratorTestBase):
         gap = finger_gap_cm(self.settings.open_deg)
         live_vinyl = DetectedObject(1, "vinyl", 0.94, 2.99, 19.16, 7.24, 13.75, 2.21, "yolo_v10", "flat", -122.99)
         far_vinyl = DetectedObject(3, "vinyl", 0.94, -9.68, 17.94, 6.76, 14.76, 2.21, "yolo_v10", "flat", 64.0)
-        for v_obj, max_tip_z in ((live_vinyl, 1.05), (far_vinyl, 1.05)):
+        max_tip = self.settings.vinyl_aligned_max_closed_tip_z_cm
+        for v_obj, max_tip_z in ((live_vinyl, max_tip), (far_vinyl, max_tip)):
             spec = select_grasp_strategy(
                 v_obj,
                 open_gap_cm=gap,
@@ -249,34 +250,59 @@ class TestPlanFallbacks(OrchestratorTestBase):
         self.assertIn("rim_pinch:", cm.exception.spec.reason)
 
     def test_profile_fallback_only_for_ik_failures_and_recorded(self):
+        from dofbot_hybrid import config
+        from dofbot_hybrid.kinematics import clear_ik_memo
+
         st = self.settings
         self.assertEqual(st.profile, "conservative")
         self.assertEqual(st.profile_fallback_server_check_profile, "conservative")
-        with self.assertRaises(PlanError) as cm:
-            plan_pick(FAR_PAPER, [FAR_PAPER], st.park_pose_deg, st)
-        self.assertIn("IK 해 없음", str(cm.exception))
-        # 기본 설정(server_check=conservative) → 서버가 거부할 폴백 계획(J3/J4<0·부하 초과 등)은 버린다
-        with self.assertRaises(PlanError) as cm2:
-            plan_pick_with_fallback(FAR_PAPER, [FAR_PAPER], st.park_pose_deg, st)
-        self.assertIn("프로필 폴백 실패", str(cm2.exception))
-        self.assertIn("서버 등가 검사", str(cm2.exception))
+        # conservative 부하(80*0.985=78.8)·J3/J4(-25°) 완화와 무관하게 폴백·서버 등가 검사 계약을 격리 검증한다.
+        orig_limits = config.load_arm_limits()
+        cons_limits = list(orig_limits["profiles"]["conservative"]["limits"])
+        cons_limits[2] = [0, 170]
+        cons_limits[3] = [0, 170]
+        legacy_limits = {
+            **orig_limits,
+            "profiles": {
+                **orig_limits["profiles"],
+                "conservative": {
+                    **orig_limits["profiles"]["conservative"],
+                    "limits": cons_limits,
+                    "max_shoulder_load": 70.0,
+                    "ik_load_ratio": 0.93,
+                },
+            },
+        }
+        clear_ik_memo()
+        try:
+            with mock.patch.object(config, "load_arm_limits", return_value=legacy_limits):
+                with self.assertRaises(PlanError) as cm:
+                    plan_pick(FAR_PAPER, [FAR_PAPER], st.park_pose_deg, st)
+                self.assertIn("IK 해 없음", str(cm.exception))
+                # 기본 설정(server_check=conservative) → 서버가 거부할 폴백 계획(J3/J4<0·부하 초과 등)은 버린다
+                with self.assertRaises(PlanError) as cm2:
+                    plan_pick_with_fallback(FAR_PAPER, [FAR_PAPER], st.park_pose_deg, st)
+                self.assertIn("프로필 폴백 실패", str(cm2.exception))
+                self.assertIn("서버 등가 검사", str(cm2.exception))
 
-        # server_check=None이면 extended_verified 폴백 계획을 그대로 돌려준다
-        plan = plan_pick_with_fallback(
-            FAR_PAPER, [FAR_PAPER], st.park_pose_deg, replace(st, profile_fallback_server_check_profile=None)
-        )
-        self.assertEqual(plan.profile, "extended_verified")
-        self.assertIn("프로필 폴백 conservative→extended_verified", plan.plan_note)
+                # server_check=None이면 extended_verified 폴백 계획을 그대로 돌려준다
+                plan = plan_pick_with_fallback(
+                    FAR_PAPER, [FAR_PAPER], st.park_pose_deg, replace(st, profile_fallback_server_check_profile=None)
+                )
+                self.assertEqual(plan.profile, "extended_verified")
+                self.assertIn("프로필 폴백 conservative→extended_verified", plan.plan_note)
 
-        # 폴백 끔 → 원래 실패 그대로
-        with self.assertRaises(PlanError):
-            plan_pick_with_fallback(FAR_PAPER, [FAR_PAPER], st.park_pose_deg, replace(st, profile_fallbacks=()))
-        # IK 계열이 아닌 실패(폭 초과)는 폴백하지 않는다
-        wide = replace(SCENE[0], width_cm=8.0, length_cm=8.0)
-        with mock.patch.object(stage_plan, "plan_pick", wraps=stage_plan.plan_pick) as spy:
-            with self.assertRaises(PlanError):
-                plan_pick_with_fallback(wide, [wide], st.park_pose_deg, st)
-        self.assertEqual(spy.call_count, 1)
+                # 폴백 끔 → 원래 실패 그대로
+                with self.assertRaises(PlanError):
+                    plan_pick_with_fallback(FAR_PAPER, [FAR_PAPER], st.park_pose_deg, replace(st, profile_fallbacks=()))
+                # IK 계열이 아닌 실패(폭 초과)는 폴백하지 않는다
+                wide = replace(SCENE[0], width_cm=8.0, length_cm=8.0)
+                with mock.patch.object(stage_plan, "plan_pick", wraps=stage_plan.plan_pick) as spy:
+                    with self.assertRaises(PlanError):
+                        plan_pick_with_fallback(wide, [wide], st.park_pose_deg, st)
+                self.assertEqual(spy.call_count, 1)
+        finally:
+            clear_ik_memo()
 
     def test_regrasp_variants_replan_with_all_checks(self):
         st = self.settings
@@ -294,7 +320,9 @@ class TestPlanFallbacks(OrchestratorTestBase):
         self.assertEqual(labels[:2], ["재파지 상승", "재파지 열기"])
         self.assertIn("재파지 하강", labels)
         self.assertTrue(all(s.phase == "grasp" for s in nxt.steps if s.label.startswith("재파지")))
-        self.assertEqual([s.phase for s in nxt.steps if not s.label.startswith("재파지")][-6:],
+        # 누운 물체 놓기의 선택 단계 '손가락 빼기(집게 축 방향)'는 IK가 풀릴 때만 생긴다.
+        self.assertEqual([s.phase for s in nxt.steps
+                          if not s.label.startswith("재파지") and not s.label.startswith("손가락 빼기")][-6:],
                          ["lift", "carry", "drop", "drop", "retreat", "retreat"])
         self.assertAlmostEqual(nxt.steps[0].servo_deg[5], current[5])  # 닫힌 채 들어 올린다
         # 재파지 상승·열기 구간도 계획 프로필의 구간 검사를 통과한다
@@ -374,10 +402,14 @@ class TestPlanFallbacks(OrchestratorTestBase):
         self.assertGreaterEqual(plan.grasp.pad_low_cm, 0.48)
 
     def test_near_radius_below_10cm_uses_inward_tilt_under_conservative(self):
+        from dofbot_hybrid.ik_pair_solver import CONSERVATIVE_MIN_J34_DEG
         from dofbot_hybrid.kinematics import solve_continuous_pitch
         from dofbot_hybrid.safety import check_pose
 
-        sol = solve_continuous_pitch(0.0, 9.0, 2.0, profile="conservative", j5_deg=90.0, gripper_deg=40.0)
+        sol = solve_continuous_pitch(
+            0.0, 9.0, 2.0, profile="conservative", j5_deg=90.0, gripper_deg=40.0,
+            min_servo_j34_deg=CONSERVATIVE_MIN_J34_DEG,
+        )
         self.assertIsNotNone(sol)
         self.assertLess(sol.signed_tilt_deg, 0.0)
         self.assertGreaterEqual(sol.servo_deg[2], 0.0)

@@ -234,6 +234,7 @@ class DropOrientationChoice:
     align_err_deg: float
     j5_delta_deg: float
     tags: Tuple[str, ...] = field(default_factory=tuple)
+    blocker: str = ""  # 여유가 가장 작은 이웃 이름(놓기 실패 원인 보고용, 2026-12-12)
 
     @property
     def collision_free(self) -> bool:
@@ -325,10 +326,13 @@ class DropOrientationOptimizer:
              for sgn in (-1.0, 1.0)]
             if reach > 0.0 else []
         )
+        blocker = ""
         for o in neighbors:
             d = box.distance_to_point(float(o.x_cm), float(o.y_cm)) - float(o.radius_cm)
             for fx, fy in fingers:
                 d = min(d, math.hypot(fx - float(o.x_cm), fy - float(o.y_cm)) - float(o.radius_cm))
+            if d < clearance:
+                blocker = str(getattr(o, "name", "") or "")
             clearance = min(clearance, d)
         if not math.isfinite(clearance):
             clearance = cfg.clearance_saturate_cm * 10.0
@@ -349,6 +353,7 @@ class DropOrientationOptimizer:
             align_err_deg=round(align, 2),
             j5_delta_deg=round(abs(float(j5_real_deg) - float(held.grasp_j5_real_deg)), 2),
             tags=tuple(tags),
+            blocker=blocker,
         )
 
     def _key(self, c: DropOrientationChoice) -> Tuple[float, ...]:

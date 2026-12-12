@@ -304,9 +304,12 @@ class _OpenClipSigLIP2Backend:
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message=".*QuickGELU mismatch.*")
             try:
+                # HF_HOME이 다른 곳(예: ~/.cache/huggingface)으로 지정돼 있어도 설정의 캐시에서 읽게 cache_dir를 직접 준다
+                # (2026-12-12: HF_HOME=~/.cache + 오프라인이면 openai_clip 로드 실패 → 판정 단계가 조용히 꺼졌음).
                 model, _, preprocess_val = open_clip.create_model_and_transforms(
                     self.config.model_name,
                     pretrained=self.config.pretrained,
+                    cache_dir=str(Path(self.config.hf_cache_dir) / "hub"),
                 )
             except UserWarning as exc:
                 raise ValueError(f"CLIP 구성 오류({self.config.model_name}:{self.config.pretrained}): {exc}") from exc
@@ -347,6 +350,22 @@ class _OpenClipSigLIP2Backend:
                 mean_e = mean_e / torch.clamp(mean_e.norm(), min=1e-8)
                 embs.append(mean_e.cpu().numpy())
         return np.stack(embs, axis=0)
+
+    def embed_images(self, images_rgb: list[Image.Image]) -> np.ndarray:
+        """정규화한 이미지 임베딩 (N, D). 한 장면의 크롭을 한 번에 넣어 물체 수만큼 모델을 부르지 않는다.
+        Task1 사진첩 관문이 재질 판정과 같은 모델·전처리를 쓰게 한다."""
+        import torch
+
+        self.load()
+        assert self._model is not None and self._preprocess is not None
+        batch = torch.stack([
+            self._preprocess(_letterbox_rgb(im, self.config.input_size, self.config.pad_val)) for im in images_rgb
+        ]).to(self._device)
+        with torch.inference_mode():
+            emb = torch.nn.functional.normalize(self._model.encode_image(batch).float(), dim=-1)
+            if self._device.type == "mps":
+                torch.mps.synchronize()
+        return emb.cpu().numpy()
 
     def score_image(self, image_rgb: Image.Image) -> SigLIP2Score:
         import torch
@@ -479,6 +498,17 @@ class SigLIP2MaterialJudge(LocalVLMClassifier):
                 exc,
             )
             return False
+
+    def embed_crops(self, crops_bgr: list[CropImage]) -> np.ndarray | None:
+        """크롭들의 정규화 이미지 임베딩 (N, D). 백엔드 로드 실패·주입 점수 함수(시험용)·빈 목록이면 None."""
+        if not crops_bgr or self._score_fn is not None or not self._ensure_loaded() or self._backend is None:
+            return None
+        return self._backend.embed_images([_to_rgb(c) for c in crops_bgr])
+
+    def embed_crop(self, crop_bgr: CropImage) -> np.ndarray | None:
+        """크롭 1장의 정규화 이미지 임베딩(1차원)."""
+        e = self.embed_crops([crop_bgr])
+        return None if e is None else e[0]
 
     def score_crop(self, crop_bgr: CropImage) -> SigLIP2Score:
         """크롭의 SigLIP2 NegLabel LSE 점수를 직접 계산한다(오프라인 재현·진단용)."""

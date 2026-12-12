@@ -260,6 +260,23 @@ def test_stage_select_flow_after_clip_judging() -> None:
     assert out2[0].material == "plastic" and any("하향 차단" in n for n in notes2)
 
 
+def test_detector_final_judgment_is_not_rejudged_in_select_stage() -> None:
+    """2026-12-12 05:19 Task2 실기 회귀: 선택 단계가 검출기 판정(paper 팩)을 CLIP에 다시 물어 plastic으로 바꾸면 안 된다."""
+    from dataclasses import replace
+
+    settings = replace(load_orchestrator_settings("conservative", 3), select_material_rejudge=False)
+    pack = DetectedObject(3, "paper", 0.57, -0.4, 23.0, 4.1, 6.6, 9.2, "yolo_v10", "standing", 150.0, "", "carton")
+    sheet_shadow = DetectedObject(4, "other", 0.46, 1.0, 21.0, 5.0, 5.0, 3.2, "open_world", "lying", 0.0)
+    bridge = _FakeBridge({83: "plastic", 84: "vinyl"})
+    crops = {3: _crop(83), 4: _crop(84)}
+    notes: List[str] = []
+    out = _resolve_materials([pack, sheet_shadow], settings, bridge, lambda o: crops[o.track_id], None, notes,
+                             None, "low_conf_only")
+    assert [o.track_id for o in out] == [3] and out[0] is pack
+    assert bridge.asked == []
+    assert any("검출기 최종 판정 other" in n for n in notes)
+
+
 def test_vision_config_material_judge_defaults() -> None:
     vision = load_json_config("vision.json")
     cfg = load_yolo_clip_config(vision).material_judge
@@ -287,6 +304,7 @@ def test_factory_disables_task1_known_object_override(monkeypatch: pytest.Monkey
     yc = dict(vision["yolo_clip_fastpath"])
     yc["material_judge"] = {**yc["material_judge"], "task1_known_objects_keep": ["paper_pack"]}
     vision["yolo_clip_fastpath"] = yc
+    vision["test2_single_judge"] = {"enabled": False}  # 종전 경로(Task1 이름 keep 목록) 고정
     monkeypatch.setattr(det_mod, "LiveRibbonDetector", _FakeLive)
     monkeypatch.setattr(det_mod, "latent_detector_kwargs", lambda *a, **k: {})
     monkeypatch.setattr(det_mod, "load_json_config", lambda name: vision)
@@ -368,7 +386,9 @@ def test_openai_clip_preset_loads_without_quickgelu_mismatch(monkeypatch: pytest
     cfg = load_siglip2_judge_config(model="openai_clip")
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=".*QuickGELU mismatch.*")
-        open_clip.create_model_and_transforms(cfg.model_name, pretrained=cfg.pretrained)
+        open_clip.create_model_and_transforms(
+            cfg.model_name, pretrained=cfg.pretrained, cache_dir=str(cfg.hf_cache_dir / "hub")
+        )
 
 
 @pytest.mark.skipif(not _openai_cached(), reason="OpenAI CLIP 로컬 캐시 가중치 없음")

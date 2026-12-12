@@ -298,7 +298,8 @@ def test_sheet_overlap_detects_crossing_edges_and_enclosing_polygons() -> None:
 
 def test_temp_buffer_spot_avoids_sheets_and_neighbors(overhaul) -> None:
     planner = TempBufferPlanner(SETTINGS)
-    assert not planner.enabled
+    # 2026-12-12 temp_buffer 켬(orchestrator.json _basis_20261212: 교착 장면) → 설정 기본값은 켜져 있다.
+    assert planner.enabled
     overhaul("temp_buffer", enabled=True)
     planner = TempBufferPlanner(SETTINGS)
     obj = _obj(1, "plastic", 0.0, 15.0, 4.0, 7.0, 4.0, "lying")
@@ -436,8 +437,10 @@ def test_yoplait_on_sheet_stays_upright_in_real_frames(frame: str) -> None:
 
 
 def test_overhaul_flags_default_off_where_review_required() -> None:
-    for name in ("held_object_sweep", "multi_cylinder_obstacles", "temp_buffer", "vinyl_steep_wrist"):
+    for name in ("held_object_sweep", "multi_cylinder_obstacles", "vinyl_steep_wrist"):
         assert OverhaulConfig.enabled(name) is False, name
+    # temp_buffer는 2026-12-12 교착 장면 근거로 켰다(orchestrator.json grasp_tamp_overhaul.temp_buffer._basis_20261212).
+    assert OverhaulConfig.enabled("temp_buffer") is True
     # 2026-12-11 실기(야쿠르트 옆잡기 운반 중 세운 팩 충돌) 후 켬: 동적 운반 높이만.
     # 부착물 경로 검사는 같은 색종이 두 번째 플라스틱 인접 놓기까지 막아(test_grasp_strategy 다중 플라스틱) 다시 끔.
     assert OverhaulConfig.enabled("dynamic_carry_height") is True

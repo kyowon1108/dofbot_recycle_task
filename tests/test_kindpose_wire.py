@@ -124,11 +124,29 @@ def test_same_mask_of_different_postures_keeps_stronger_detection(detector: Live
 def test_carton_uses_strong_cuboid_evidence_for_both_directions(
     detector: LiveRibbonDetector, class_id: int, top: float, length: float, posture: str,
 ) -> None:
+    # 기하 덮어쓰기 장치 자체의 회귀 검사(설정 kindpose_geometry.enabled=true일 때). 기본 설정은 꺼짐(아래 검사).
+    cfg = {**load_json_config("vision.json")["kindpose_geometry"], "enabled": True}
+    detector._kindpose_geometry = _KindposeGeometryPolicy.from_config(cfg)
     batch = _observe(detector, NAMES, class_id, top=top, length=length, color=(195, 55, 180))
     obj, = batch.objects
     assert (obj.known_object, obj.kind, obj.posture) == ("paper_pack", "carton", posture)
     assert (obj.width_cm, obj.length_cm, obj.height_cm) == (3.5, length, top)
     assert any("기하 채택" in line for line in batch.latent_notes)
+
+
+@pytest.mark.parametrize(("class_id", "top", "length", "yolo_posture"), [
+    (2, 12.0, 5.0, "lying"),
+    (1, 5.0, 12.0, "standing"),
+])
+def test_default_config_keeps_yolo_posture_final(
+    detector: LiveRibbonDetector, class_id: int, top: float, length: float, yolo_posture: str,
+) -> None:
+    # 2026-12-12 사용자 결정: 자세는 YOLO 클래스가 최종. 기하가 반대로 강하게 맞아도 덮어쓰지 않는다.
+    assert detector._kindpose_geometry is None
+    batch = _observe(detector, NAMES, class_id, top=top, length=length, color=(195, 55, 180))
+    obj, = batch.objects
+    assert obj.posture == yolo_posture
+    assert not any("기하 채택" in line for line in batch.latent_notes)
 
 
 @pytest.mark.parametrize("center", [(-8.0, 20.0), (-8.0, 21.0)])
@@ -167,13 +185,13 @@ def _box_fit() -> ShapeFit:
 ))
 def test_carton_keeps_yolo_if_generic_shape_evidence_is_weak(change: dict) -> None:
     entry = resolve_kindpose_classes(NAMES)[2]
-    policy = _KindposeGeometryPolicy(**load_json_config("vision.json")["kindpose_geometry"])
+    policy = _KindposeGeometryPolicy.from_config(load_json_config("vision.json")["kindpose_geometry"])
     assert policy.from_oblique_fit(entry, replace(_box_fit(), **change)) is None
 
 
 def test_carton_uses_generic_shape_evidence_without_task1_color() -> None:
     entry = resolve_kindpose_classes(NAMES)[2]
-    policy = _KindposeGeometryPolicy(**load_json_config("vision.json")["kindpose_geometry"])
+    policy = _KindposeGeometryPolicy.from_config(load_json_config("vision.json")["kindpose_geometry"])
     assert policy.from_oblique_fit(entry, _box_fit()) == "standing"
 
 

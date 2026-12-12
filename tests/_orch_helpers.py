@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -103,3 +104,19 @@ class OrchestratorTestBase(unittest.TestCase):
 
 FAST_SCALE = 0.01  # 이동 실패 처리 시험은 모의 이동 시간을 1/100로 줄인다
 FLOOR_400 = "경로 10/200에서 바닥 여유 위반(몸체 2.8cm, 손끝 0.1cm)"  # 12-08 실기 서버 400 본문(meta.json note)
+
+
+@contextmanager
+def patch_round_loop(until_deadline: bool):
+    """`grasp_tamp_overhaul.round_loop.until_deadline` 값만 시험 동안 덮어쓴다."""
+    from dofbot_hybrid.grasp_policies import OverhaulConfig
+
+    orig_section = OverhaulConfig.section
+
+    def _section(name: str):
+        if name == "round_loop":
+            return {"until_deadline": bool(until_deadline)}
+        return orig_section(name)
+
+    with mock.patch.object(OverhaulConfig, "section", side_effect=_section):
+        yield

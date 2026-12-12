@@ -74,7 +74,8 @@ def test_recalibration_guard_outcomes(setup, monkeypatch, case):
     delta = (0.5, 0.0, 0.0)
     expected = case
     if case in ("not_parked", "busy"):
-        obs = replace(obs, actual_deg=[PARK[0] + 2, *PARK[1:]]) if case == "not_parked" else replace(obs, busy=True)
+        delta_deg = float(cfg["park_tolerance_deg"]) + 0.5
+        obs = replace(obs, actual_deg=[PARK[0] + delta_deg, *PARK[1:]]) if case == "not_parked" else replace(obs, busy=True)
         expected = "park_or_frame_count"
     if case == "hull_area":
         cfg["min_hull_fraction"] = 0.12

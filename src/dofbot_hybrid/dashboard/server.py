@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
 
+import cv2
 import numpy as np
 
 from ..config import PACKAGE_ROOT, load_arm_limits, load_json_config, load_sheets_5cm
@@ -86,7 +87,7 @@ PRIMITIVE_KO_LABELS: Dict[str, str] = {
     "taper_body_enclose": "몸통 집기",
     "inverted_body_enclose": "뒤집힌 몸통",
     "lying_bottom_enclose": "바닥 감싸기",
-    "side_enclose": "측면 수평",
+    "side_enclose": "옆 감싸기",  # 2026-12-12: 세운 팩 축 관통(기울여 좌우 감싸기) 포함 — "측면 수평"은 옛 수평 옆잡기 이름이라 오해를 부름
     "edge_pinch": "모서리 집기",
     "reposition": "사전 재배치",
     "center_enclose": "중앙",
@@ -172,7 +173,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return
 
     def _send_json(self, payload: object, status: int = 200) -> None:
-        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        # Task2(yolo_clip) 재맞춤 결과에 numpy 배열·수가 섞여 온다 → 목록·파이썬 수로 바꿔 보낸다.
+        raw = json.dumps(payload, ensure_ascii=False,
+                         default=lambda v: v.tolist() if hasattr(v, "tolist") else str(v)).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -251,6 +254,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return None
 
     @staticmethod
+    def _live_run_snapshot(run_state: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """실기가 진행 중이면 실기가 판정한 프레임·배치(`experiments/live_vision_snapshot.pkl`)를 돌려준다.
+
+        2026-12-12 사용자 지시('브라우저는 판정하는 거를 렌더만'): 실기 중 대시보드는 카메라를 다시 받거나 YOLO·CLIP을
+        돌리지 않고 실기 판정을 그린다. 조건은 `vision.json dashboard_render_live_run`(진행 단계·상태 갱신 나이).
+        """
+        cfg = dict(load_json_config("vision.json").get("dashboard_render_live_run") or {})
+        if not cfg.get("enabled", False) or not isinstance(run_state, dict):
+            return None
+        if str(run_state.get("phase", "")) in ("done", "aborted", ""):
+            return None
+        if float(run_state.get("age_s", 1e9)) > float(cfg.get("max_state_age_s", 120.0)):
+            return None
+        snap_path = PACKAGE_ROOT / "experiments" / "live_vision_snapshot.pkl"
+        try:
+            import pickle
+
+            data = pickle.loads(snap_path.read_bytes())
+        except Exception:
+            return None
+        if not isinstance(data, dict) or time.time() - float(data.get("epoch", 0.0)) > float(cfg.get("max_snapshot_age_s", 600.0)):
+            return None
+        frame = cv2.imdecode(np.frombuffer(data["frame_jpeg"], np.uint8), cv2.IMREAD_COLOR)
+        if frame is None:
+            return None
+        return {"epoch": data["epoch"], "backend": data.get("backend", ""), "frame": frame, "batch": data["batch"]}
+
+    @staticmethod
     def _run_state_policy(srv: DashboardHTTPServer) -> RunStateTrustPolicy:
         policy = getattr(srv, "_run_state_policy", None)
         if policy is None:
@@ -325,6 +356,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _vision_payload(self, srv: DashboardHTTPServer, *, force: bool = False) -> Dict[str, Any]:
         run_state = self._read_live_run_state()
+        live_snap = self._live_run_snapshot(run_state)
+        if live_snap is not None and srv._vision_cache is not None and (
+                srv._vision_cache.get("live_snapshot_epoch") == live_snap["epoch"]):
+            # 실기 판정이 그대로면 다시 그릴 것이 없다(모델·카메라 호출 0회).
+            cached = dict(srv._vision_cache)
+            cached.update(run_state=run_state, cached=True)
+            return cached
         waiters_lock = getattr(srv, "_vision_waiters_lock", None)
         if waiters_lock is not None:
             with waiters_lock:
@@ -383,13 +421,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     vision_mode = str(getattr(srv, "vision_mode", "task1_yolo"))
                     clip_model = str(getattr(srv, "clip_model", "siglip2"))
                     detectors_map = getattr(srv, "_detectors", None)
-                    if isinstance(detectors_map, dict):
+                    if live_snap is not None and srv._detector is not None:
+                        pass  # 실기 중: 기존 검출기는 화면 투영(보정)에만 쓴다. 새 모델 로드·추론 없음.
+                    elif isinstance(detectors_map, dict):
                         target_backend = (
                             "yolo_clip"
                             if vision_mode == "task2_yolo_clip"
                             else DetectorFactory.resolve_backend(getattr(srv, "proposal_backend", None))
                         )
-                        if target_backend not in detectors_map:
+                        det_key = f"{target_backend}:{clip_model}" if target_backend == "yolo_clip" else target_backend
+                        if det_key not in detectors_map:
                             latent_mode = resolve_latent_mode()
                             eff_latent_mode = (
                                 "assist"
@@ -402,13 +443,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 if latent_clf is not None:
                                     latent_clf.warmup()
                                 srv._latent_clf = latent_clf
-                            detectors_map[target_backend] = DetectorFactory.create(
+                            # 실기(run_real_round)와 같은 팩토리·인자: Task2는 CLIP 모델까지 같게 넘긴다(대시보드 선택 = --clip-model).
+                            detectors_map[det_key] = DetectorFactory.create(
                                 target_backend,
                                 latent_classifier=latent_clf,
                                 latent_mode=eff_latent_mode,
                                 fast_only=fast_only_flag,
+                                clip_model=clip_model if target_backend == "yolo_clip" else None,
                             )
-                        srv._detector = detectors_map[target_backend]
+                        srv._detector = detectors_map[det_key]
                     elif srv._detector is None:
                         # 호환 폴백: 실기와 같은 팩토리·설정(configs/vision.json)으로 통합 검출기 생성
                         latent_mode = resolve_latent_mode()
@@ -432,7 +475,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     policy = self._run_state_policy(srv)
                     occ_trusted, occ_reason = policy.trust_reason(run_state)
                     occ_sheets = policy.occupied_sheets(run_state) if occ_trusted else None
-                    frame = srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5)
+                    frame = (live_snap["frame"] if live_snap is not None
+                             else srv._detector.grab_frame(srv.cam_base_url, timeout_s=2.5))
                     if arm_state["arm_joints_deg"] is not None and not joint_sample_matches_frame(
                         arm_state["requested_at"], time.monotonic(),
                     ):
@@ -446,7 +490,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             and load_json_config("camera_drift.json")["mode"] != "off"):
                         # HTTP 요청은 팔 소유권이 없으므로 검증 후보만 계산하고 파일은 라운드 소유자만 교체한다.
                         drift = srv._camera_drift = DetectorDriftSession(srv._detector, srv.cam_base_url, mode="shadow")
-                    if drift is not None:
+                    if drift is not None and live_snap is None:
                         drift_now = time.monotonic()
                         drift_interval = float(getattr(srv, "_drift_interval_s", 30.0))
                         drift_last_ts = float(getattr(srv, "_drift_last_ts", 0.0))
@@ -465,7 +509,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             except Exception:
                                 pass
                     t_det0 = time.perf_counter()
-                    if isinstance(srv._detector, SceneDetector):
+                    if live_snap is not None:
+                        batch = live_snap["batch"]  # 실기가 판정한 그대로(재질·자세·Task1 이름 규칙 포함)
+                    elif isinstance(srv._detector, SceneDetector):
                         det_kwargs: Dict[str, Any] = dict(occupied_sheets=occ_sheets, fast_only=fast_only_flag)
                         if getattr(srv._detector, "supports_arm_mask", False):
                             det_kwargs["arm_joints_deg"] = arm_state["arm_joints_deg"]
@@ -484,7 +530,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     clip_judge = None
                     clip_total_ms = 0.0
                     demoted_ids = set(getattr(batch, "latent_demoted_ids", ()) or ())
-                    if vision_mode == "task2_yolo_clip":
+                    detector_final = bool((load_json_config("vision.json").get("yolo_clip_detector_judgment_final") or {})
+                                          .get("enabled", False))
+                    # 실기와 같게: Test2는 검출기 안 CLIP 판정 1회가 최종이면 대시보드도 두 번째 CLIP을 돌리지 않는다.
+                    if vision_mode == "task2_yolo_clip" and live_snap is None and not detector_final:
                         judges_map = getattr(srv, "_clip_judges", None)
                         if isinstance(judges_map, dict):
                             if clip_model not in judges_map:
@@ -537,7 +586,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         obj = eff_obj
                         box = batch.boxes_px.get(obj.track_id)
                         box_list = [int(v) for v in box] if box is not None else []
-                        poly_px = batch.masks_px.get(obj.track_id, [])
+                        # Task2(yolo_clip) 재맞춤 물체는 마스크가 numpy 배열로 온다 → 목록으로 통일(배열 진리값 오류 방지).
+                        raw_poly = batch.masks_px.get(obj.track_id)
+                        poly_px = [] if raw_poly is None else [[float(p[0]), float(p[1])] for p in raw_poly]
                         footprint_cm = batch.footprints_cm.get(obj.track_id, [])
                         grasp_axis_px = batch.grasp_axes_px.get(obj.track_id, [])
                         obj_overlaps = batch.overlaps.get(obj.track_id, [])
@@ -618,7 +669,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     sync_ik: Optional[BackgroundIKWorker] = (
                         BackgroundIKWorker(auto_start=False) if ik_worker is None else None
                     )
-                    if ik_worker is not None:
+                    if ik_worker is not None and live_snap is None:  # 실기 중엔 계획도 실기 것(active_plan)만 보인다.
                         pre_by_tid = {it["obj"].track_id: it for it in pre_items}
                         ordered_items = [pre_by_tid[o.track_id] for o in ordered_objs if o.track_id in pre_by_tid]
                         for it in pre_items:
@@ -679,6 +730,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                 ik_reason = cached_ik["ik_reason"]
                                 ik_preview_obj = cached_ik["ik_preview"]
                                 ik_cache_jaw_pts = cached_ik.get("jaw_pts_cm")
+                            elif live_snap is not None:
+                                ik_ok = False
+                                ik_mode = "live_run"
+                                ik_reason = "실기가 계획함(대시보드 계산 안 함, 실행 중 계획은 노란 확정 경로)"
+                                ik_preview_obj = None
                             else:
                                 ik_ok = False
                                 ik_mode = "fast_preview"
@@ -858,6 +914,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         "ok": True,
                         "live": True,
                         "cached": False,
+                        # render_source: live_run = 실기 판정을 그대로 그림(대시보드 추론 0회), dashboard = 대시보드 자체 판정(실기 아님).
+                        "render_source": "live_run" if live_snap is not None else "dashboard",
+                        "live_snapshot_epoch": live_snap["epoch"] if live_snap is not None else None,
+                        "live_backend": live_snap["backend"] if live_snap is not None else None,
                         "updated_at": time.strftime("%H:%M:%S"),
                         "count": len(objects_out),
                         "vision_mode": vision_mode,
@@ -889,6 +949,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     srv._vision_ts = time.monotonic()
                     return payload
                 except Exception as exc:
+                    import traceback
+
+                    traceback.print_exc()  # 대시보드 로그에 원인 위치를 남긴다(응답에는 메시지만).
                     return {
                         "ok": False,
                         "live": False,

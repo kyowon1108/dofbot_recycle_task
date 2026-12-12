@@ -90,8 +90,8 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
         self.assertLessEqual(float(p1.grasp.tip_cm[2]), 1.45 + 1e-6)
 
     def test_near_field_standing_plastic_triggers_s2_paddle_nudge_and_passes_safety(self) -> None:
-        # Round 5 plastic#3 (-0.68, 9.32), r=9.34 cm, h=8.4 cm
-        yak = DetectedObject(3, "plastic", 0.93, -0.68, 9.32, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
+        # conservative J3/J4 -25° 완화 이후에도 (-0.68, 8.8) 근거리 세운 야쿠르트는 직접 파지 불가 + S2 패들 전도 통과
+        yak = DetectedObject(3, "plastic", 0.93, -0.68, 8.8, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
         # 직접 파지는 conservative / server_check 불가
         with self.assertRaises(PlanError):
             plan_pick_with_fallback(yak, [yak], self.settings.park_pose_deg, self.settings)
@@ -114,7 +114,7 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
             prev = tuple(st.servo_deg)
 
     def test_round_runner_invokes_near_field_nudge_once_then_picks_toppled(self) -> None:
-        yak_stand = DetectedObject(3, "plastic", 0.93, -0.68, 9.32, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
+        yak_stand = DetectedObject(3, "plastic", 0.93, -0.68, 8.8, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
         yak_toppled = DetectedObject(3, "plastic", 0.93, 2.2, 13.8, 3.8, 7.6, 3.9, "yolo_v10", "lying", 25.0)
         frames = [[yak_stand], [yak_toppled], []]
         idx = [0]
@@ -194,12 +194,12 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
     def test_dashboard_vision_payload_uses_plan_pick_not_colliding_fixed_z(self) -> None:
         from dofbot_hybrid.dashboard.server import DashboardHandler
 
-        yak_near = DetectedObject(3, "plastic", 0.93, -0.68, 9.32, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
+        yak_near = DetectedObject(3, "plastic", 0.93, -0.68, 8.8, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
         fake_batch = SimpleNamespace(
             objects=[yak_near],
             boxes_px={3: (100, 100, 150, 150)},
             masks_px={3: [[100, 100], [150, 100], [150, 150], [100, 150]]},
-            footprints_cm={3: [[-2.5, 7.5], [1.2, 7.5], [1.2, 11.2], [-2.5, 11.2]]},
+            footprints_cm={3: [[-2.5, 7.0], [1.2, 7.0], [1.2, 10.7], [-2.5, 10.7]]},
             grasp_axes_px={3: [[100.0, 125.0], [150.0, 125.0]]},
             overlaps={},
             cup_observations={},

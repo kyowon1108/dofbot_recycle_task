@@ -94,13 +94,18 @@ class PaperPackPolicyTests(unittest.TestCase):
             known_object="paper_pack",
         )
         plan = plan_pick_with_fallback(pack, [pack], self.settings.park_pose_deg, self.settings)
-        self.assertEqual(plan.strategy_primitive, "center_enclose")
+        # 2026-12-12 사용자 지시: 세운 팩은 집게 축이 팩 중심축을 지나는 '축 관통 감싸기'(수직→비스듬)로 잡는다.
+        self.assertIn("축 관통 감싸기", plan.plan_note)
         # 윗면(12.0cm)을 아슬아슬 스치지 않고 충분한 깊이(tip_z <= 10.6cm)로 파지
         self.assertLessEqual(float(plan.grasp.tip_cm[2]), 10.6)
         dims = (3.5, 5.0, 12.0)
+        # 제자리 닫기: 집게는 손가락이 팩에 닿는 J6에서 멈추므로 그 J6 모양으로 몸체 침범을 본다(계획기와 같은 기준).
+        from dofbot_hybrid.orch_settings import close_angle_for_width
+        eff = PaperPackPolicy.fk_side_eff_width_cm(plan.grasp.real_deg[:5], 3.5, 5.0, pack.grasp_yaw_deg)
+        contact_j6 = float(close_angle_for_width(eff, 1.0))
         self.assertEqual(
             RigidCuboidBodyChecker.inside_count(
-                plan.grasp.real_deg[:5], plan.close_deg, pack.x_cm, pack.y_cm, pack.grasp_yaw_deg, dims
+                plan.grasp.real_deg[:5], contact_j6, pack.x_cm, pack.y_cm, pack.grasp_yaw_deg, dims
             ),
             0,
         )
@@ -144,9 +149,20 @@ class PaperPackPolicyTests(unittest.TestCase):
             math.hypot(pack.x_cm, pack.y_cm) - 2.0,
         )
         dims = (3.5, 5.0, 12.0)
+        # close_in_place(side_enclose) 활성 시 팔은 고정되고 손가락이 팩에 닿는 접촉 J6에서 정지·몸체 검사를 수행한다.
+        from dofbot_hybrid.orch_settings import close_angle_for_width
+
+        eff_w = PaperPackPolicy.fk_side_eff_width_cm(plan.grasp.real_deg[:5], dims[0], dims[1], pack.grasp_yaw_deg)
+        contact_j6 = min(max(float(close_angle_for_width(eff_w, 1.0)), float(plan.open_deg)), float(plan.close_deg))
         self.assertEqual(
             RigidCuboidBodyChecker.inside_count(
-                plan.grasp.real_deg[:5], plan.close_deg, pack.x_cm, pack.y_cm, pack.grasp_yaw_deg, dims
+                plan.grasp.real_deg[:5], plan.open_deg, pack.x_cm, pack.y_cm, pack.grasp_yaw_deg, dims
+            ),
+            0,
+        )
+        self.assertEqual(
+            RigidCuboidBodyChecker.inside_count(
+                plan.grasp.real_deg[:5], contact_j6, pack.x_cm, pack.y_cm, pack.grasp_yaw_deg, dims
             ),
             0,
         )

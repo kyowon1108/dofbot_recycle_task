@@ -705,11 +705,31 @@ def _top_clear_low_z(spec: GraspTargetSpec, cand: IKSolution, gripper_deg: float
 def _close_in_place(s: _GraspSearch) -> bool:
     """팔 고정·집게만 닫기(닫기 보상 생략) 대상인지. 설정 orchestrator.json close_in_place."""
     cfg = dict(getattr(s.settings, "close_in_place", {}) or {})
-    return bool(cfg.get("enabled", False)) and s.spec.grasp_primitive in tuple(cfg.get("primitives", ()))
+    if not bool(cfg.get("enabled", False)):
+        return False
+    if s.spec.grasp_primitive in tuple(cfg.get("primitives", ())):
+        return True
+    # 종이팩(carton)은 전략·자세와 상관없이 제자리 닫기(2026-12-12 누운 보라팩 사용자 지적).
+    if str(getattr(s.target, "kind", "") or "") in tuple(cfg.get("kinds", ())):
+        return True
+    if str(getattr(s.target, "known_object", "") or "") in tuple(cfg.get("known_objects", ())):
+        return True
+    # 멀리 있는 이름 확인 물체(야쿠르트 등): 비스듬히 잡을수록 닫기 보상이 팔을 로봇 쪽으로 빼므로 제자리 닫기.
+    rule = dict(cfg.get("far_known_objects") or {}).get(str(getattr(s.target, "known_object", "") or ""))
+    return bool(rule) and math.hypot(float(s.tx), float(s.ty)) >= float(rule["min_radius_cm"])
 
 
 def _in_place_contact_j6(s: _GraspSearch, open_cand: IKSolution) -> float:
-    """제자리 닫기에서 손가락이 직육면체에 처음 닿는 J6(물체를 잡으면 집게는 여기서 멈춘다)."""
+    """제자리 닫기에서 손가락이 물체에 처음 닿는 J6(물체를 잡으면 집게는 여기서 멈춘다).
+
+    직육면체(팩)는 FK 닫힘선 방향 유효 폭, 그 밖(누운 원기둥 등)은 파지 사양 폭(지름)으로 구한다.
+    """
+    if s.spec.cuboid_dims_cm is None or s.spec.cuboid_yaw_deg is None:
+        try:
+            j6 = float(close_angle_for_width(float(s.spec.close_width_cm), 1.0))
+        except (ValueError, TypeError):
+            return float(s.close_deg)
+        return min(max(j6, float(s.open_deg)), float(s.close_deg))
     narrow, major = float(s.spec.cuboid_dims_cm[0]), float(s.spec.cuboid_dims_cm[1])
     eff = PaperPackPolicy.fk_side_eff_width_cm(open_cand.real_deg[:5], narrow, major, float(s.spec.cuboid_yaw_deg))
     try:
@@ -896,7 +916,7 @@ def _general_pair(
             return None, None
         if close_in_place:
             # 제자리 닫기: 손가락이 팩에 닿는 J6에서 패드가 목표점에 오도록 팔 자세를 풀고, 그 팔 자세로 열고 닫는다.
-            j6c = _in_place_contact_j6(s, open_cand) if s.spec.cuboid_dims_cm is not None and s.spec.cuboid_yaw_deg is not None else float(s.close_deg)
+            j6c = _in_place_contact_j6(s, open_cand)
             t_sig = _signed_tilt(open_cand)
             contact = solve_continuous_pitch(
                 s.tx, s.ty, pad_z_cand, profile=s.profile, preferred_mode="auto" if is_side else pref_mode,
@@ -1457,6 +1477,8 @@ def _lying_release_kwargs(s: _GraspSearch) -> dict:
     out: dict = {"release_open_deg": float(cfg.get("open_deg", 5.0))}
     if cfg.get("level_clear_cm") is not None:
         out["level_release_clear_cm"] = float(cfg["level_clear_cm"])
+    if cfg.get("axial_retreat_cm"):
+        out["release_retreat_cm"] = tuple(float(v) for v in cfg["axial_retreat_cm"])
     return out
 
 
@@ -1571,13 +1593,17 @@ def _evaluate_candidate(
         drop_above_grasp_tip_cm=s.settings.task1_drop_above_cm,
         held_footprint=held,
         attached=_attached_for_drop(s, grasp_closed_c),
+        allow_collision_fallback=bool(
+            dict(getattr(s.settings, "neighbor_contact_ok", {}) or {}).get("allow_collision_fallback", True)),
         **({"upright_max_tilt_deg": s.spec.upright_drop_max_tilt_deg}
            if s.spec.upright_drop_max_tilt_deg is not None else {}),
         **_lying_release_kwargs(s),
     )
     if not drop_cand.ok:
         s.drop_stage = "failed"
-        raise PlanError(f"놓기 계획 실패: {drop_cand.reason}")
+        blockers = tuple(getattr(drop_cand, "_blockers", ()) or ())
+        who = (" (막은 " + ", ".join(f"이웃 '{n}'" for n in blockers) + ")") if blockers else ""
+        raise PlanError(f"놓기 계획 실패: {drop_cand.reason}{who}")
     s.drop_stage = "ok"
 
     pre_insert_q = _plan_rim_insert(s, open_cand, closed_cand, pad_z_cand, j5_deg, open_off, tilts)
@@ -1747,6 +1773,8 @@ def _assemble_steps(
         MoveStep("carry", "색종이 위 운반", tuple(above_q)),
         MoveStep("drop", "놓는 높이 하강", tuple(drop_q)),
         MoveStep("drop", "집게 열기", tuple(drop.drop_open_servo), settle=True),
+        *((MoveStep("retreat", "손가락 빼기(집게 축 방향)", tuple(drop.retreat_pre_servo)),)
+          if getattr(drop, "retreat_pre_servo", ()) else ()),
         MoveStep("retreat", "수직 후퇴", tuple(retreat_q)),
         MoveStep("retreat", "대기 자세", park),
     )

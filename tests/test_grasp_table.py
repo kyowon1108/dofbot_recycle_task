@@ -92,6 +92,17 @@ def test_wide_carton_does_not_fall_through_to_paper_compression() -> None:
 
 
 def test_snack_bag_center_then_exact_edge_when_excluded() -> None:
+    from _edge_pinch_on import edge_pinch_enabled
+
+    ctx = edge_pinch_enabled()
+    ctx.__enter__()  # 2026-12-12 실기 설정은 꺼짐 — 기능 시험에서만 켠다
+    try:
+        _test_snack_bag_center_then_exact_edge_when_excluded_body()
+    finally:
+        ctx.__exit__(None, None, None)
+
+
+def _test_snack_bag_center_then_exact_edge_when_excluded_body() -> None:
     bag = _obj("snack_bag", "flat_pouch", "vinyl", (8.5, 12.0, 3.5))
     center = _spec(bag)
     edge = _spec(bag, exclude=("center_enclose",))

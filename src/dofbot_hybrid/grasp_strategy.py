@@ -379,6 +379,10 @@ def _pick_upright_straight_rim_target(
     narrow = min(float(obj.width_cm), float(obj.length_cm))
     off = max(1.2, 0.5 * narrow - 0.45)
     rx, ry = round(cx - off * ux, 2), round(cy - off * uy, 2)
+    if math.hypot(rx, ry) < RADIUS_MIN_CM:
+        # 2026-12-12 Task1·Task2 실기: 베이스 가까운 세운 요플레(반경 10.9cm)의 베이스 쪽 벽(반경 8.8cm)은 IK 해가 없어
+        # 입구 집기를 포기했다. 같은 위치에서 거의 수직(기울기 12°) 자세는 패드 z 3~7cm까지 닿으므로 바깥쪽 벽을 잡는다.
+        rx, ry = round(cx + off * ux, 2), round(cy + off * uy, 2)
     yaw_deg = round(math.degrees(math.atan2(ry - cy, rx - cx)) % 180.0, 1)
     return (rx, ry), yaw_deg, pad_z
 
@@ -1013,7 +1017,13 @@ def _task1_horizontal_carton_side(
     yaw = (base_angle(*spec.target_xy_cm) - j5) % 180.0
     w, length = sorted((obj.width_cm, obj.length_cm))
     width = PaperPackPolicy.eff_width_cm(w, length, yaw, obj.grasp_yaw_deg)
-    if width > open_gap_cm - PaperPackPolicy.side_eff_margin_cm():
+    # 수평 옆잡기 실측 상한: 넓은 열림 간격(사용자 확인 6.6cm)은 자로 잰 값이 아니다. 2026-12-12 세운 팩 9회 기록에서 수평 유효 폭
+    # 5.82·5.95cm는 잡혔고 6.06~6.10cm는 모두 빈손(대각선으로 모서리에 걸림, 추정) → 상한을 넘으면 팩 면에 맞춘 J5로 돌린다.
+    h_max = OverhaulConfig.section("paper_pack").get("task1_side_horizontal_max_eff_width_cm")
+    limit = open_gap_cm - PaperPackPolicy.side_eff_margin_cm()
+    if h_max is not None:
+        limit = min(limit, float(h_max))
+    if width > limit:
         return _task1_rotated_carton_side(spec)
     # 기존 팩 닫기 폭 범위·유효폭 보정. 복합 피치에서의 실제 폭 검사는 IK 단계에서도 반복한다.
     close = max(PaperPackPolicy.lying_min_close_cm, min(width - 0.3, PaperPackPolicy.lying_max_close_cm))
@@ -1126,9 +1136,28 @@ def task1_grasp_candidates(
                 and not _is_wide_horizontal_side(narrow_spec)
             ):
                 candidates.append(narrow_spec)
+                candidates.extend(_rotated_side_pad_fallbacks(obj, narrow_spec))
+        elif obj.known_object == "paper_pack" and spec.grasp_primitive == "side_enclose":
+            # 회전 J5 옆잡기(수평 유효 폭 상한 초과): 패드 7cm는 정렬 J5에서 '제자리 닫힘' 접촉 J6가 커져 집게 몸체가 팩에
+            # 들어간다고 판정되는 자리가 많다 → 더 높은 패드도 후보로 둔다(2026-12-12 6차 실기 팩 yaw 81°: 패드 7cm 0/4,
+            # 8cm J5 38°, 9cm J5 38°·51° 계획 통과, 오프라인).
+            candidates.extend(_rotated_side_pad_fallbacks(obj, spec))
     return tuple(
         replace(spec, reason=f"Task1 {obj.known_object}: {spec.reason}") for spec in candidates
     )
+
+
+def _rotated_side_pad_fallbacks(obj: DetectedObject, spec: GraspTargetSpec) -> list[GraspTargetSpec]:
+    """회전 J5 옆잡기의 더 높은 예비 패드 후보(`paper_pack.task1_side_wide_open.pad_z_fallback_cm` + 꼭대기 − 3cm)."""
+    side_cfg = OverhaulConfig.section("paper_pack").get("task1_side_wide_open") or {}
+    default_pad = round(max(PaperPackPolicy.standing_side_min_pad_z_cm,
+                            float(obj.height_cm) - PaperPackPolicy.standing_side_height_offset_cm), 2)
+    pads = [float(v) for v in side_cfg.get("pad_z_fallback_cm", ())] + [default_pad]
+    out: list[GraspTargetSpec] = []
+    for pz in pads:
+        if pz > float(spec.pad_z_cm) + 1e-6 and pz <= float(obj.height_cm) and all(abs(c.pad_z_cm - pz) > 1e-6 for c in out):
+            out.append(replace(spec, pad_z_cm=round(pz, 2), reason=f"{spec.reason} (예비 패드 {pz:.1f}cm)"))
+    return out
 
 
 def task1_taught_carton_spec(
