@@ -188,7 +188,13 @@ def _plan_yakult_slant(target: DetectedObject, others, start: Sequence[float], s
     ux, uy = x / r, y / r
     yaw = (base_angle(x, y) - 90.) % 180.
     tilts = tuple(float(t) for t in c.get("tilt_hints_deg", (43.0,)))
-    for pad_z in c.get("pad_z_cm", (6.0,)):
+    # 2026-12-12 21:18 Test2 작은 야쿠르트(추정 높이 5.7cm) 실기: 고정 패드 z 6.0cm(Task1 8.5cm 병 기준)가 병 꼭대기보다
+    # 높아 빈손 닫힘 2회. 패드 높이는 기준 병 높이에 대한 비율로 줄인다(기준 이상이면 그대로).
+    ref_h = float(c.get("ref_height_cm", 0.0) or 0.0)
+    h = float(getattr(target, "height_cm", 0.0) or 0.0)
+    scale = min(1.0, h / ref_h) if (ref_h > 0.0 and h > 0.0) else 1.0
+    for pad_z_raw in c.get("pad_z_cm", (6.0,)):
+        pad_z = round(float(pad_z_raw) * scale, 2)
         for past in c.get("past_axis_cm", (0.0,)):
             spec = gs.GraspTargetSpec(
                 "center_enclose", (x + ux * float(past), y + uy * float(past)), float(pad_z),
