@@ -148,7 +148,8 @@ def _footprint_overlaps_mat(
     꼭짓점이 구역 안에 있거나(종전), 외곽선 선분이 구역 사각형을 가로지르거나, 구역 중심이 다각형 안에 있으면 덮는다(D4).
     큰 비닐처럼 꼭짓점은 모두 색종이 밖인데 변이 색종이를 가로지르는 경우를 잡는다.
     """
-    if not footprint_cm:
+    # 발자국이 numpy 배열로 올 수 있다(2026-12-12 Task2 4물체 실기: 배열 진리값 ValueError로 판 중단).
+    if footprint_cm is None or len(footprint_cm) == 0:
         return False
     pts = [(float(p[0]), float(p[1])) for p in footprint_cm if len(p) >= 2]
     ex, ey = hx + 0.5, hy + 0.5
@@ -195,7 +196,8 @@ def _footprint_overlaps_sheet(
     sheet_half_cm: Mapping[str, Tuple[float, float]],
 ) -> Optional[str]:
     """다각형 외곽선(예: 큰 비닐 자락)이 타 색종이 위를 일부라도 덮고 있으면 해당 색종이 재질을 반환한다."""
-    if not footprint_cm:
+    # 발자국이 numpy 배열로 올 수 있다(2026-12-12 Task2 4물체 실기: 배열 진리값 ValueError로 판 중단).
+    if footprint_cm is None or len(footprint_cm) == 0:
         return None
     for mat, (sx, sy) in sheet_centers_cm.items():
         hx, hy = sheet_half_cm[mat]
@@ -582,7 +584,7 @@ def _covers_placed_drop(obj: DetectedObject, fp: Any,
     """
     if placed_drop_spots is None:
         return True
-    if not fp or len(fp) < 3:
+    if fp is None or len(fp) < 3:
         return False
     pts = [(float(p[0]), float(p[1])) for p in fp]
     return any(m == obj.material and _point_in_polygon(float(x), float(y), pts) for m, x, y in placed_drop_spots)
