@@ -1,0 +1,16 @@
+{
+  "gripper_dilate_px": 5,
+  "freeze_overlap_ratio": 0.15,
+  "match_radius_cm": 4.0,
+  "match_overlap_ratio": 0.35,
+  "origin_presence_radius_cm": 3.5,
+  "_basis": {
+    "gripper_dilate_px": "1296×972 원본, 760×440 가상 직하방 각 래스터에서 외곽 여유 5px. 오프라인 검증용 초기값이며 실기 정합 미확인.",
+    "freeze_overlap_ratio": "팽창 여유만 닿은 경우에도 영역의 15% 이상이면 고정하는 초기값. 팽창 전 실루엣과 직접 겹치면 비율 무관.",
+    "match_radius_cm": "가려진 추정점과 마지막 안정점의 연결 탐색 반경. 지터에 대응하는 초기값이며 실기 미확인.",
+    "match_overlap_ratio": "가려진 마스크 중심이 크게 이동했을 때 더 작은 마스크 기준 교집합 비율의 초기값.",
+    "origin_presence_radius_cm": "run_real_round.py 기존 놓기 검증의 원자리 잔류 반경 3.5cm.",
+    "hidden_overlap_ratio": "2026-12-11 실기: 팔 옆 세운 팩 투영이 대기 자세 실루엣에 조금만 닿아도 대상에서 빠짐. 비율 0.15(freeze_overlap_ratio와 같은 초기값) 초과일 때만 가림 제외. 실측 겹침 비율은 로그('팔 실루엣 겹침')로 확인 예정(미확인)"
+  },
+  "hidden_overlap_ratio": 0.15
+}

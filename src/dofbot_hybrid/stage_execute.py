@@ -26,6 +26,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from .arm_ports import ArmPort, FramePort, MoveAck, _valid_state
 from .collector import EpisodeRecorder
+from .grasp_policies import EmptyGraspDetectionPolicy
 from .config import get_arm_profile
 from .move_faults import (
     FATAL,
@@ -55,6 +56,9 @@ from .orch_settings import (
     OrchestratorSettings,
     Servo,
 )
+from .pipeline.catalog import ARRIVAL, CARRY, DEADLINE, RECOVERY, REGRASP, WRIST, Policy
+from .pipeline.decision_log import NullSink, RoundDecisionLog
+from .pipeline.stages import PIPELINE
 from .recording import RecordStats, _PhaseTicker, rec_finish, rec_start
 from .safety import Obstacle, check_pose, check_segment
 from .stage_plan import MoveStep, PickPlan, PlanError, move_ms, plan_regrasp
@@ -74,11 +78,13 @@ _TARGET_MAY_REMAIN_PHASES: Tuple[str, ...] = ("approach", "grasp", "lift")
 
 
 def _empty_check_applies(plan: PickPlan) -> bool:
-    """빈손 판정 대상: 단단한 몸통 파지이고 압축성 재질이 아니며 닫기 목표가 EMPTY_CLOSE_MIN_CMD_DEG 이상."""
-    return (
-        plan.strategy_primitive in _EMPTY_CHECK_PRIMITIVES
-        and plan.target.material not in COMPRESSIBLE_MATERIALS
-        and plan.close_deg >= EMPTY_CLOSE_MIN_CMD_DEG
+    """빈손 판정 대상: 단단한 몸통 파지이고 압축성 재질이 아니며 닫기 목표가 EMPTY_CLOSE_MIN_CMD_DEG 이상.
+
+    강체 종이팩(`paper_pack`)은 재질이 'paper'여도 압축성 예외에서 빼고 측면 파지도 포함한다(D3,
+    `grasp_policies.EmptyGraspDetectionPolicy`): 허공에서 닫히면 운반하지 않고 즉시 재파지/실패로 전환한다.
+    """
+    return EmptyGraspDetectionPolicy.applies(
+        plan, compressible_materials=COMPRESSIBLE_MATERIALS, min_cmd_deg=EMPTY_CLOSE_MIN_CMD_DEG
     )
 
 
@@ -121,6 +127,9 @@ class PickResult:
     regrasps: int = 0  # 빈손 닫힘 뒤 실행한 제자리 재파지 수
 
 
+RELEASE_WIGGLE_DEG = 35.0  # 놓기 뒤 컵 걸림 시 손목(J5) 흔들기 폭(°). 실측 전 추정값
+
+
 class PickAbort(RuntimeError):
     """물체 1개 실행 중단 신호. fatal=True면 판 중단(라), 아니면 그 물체만 포기."""
 
@@ -153,6 +162,7 @@ class _StepRunner:
         round_deadline: Optional[float] = None,
     ):
         self.orch, self.arm, self.settings = orch, orch.arm, orch.settings
+        self._decisions = orch.decision_log.active()
         self.plan, self.res, self.ticker = plan, res, ticker
         self.prev: Servo = tuple(float(v) for v in start)
         self.park: Servo = tuple(plan.steps[-1].servo_deg)
@@ -213,6 +223,8 @@ class _StepRunner:
             cur = tuple(g)
         last_step, last_g, last_tol = items[-1]
         self.last_phase = items[0][0].phase
+        if self._decisions is not None:
+            self._decisions.phase(self.last_phase)
         if self.ticker is not None:
             self.ticker.set_target(items[0][0].phase, last_g)
         try:
@@ -354,6 +366,8 @@ class _StepRunner:
         self._guard_stop()
         ms = move_ms(self.prev, goal, self.settings)
         self.last_phase = step.phase
+        if self._decisions is not None:
+            self._decisions.phase(step.phase)
         if self.ticker is not None:
             self.ticker.set_target(step.phase, goal)
         self.res.commands.append((step.label, goal, ms))
@@ -375,12 +389,20 @@ class _StepRunner:
         ack = self._call(step, goal, send)
         fault = self._classify(ack)
         if fault.kind in RETRYABLE_KINDS:
+            if self._decisions is not None:
+                self._decisions.failure(RECOVERY, fault.detail, f"{step.label} 복구 후 재시도")
             ack, fault, goal = self._recover(step, goal, send, fault)
         if not fault.proceed:
             raise PickAbort(f"'{step.label}'({step.phase}) 이동 실패: {fault.detail}", fatal=fault.fatal)
         if fault.kind != OK:
             self._warn(step, fault)
         self._commit(goal, ack, fault, track_actual=track_actual)
+        if self._decisions is not None and (track_actual or step.phase in ("grasp", "drop")):
+            raw = ack.raw or {}
+            if isinstance(stopped := raw.get("stopped_deg"), (float, int)):
+                self._decisions.j6(step.label, float(stopped), "stopped_deg")
+            elif (actual := fault.actual_deg) is not None:
+                self._decisions.j6(step.label, float(actual[5]), "actual_deg")
         self.res.moves_done += 1
         if step.settle and self.settings.settle_s > 0:
             self.orch.sleep(self.settings.settle_s)
@@ -474,14 +496,23 @@ class PickExecutor:
     pre_insert_check_fn: Optional[Callable[[PickPlan, Tuple[Optional[bytes], Optional[bytes]]], Tuple[bool, str]]]
     test_lift_check_fn: Optional[Callable[[PickPlan, float, Tuple[Optional[bytes], Optional[bytes]]], Tuple[bool, str]]]
     carry_check_fn: Optional[Callable[[PickPlan, Tuple[float, ...], float], Tuple[bool, str]]]
+    # 놓기 뒤 컵 걸림 확인(누운 컵 림 파지 전용): (계획, 현재 자세) → (놓였음, 사유). None이면 확인 안 함.
+    release_check_fn: Optional[Callable[[PickPlan, Tuple[float, ...]], Tuple[bool, str]]] = None
     sleep: Callable[[float], None]
     clock: Callable[[], float]
     stop_event: threading.Event
     log: List[str]
+    decision_log: RoundDecisionLog | NullSink = NullSink()
 
     def _note(self, msg: str) -> None:
         self.log.append(msg)
         LOG.info(msg)
+
+    def _record_check(self, policy: Policy, ok: bool, reason: str, fallback: str) -> None:
+        if (decisions := self.decision_log.active()) is not None:
+            decisions.policy(policy, "통과" if ok else "거부", reason)
+            if not ok:
+                decisions.failure(policy, reason, fallback)
 
     # --- 녹화기 격리 호출(본문은 recording) -----------------------------------
     def _rec_start(self, plan: PickPlan, stats: RecordStats) -> bool:
@@ -544,10 +575,14 @@ class PickExecutor:
             res.success = res.motion_ok
             if res.motion_ok and self.success_fn is not None:
                 try:
-                    res.success = bool(self.success_fn(done_plan))
+                    res.success = PIPELINE.verification.run(self.success_fn, done_plan)
                 except Exception as exc:
                     res.success = False
                     res.reason = f"성공 판정 예외: {exc}"
+                if (decisions := self.decision_log.active()) is not None:
+                    decisions.verified(res.success, res.reason, overwrite=False)
+                    if not res.success:
+                        decisions.failure(ARRIVAL, decisions.verification_reason(res.reason), "기존 판 재시도 정책")
         note = f"{res.reason} | 경고 {len(res.warnings)}건" if res.warnings else res.reason
         if res.profile != self.settings.profile:
             note += f" | 프로필 {res.profile}({plan.plan_note})"
@@ -620,8 +655,11 @@ class PickExecutor:
         고른 계획은 `run.plan`·`res.plan`에 반영한다. 실행은 호출 경로가 한다(재파지 이동은 모두 grasp phase)."""
         st = self.settings
         res = run.res
+        decisions = self.decision_log.active()
         n = run.regrasps + 1
         if n > st.regrasp_max_attempts or not st.regrasp_variants:
+            if decisions is not None:
+                decisions.failure(REGRASP, "재파지 횟수 소진 또는 변형 없음", "기존 빈손 처리")
             return None
         current: Servo = tuple(float(v) for v in run.prev[:5]) + (float(actual_j6),)
         fails: List[str] = []
@@ -634,6 +672,8 @@ class PickExecutor:
                 fails.append(str(exc))
         if new_plan is None:
             self._note(f"재파지 {n}/{st.regrasp_max_attempts} 생략(통과하는 변형 없음 → 기존 빈손 처리): " + " / ".join(fails))
+            if decisions is not None:
+                decisions.failure(REGRASP, " / ".join(fails), "통과 변형 없음 → 기존 빈손 처리")
             return None
         regrasp_ms = rest_ms = 0
         q = current
@@ -664,14 +704,22 @@ class PickExecutor:
         )
         if budget is not None and elapsed + total_est_s > budget:
             self._note(f"{msg} → 예산 초과 추정, 재파지 생략")
+            if decisions is not None:
+                decisions.failure(REGRASP, msg, "물체 예산 초과 추정 → 재파지 생략")
             return None
         if global_rem is not None and total_est_s > global_rem:
             self._note(f"{msg} → 판 남은 시간 부족({global_rem:.1f}s), 재파지 생략")
+            if decisions is not None:
+                decisions.failure(REGRASP, msg, "판 남은 시간 부족 → 재파지 생략")
             return None
         self._note(msg)
         run.regrasps = res.regrasps = n
         run.plan = res.plan = new_plan
         res.moves_total += sum(1 for s in new_plan.steps if s.phase == "grasp")
+        if decisions is not None:
+            decisions.policy(REGRASP, "채택", msg, estimated_s=total_est_s, variant=new_plan.regrasp_variant)
+            decisions.failure(REGRASP, "빈손 닫힘", new_plan.regrasp_variant)
+            decisions.plan(new_plan)
         return new_plan
 
     # --- 순차 경로 ----------------------------------------------------------
@@ -680,6 +728,8 @@ class PickExecutor:
         검사 콜백 예외는 경고 후 계속(`_guarded_check`). 빈손 판정은 응답에 `stopped_deg`(서버 집게 정지각)가 있을 때만 한다
         (SimulatedArm 기본 응답은 실측 = 목표라 판정 근거가 없다). 이동 실패 분류·복구·중단은 `_StepRunner`가 맡는다(PickAbort)."""
         if run.round_deadline is not None and float(self.clock()) >= float(run.round_deadline):
+            if (decisions := self.decision_log.active()) is not None:
+                decisions.failure(DEADLINE, "판 제한 시간 초과로 실행 생략")
             return False, "판 제한 시간 초과로 실행 생략"
         res = run.res
         park = run.park
@@ -706,6 +756,7 @@ class PickExecutor:
                     "손목 재확인 콜백 예외(계속 진행): %s",
                     "wrist_err",
                 )
+                self._record_check(WRIST, ok_w, why_w, "대기 자세 직행")
                 if not ok_w:
                     res.failure_mode = str(why_w or "wrist_abort")
                     run.joints(MoveStep("retreat", "대기 자세", park), park)
@@ -768,6 +819,7 @@ class PickExecutor:
                     "운반 비차폐 확인 콜백 예외(계속 진행): %s",
                     "carry_err",
                 )
+                self._record_check(CARRY, ok_c, why_c, "집게 열기 후 대기 자세")
                 if not ok_c:
                     res.failure_mode = str(why_c or "empty_close")
                     open_then_park()
@@ -821,6 +873,8 @@ class PickExecutor:
                        retreat_steps: Sequence[MoveStep], grasp_tol: float) -> _Stop:
         """접근: 0..k-1 위 대기 / 림 진입 대기(거칠게), 필요 시 마지막 하강 전 손목 재확인(D), 집기 하강(정밀)."""
         if run.round_deadline is not None and float(self.clock()) >= float(run.round_deadline):
+            if (decisions := self.decision_log.active()) is not None:
+                decisions.failure(DEADLINE, "판 제한 시간 초과로 접근 생략")
             return False, "판 제한 시간 초과로 접근 생략"
         res = run.res
         for ap_step in approach_steps[:-1]:
@@ -833,6 +887,7 @@ class PickExecutor:
                 "손목 재확인 콜백 예외(계속 진행): %s",
                 "wrist_err",
             )
+            self._record_check(WRIST, ok_w, why_w, "대기 자세 직행")
             if not ok_w:
                 res.failure_mode = str(why_w or "wrist_abort")
                 run.joints(retreat_steps[-1], run.park, tol=COARSE_MOVE_TOL_DEG)
@@ -935,6 +990,7 @@ class PickExecutor:
                 "운반 비차폐 확인 콜백 예외(계속 진행): %s",
                 "carry_err",
             )
+            self._record_check(CARRY, ok_c, why_c, "기존 안전 복귀")
             if not ok_c:
                 run.res.failure_mode = str(why_c or "empty_close")
                 run.safe_retreat(actual_j6, lift_first=False)
@@ -948,5 +1004,31 @@ class PickExecutor:
         run.gripper(drop_open, drop_open.servo_deg, tol=COARSE_MOVE_TOL_DEG)  # 집게 열기
 
     def _fast_retreat(self, run: _StepRunner, retreat_steps: Sequence[MoveStep]) -> None:
-        """후퇴 → 대기(/stream 동일 phase 연쇄, 거부되면 한 점씩)."""
-        run.chain([(s, s.servo_deg, COARSE_MOVE_TOL_DEG) for s in retreat_steps])
+        """후퇴 → 대기(/stream 동일 phase 연쇄, 거부되면 한 점씩).
+
+        누운 컵 림 파지('컵 빼기' 단계가 있음)는 빼기·수직 후퇴 뒤 대기 자세 전에 컵이 집게에 걸렸는지 본다.
+        걸렸으면 손목을 좌우로 한 번 흔들고 다시 본다. 그래도 걸렸으면 대기 자세로 가지 않고 판을 멈춘다
+        (2026-12-11 실기: 걸린 컵을 단 채 대기 자세로 가 카메라를 가렸다)."""
+        steps = list(retreat_steps)
+        unhook = bool(steps) and steps[0].label.startswith("컵 빼기")
+        check = self.release_check_fn
+        if not (unhook and check is not None and len(steps) >= 3):
+            run.chain([(s, s.servo_deg, COARSE_MOVE_TOL_DEG) for s in steps])
+            return
+        run.chain([(s, s.servo_deg, COARSE_MOVE_TOL_DEG) for s in steps[:-1]])
+        up = tuple(float(v) for v in steps[-2].servo_deg)
+        ok, why = _guarded_check(lambda: check(run.plan, up), "컵 걸림 확인 콜백 예외(계속 진행): %s", "release_err")
+        if not ok:
+            run.res.warnings.append(f"놓기 뒤 컵 걸림 의심({why}) → 손목 흔들기")
+            amp = float(RELEASE_WIGGLE_DEG)
+            lo, hi = run._limits[4]
+            j5 = float(up[4])
+            a = up[:4] + (min(hi, j5 + amp),) + up[5:]
+            b = up[:4] + (max(lo, j5 - amp),) + up[5:]
+            wig = MoveStep("retreat", "컵 빼기(손목 흔들기)", a)
+            run.chain([(wig, a, COARSE_MOVE_TOL_DEG), (wig, b, COARSE_MOVE_TOL_DEG), (wig, up, COARSE_MOVE_TOL_DEG)])
+            ok, why = _guarded_check(lambda: check(run.plan, up), "컵 걸림 확인 콜백 예외(계속 진행): %s", "release_err")
+            if not ok:
+                run.res.failure_mode = "cup_hung"
+                raise PickAbort(f"놓기 뒤 컵이 집게에 걸림({why}) → 카메라 가림 방지로 대기 자세 복귀 중단", fatal=True)
+        run.chain([(steps[-1], steps[-1].servo_deg, COARSE_MOVE_TOL_DEG)])

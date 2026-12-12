@@ -1,27 +1,573 @@
 {
+  "dashboard_display_hold": {
+    "enabled": true,
+    "hold_xy_cm": 1.0,
+    "hold_yaw_deg": 10.0,
+    "confirm_frames": 3,
+    "match_cm": 3.0,
+    "_basis": "2026-12-11 대시보드 3D 지도 흔들림(팔 정지 8회 실측: 중심 0.2~0.7cm, 누운 팩 높이 5.0↔3.5cm, 방향 156↔162°). 표시값만 붙잡음(dashboard/display_stabilizer.py). 값은 실측 흔들림보다 약간 큰 추정값"
+  },
+  "yolo_weights": "models/yolo/seg26m_v14_kindpose_best.pt",
+  "_yolo_weights_basis": "2026-12-11 사용자 결정으로 v14c를 기본으로 설정. 새 비스듬 시점 평가 20장(conf 0.55): v13과 v14c 모두 120/120 재질 100%, 마스크 IoU 0.922→0.956, v14c 11클래스 98.3%(세운 팩 2개 누움 오판). 옛 직하방 검출은 109/110→107/110. 출처 experiments/20261211_yolo_kindpose/README.md. 이 키에 _yolo_weights_v13_rollback 값을 넣으면 기존 재질 전용 모델로 복귀한다. 실기 미확인.",
+  "_yolo_weights_v13_rollback": "models/yolo/seg26m_v13_oblique_best.pt",
+  "_yolo_weights_v13_basis": "새 비스듬 시점 v13: v12에서 Colab L4 30epoch(freeze 10, lr0 0.002, 새 시점 34장×5 + 기존 435장). 평가 20장 v12 118/120·중복 2·seg mAP50-95 0.913 → v13 120/120·중복 0·0.926. 옛 직하방 v12 108/110→v13 109/110. 이전 모델: models/yolo/seg26m_v12_task1_best.pt (2026-12-10 종이팩·초코파이 보강)와 models/yolo/seg26m_v10_best.pt.",
+  "kindpose_geometry": {
+    "enabled": false,
+    "_enabled_basis": "2026-12-12 사용자 결정: Task1·Task2 모두 자세는 YOLO 클래스가 최종. 기하(사선 3D 모형 맞춤)는 높이·크기 측정에만 쓰고 자세를 덮어쓰지 않는다. 오늘 실기 집계: 서 있는 요플레를 YOLO는 31번 전부 standing, 기하는 전부 lying으로 봄(Task2에서 18번 기하 채택으로 오판). 알려진 위험: 누운 야쿠르트를 YOLO가 standing으로 본 사례(Task1 real_t1a, 학습 자료의 누운 병 6개) — 이때는 기하가 맞았다.",
+    "min_iou": 0.75,
+    "max_hidden_frac": 0.18,
+    "min_pose_iou_margin": 0.025,
+    "min_cuboid_iou_margin": 0.05,
+    "carton_standing_min_ratio": 1.15,
+    "carton_lying_max_ratio": 0.75,
+    "yolo_final_kinds": ["cup"],
+    "_yolo_final_kinds_basis": "2026-12-12 요플레 컵은 지름·높이가 6.0~6.7cm로 비슷해 서 있든 누워 있든 기하 맞춤 발자국이 거의 같다(Task2 실기 real_t2c: 서 있는 컵을 11번 중 7번 '기하 채택'으로 누움 판정, 같은 날 Task1 대시보드에서도 서 있는 컵을 누움으로 표시해 사용자 지적). 컵은 기하로 YOLO 자세를 뒤집지 않는다. 병(야쿠르트)은 길쭉해 기하가 가를 수 있어 유지(같은 날 Task1 실기: 누운 야쿠르트를 YOLO가 서 있다고 봤고 기하가 누움으로 바로잡음, 사용자 확인)."
+  },
+  "_kindpose_geometry_basis": "강한 형상 이견에서만 YOLO 자세를 덮어쓴다. 최소 IoU 0.75와 가림 18%는 기존 일반 맞춤 0.55·22%보다 보수적인 초깃값(추정). IoU 차 0.025는 oblique_view.json의 컵 자세 근거, 고정 직육면체 0.05는 fit_cuboid_postures_3d의 이견 동률 범위. 팩 높이/발자국 장변 비는 기존 세움 1.15를 채택하고, 누움은 규격 3.5~5/12보다 여유 있는 0.75까지 인정한다(추정). 두 문턱 사이와 높이 후보 범위가 문턱을 넘나들 때는 YOLO 유지.",
+  "kindpose_duplicate_mask_iou": 0.85,
+  "_kindpose_duplicate_mask_iou_basis": "평가 img_0004·img_0006에서 같은 팩·병에 서로 다른 자세 검출이 중복되어 파지 시 유령 장애물이 될 수 있다. 같은 종류의 서로 다른 클래스에서 실제 두 마스크가 IoU 0.85 이상일 때만 고신뢰 하나를 유지한다. 독립 물체 오합침 위험은 실기 미확인.",
+  "cup_vertical_conflict": {
+    "enabled": true,
+    "min_iou": 0.80,
+    "min_iou_margin": 0.055,
+    "max_hidden_frac": 0.08,
+    "_geometry_basis": "2026-12-12 첫 프레임 조정셋: 다른 조 컵의 양 자세 중복 2장에 3D IoU 0.904~0.915, 다음 컵 원형과 차 0.089~0.096. 0.80/0.055는 진단용 초기 문턱(추정). 가림 8%는 oblique_view.json의 기존 림 신뢰 상한. 세움·뒤집힘 YOLO 마스크가 겹친 경우에만 쓰고 누움이 우세하거나 신뢰 부족이면 보류한다.",
+    "inner_radius_fraction": 0.50,
+    "face_sample_grid": 41,
+    "min_sample_span_px": 12,
+    "min_median_gray": 30,
+    "closed_max_contrast": 0.05,
+    "open_min_contrast": 0.09,
+    "open_max_contrast": 0.35,
+    "_image_basis": "2026-12-12 첫 프레임 조정셋에서 3D 윗면 안쪽 절반 반지름의 명암 대비가 열린 입구 0.112~0.175, 단색으로 막힌 바닥 0.010~0.017. 낮은 명암은 평탄한 바닥, 중간 명암은 보이는 안쪽 벽의 간접 단서다. 강한 그림자·무늬, 저조도(중앙값 30 미만), 작은 투영(짧은 축 12px 미만)은 보류한다. 41×41 표본 격자·문턱은 초기값(추정), 조명·컵 규격이 다른 실기 미확인."
+  },
+  "standing_box_pouch_guard": {
+    "enabled": true,
+    "min_footprint_aspect": 1.75,
+    "min_box_height_cm": 7.0,
+    "min_box_iou": 0.8,
+    "reinterpret_class": "carton_standing",
+    "test2_defer_to_material_judge": true,
+    "_test2_basis": "2026-12-11 사용자 방향 지시: Test2는 처음 보는 물체의 재질을 CLIP이 정하고, Task1 물체로 확인된 것만 YOLO 종류·이름 규칙을 쓴다. Test2(DetectorFactory yolo_clip이 LiveRibbonDetector.pouch_guard_defer_to_judge=True로 켬)에서는 YOLO snack_bag(초코파이) 검출의 1차 투영 길이/폭 비가 min_footprint_aspect 이상이면 Task1 물체로 인정하지 않고 재질 other·종류/규격 이름 없음으로 넘겨 yolo_clip CLIP 판정(대시보드 Task2도 other에 CLIP 실행)을 받게 한다. 종이로 강제하지 않는다. 세운 상자 조건(min_box_height_cm·min_box_iou)은 Test2에서는 판정이 아니라 높이·자세 기하에만 쓴다. Task1(yolo)은 종전처럼 세운 상자까지 확인될 때만 reinterpret_class로 바꾼다. false면 Test2도 Task1과 같다.",
+    "_basis": "2026-12-11 사용자 실기 보고: 세운 빨강·흰 'Picnic' 종이팩(Task2 처음 보는 물체)을 v14가 snack_bag(비닐 0.96)로 보고 초코파이 색 규칙이 flat_pouch 4.5cm를 덮어씀. 재현(.omc/research/picnic_vinyl/REPORT.md): 실측 Picnic 화소를 매트에 붙인 8장 모두 snack_bag_back 0.56~0.96, carton_standing은 0.10~0.19로만 나옴(학습 라벨이 '빨강 많은 비닐=snack_bag'). live_detector._StandingBoxPouchGuard가 YOLO snack_bag(종전 모델은 초코파이 색 규칙)에만, 1차 투영(z=1.2cm) 길이/폭 비 ≥ min_footprint_aspect이고 자유 3D 직육면체 맞춤이 서 있음(tall)·높이 후보 하한 ≥ min_box_height_cm·IoU ≥ min_box_iou·가림 < oblique_view.json max_hidden_frac일 때 reinterpret_class(종이/carton/standing)로 바꾼다. 문턱 근거(비스듬 시점 실사진 experiments/20261211_yolo_oblique/raw 61장 + 20261211_yolo_kindpose/raw_extra 6장, YOLO v14 클래스를 정답 대용): snack_bag 59개 길이/폭 비 1.06~1.55(초코파이 규격 12/8.5=1.41) → 1.75는 최댓값보다 약 13% 여유. 세운 보라 팩 26개 자유 상자 높이 후보 하한 11.0~13.3cm, IoU 0.92~0.98 → 7.0cm는 초코파이 부푼 높이 약 5cm(사용자 관찰)·비닐 실측 4.5cm보다 2cm 이상 높게, IoU 0.80은 붙여넣은 Picnic 0.84~0.89보다 낮은 정상성 하한(추정). 실사진 snack_bag 59개 중 이 규칙에 걸린 것 0개. 한계(미확인): 카메라 직하점 근처의 세운 상자는 길이/폭 비가 1.07~1.68이라 못 잡고, 누운 빨강 팩·접은 초코파이는 검증 자료가 없다. 끄려면 enabled=false."
+  },
+  "proposal_backend": "yolo",
+  "_proposal_backend_basis": "2026-12-10 Task1 기본 초고속 경로 전환: YOLO v12 + Latent v3.1(assist) + task1_known_objects 규격 보정(~0.66s/프레임, VLM/MoGe-2/SAM2 미사용). 롤백: 'hybrid'.",
+  "test2_proposal_backend": "yolo_clip",
+  "_test2_proposal_backend_basis": "2026-12-10 Task2(--test2) 기본 빠른 경로: YOLO v12 1차 + YOLOE-26m-pf 잔여 + Latent v3.1 + 순수 CLIP(무-VLM, ~0.45~0.64s/프레임). 롤백: 'hybrid'.",
   "vlm_yolo_conf_threshold": 0.55,
   "vlm_model_directory": "qwen2.5-vl-3b-instruct",
   "vlm_policy": "legacy",
-  "vlm_backend": "qwen3_mlx_8b",
-  "_vlm_backend_basis": "2026-12-08 연결 경로(Qwen3MLXClassifier→qwen3_mlx_worker.py) 실측: 실기 33크롭 Qwen3-VL-8B(MLX 8bit) 32/33(paper 9/9, vinyl 7/7, plastic 16/16, 빈 색종이 1개만 plastic 오답), 9크롭 9/9. 같은 33크롭에서 qwen25_3b(MATERIAL_LABEL_PROMPT+비닐 형태 재확인) 14/33. 약점: 매트 밖 우리 4종 외 물체 11개 중 10개를 rigid plastic으로 답함(3B는 8/11, 공구 6/6 other) → YOLO other 물체를 VLM에 물을 때 플라스틱으로 넣을 위험. 되돌리기: qwen25_3b. 근거: experiments/20261208_vlm_real_crops/README.md, results_qwen3_mlx_8b.json, results_qwen25_3b_other_objects.json",
+  "vlm_backend": "siglip2_cascade",
+  "_vlm_backend_basis": "2026-12-10 순수 CLIP 전환(무-VLM): Test2 2단계 재질 판정 기본값을 siglip2_cascade(fallback_backend=null, ambiguous_policy='clip_argmax')로 전환해 레거시 Qwen VLM을 사용하지 않는다. 롤백: 'qwen3_mlx_8b' 또는 'qwen25_3b'.",
   "qwen3_mlx": {
     "python": "/Users/kapr/.venvs/dofbot_mlx_vlm/bin/python",
     "model_directory": "qwen3-vl-8b-instruct-mlx-8bit",
-    "prompt": "MATERIAL_PROMPT",
+    "prompt": "OPEN_WORLD_JSON_PROMPT",
     "verify_film": false,
     "max_new_tokens": 12,
     "load_timeout_s": 180,
     "request_timeout_s": 20,
-    "_basis": "2026-12-08 M4 Pro 48GB 실측(experiments/20261208_vlm_real_crops/results_qwen3_mlx_8b.json, results_qwen3_shape_check.json). prompt=MATERIAL_PROMPT: 실기 33에서 32/33, MATERIAL_LABEL_PROMPT는 29/33(plastic 3개를 film으로). verify_film=false: 비닐 형태 재확인은 33·9·외부물체 11에서 정답 변화 0, 평균 +156~182ms(최대 1.77s)만 늘어 끔. 크롭당 지연 평균 0.78~0.85s, 최대 1.13s → request_timeout_s 20은 최대치의 약 17배. 작업자 로드 2.7~5.2s(디스크 캐시가 데워진 상태) → load_timeout_s 180은 외장 exFAT 9.2GB 콜드 읽기 여유(콜드 로드 시간 미확인). 작업자 최대 RSS 10.25GB. max_new_tokens 12는 가장 긴 라벨 'thin plastic film'(3단어)보다 넉넉한 값(최적화 미확인)."
+    "logit_ood": {
+    "_basis": "선택형 open_world_logit. 기본 정책은 legacy 유지. 임계값은 실험용 고정 설정이고 위치 사전은 별도 리뷰 2크롭×14회 순열에서 산출했다. 독립 현장 보정 미확인.",
+    "calibrator": {
+      "tau_reject": -0.75,
+      "tau_accept": 0.75,
+      "yn_accept": 0.5,
+      "prior_bias": {
+        "A": 0.12628855717561516,
+        "B": 0.041561292107437975,
+        "C": 0.011200881211353764,
+        "D": 0.0048483791276803245,
+        "E": 0.003540160455232755,
+        "F": 0.0062361964549539906,
+        "G": 0.004675562728702065,
+        "H": -0.010395134633524261,
+        "I": 0.012959681837096504,
+        "J": 0.01764159602883808,
+        "K": -0.10584128091428502,
+        "L": -0.27638064584087685,
+        "M": 0.06226313716383247,
+        "N": 0.10140161709794482
+      }
+    },
+    "maha_hard_ood": -20.0,
+    "override_margin": 3.0
+  },
+  "_basis": "2026-12-08 M4 Pro 48GB 실측(experiments/20261208_vlm_real_crops/results_qwen3_mlx_8b.json, results_qwen3_shape_check.json). prompt=MATERIAL_PROMPT: 실기 33에서 32/33, MATERIAL_LABEL_PROMPT는 29/33(plastic 3개를 film으로). verify_film=false: 비닐 형태 재확인은 33·9·외부물체 11에서 정답 변화 0, 평균 +156~182ms(최대 1.77s)만 늘어 끔. 크롭당 지연 평균 0.78~0.85s, 최대 1.13s → request_timeout_s 20은 최대치의 약 17배. 작업자 로드 2.7~5.2s(디스크 캐시가 데워진 상태) → load_timeout_s 180은 외장 exFAT 9.2GB 콜드 읽기 여유(콜드 로드 시간 미확인). 작업자 최대 RSS 10.25GB. max_new_tokens 12는 가장 긴 라벨 'thin plastic film'(3단어)보다 넉넉한 값(최적화 미확인)."
   },
   "_basis": "기존 YOLO 임계값 0.55 유지. Test 2(run_real_round.py --test2)는 기본 assist=YOLO other·이 임계값 미만 물체만 로컬 VLM에 묻고 고신뢰 YOLO 라벨은 유지, --test2 --test2-policy force만 모든 물체를 VLM에 다시 묻는다. 임계값 최적화 미확인.",
   "_vlm_policy_basis": "2026-12-08 물체 카드 추가. legacy=기존 QwenMaterialClassifier(재질 질문+비닐 형태 재확인)만, card=물체 이름 객관식→configs/object_card.json 표 매핑, consensus=둘 다 묻고 불일치면 other 보류. 기본 legacy는 기존 동작 유지용. run_real_round.py --object-card가 이 값을 덮어쓴다. 평가: experiments/20261208_object_card/README.md",
   "vlm_override": "low_conf_only",
   "_vlm_override_basis": "2026-12-08 선택 단계 규칙(stage_select._resolve_materials). 선택 단계는 YOLO other·vlm_yolo_conf_threshold 미만 물체만 VLM에 묻는다(run_real_round.py --test2 기본 assist도 같고, --test2-policy force만 문턱 1.01로 모두 묻는다). VLM이 YOLO 색종이 재질(paper/vinyl/plastic)과 다른 재질을 답했을 때 low_conf_only=YOLO 신뢰도가 선택 문턱(settings.vlm_conf_threshold) 미만일 때만 VLM을 따른다, never=YOLO 색종이 재질을 바꾸지 않고 VLM은 YOLO other만 판정한다. VLM 보류(other·파싱 실패·예외)면 어느 값이든 YOLO 색종이 재질로 돌아간다. 근거: experiments/20261208_object_card/README.md 실기 33크롭에서 YOLO v10 라벨 32/33, Qwen2.5-VL-3B 재판정(legacy) 14/33으로 VLM이 YOLO보다 나쁘다. 더 큰 VLM 평가 결과로 다시 정한다(미확인).",
+  "latent_vlm_escalation": {
+    "_basis": "2026-12-09 실기 실패(초코파이 과자봉지: YOLO v10 paper 0.9378 ≥ 0.55라 VLM 미상정, latent v2는 paper→vinyl·OOD로 이견이었으나 shadow 기록만 됨) 대응. YOLO 고신뢰여도 latent가 OOD이거나 재질 최댓값이 YOLO와 다르면(확률 ≥ min_latent_material_prob) HybridSceneDetector가 신뢰도를 vlm_yolo_conf_threshold - demote_margin으로 강등하고 stage_select._resolve_materials가 VLM 재판정 대상으로 승격한다(VisionBridge.classify_with_fallback(test2=True)로 고신뢰 우회 해제). 라벨은 VLM만 바꾼다(latent 단독 재라벨 없음). 승격 대상은 yolo_materials(paper·vinyl) + plastic_enabled일 때 plastic(키 미지정 시 실기 경로 DetectorFactory가 true로 채움, 생성자 직접 호출은 yolo_materials 기준 false). 2026-12-09 Step B 갱신: plastic은 OOD 또는 latent 재질 이견 확률 ≥ 0.70(min_latent_material_prob와 0.70 중 큰 값)일 때만 강등해 VLM에 다시 묻는다(미학습 공구·장난감 플라스틱 오탐 대응). 단 고신뢰 YOLO plastic을 VLM이 paper·vinyl로 바꾸는 하향은 stage_select가 차단해 plastic 라벨을 유지한다(재라벨 규칙 높이 ≤4.8cm가 세운 병 8.4cm보다 낮아지는 접근 충돌 위험, 코드 리뷰 M3). hold_demoted_other: 강등된 물체에 VLM이 명시적 other를 주면 YOLO 라벨로 되돌리지 않고 집기 대상에서 빼며 장애물로만 남긴다. 근거: experiments/20261209_t4_korean_trash/CLAUDE_FINAL_REPORT.md, .omc/handoffs/codex_step_b_vlm_hybrid_brief.md B.1·B.3",
+    "hold_demoted_other": true,
+    "plastic_enabled": false,
+    "_plastic_enabled_basis": "2026-12-10 사용자 결정: Task1(우리 물체)은 YOLO v10이 자세·위치와 무관하게 plastic을 잘 맞히므로 plastic VLM 재질의를 끈다. 근거: .omc/handoffs/agy_carbon_method_review.md(OPEN_WORLD_JSON_PROMPT가 실기 플라스틱 16개 중 5개를 명시적 other로 오답 → hold_demoted_other와 결합 시 집기 포기). 끄면 plastic은 강등·재질의 대상이 아니며 paper·vinyl 재질의는 그대로. Test2(타 팀 물체)에서 켤지는 별도 결정.",
+    "enabled": true,
+    "on_ood": true,
+    "on_material_disagree": true,
+    "yolo_materials": ["paper", "vinyl"],
+    "min_latent_material_prob": 0.5,
+    "demote_margin": 0.01
+  },
   "latent": {
-    "mode": "shadow",
-    "model_dir": "models/latent_distill",
-    "ood_energy_threshold": 1.47321,
+    "mode": "assist",
+    "model_dir": "models/latent_distill_v31_task1",
+    "_promoted_v31_basis": "2026-12-10 v3.1 승격(experiments/20261210_latent_v31/REPORT.md): v3에 Task1 신규 2종 크롭 추가 재학습(A100) + 공구 방향 투영 보정. Mahalanobis 문턱 -11.44755 등 v3 값 그대로 사용. 신규 미학습 8장 OOD 거절 종이팩 7→3, 초코파이 4→0. real_33 33/33, sheet_fp_267 267/267, tools_r8 48/48 유지(공구 48은 보정에도 사용해 독립 검증 미확인). 롤백: model_dir=models/latent_distill_v3_t4_korean",
+    "ood_gate_mode": "mahalanobis",
+    "ood_maha_threshold": -11.44755,
+    "ood_softmax_threshold": 0.3786,
+    "ood_energy_threshold": 2.59998,
+    "_promoted_v3_basis": "2026-12-09 v3 승격(experiments/20261209_t4_korean_trash/CLAUDE_FINAL_REPORT.md): Colab T4(FP16 AMP) DINOv2 ViT-B/14(MoGe-2) LoRA last2, 재질 4 + 자세 6(flat_pouch 추가) + 높이 회귀 헤드, 한국형 번들 8088(AI-Hub 140_val·71362·71385 + real_raw 12-09 + 매트 합성 + gpt-4.1-mini 교사 494건). OOD: 도메인 ID 585 + 12-09 실기 233크롭 그룹 5-fold OOF Mahalanobis 5% 분위수 -11.44755(softmax 0.3786, energy 2.59998은 energy/hybrid 모드 전용). 같은 mahalanobis 게이트 v2→v3: real_33 100→100%, real_33_rot8 재질 100→100%·오거절 5.68→3.41%, lying_cup_78 100→100%, nine_9 100→100%(오거절 11.1→0%), sheet_fp_267 차단 100→100%, tools_r8 차단 100→100%(AUROC 0.9897→0.9894, FPR95 0), 실기 38에피소드 목표 재질 34/34 유지, M4 Pro MPS 33.2→32.3ms. 홀드아웃(20261209_144624 첫 판) 초코파이 3/3 vinyl·flat_pouch·1.99~2.26cm. 롤백: model_dir='models/latent_distill_v2_vitb14_lora', ood_maha_threshold=-10.37719, ood_softmax_threshold=0.44351, ood_energy_threshold=1.47321.",
+    "_promoted_v2_basis": "2026-12-09 P1 파레토 1위 dinov2_vitb14__lora_last2 + 완전 이차형식 Mahalanobis 5-fold OOF 재보정 승격. M4 Pro MPS 31.3ms, real_33 100%, real_33_rot8 100%(오거절 9.47%), lying_cup_78 100%, nine_9 100%, sheet_fp_267 100%, tools_r8_block 100%(maha AUROC 0.9897, FPR95 0.0%). 롤백: model_dir='models/latent_distill', ood_gate_mode='energy' 또는 git checkout main. 근거: experiments/20261208_colab_a100/outputs_v2/p1_pareto_summary.json, recalibration_summary.json. 2026-12-09 추가 전환: ood_gate_mode를 softmax_maha→mahalanobis로 전환 (r33_rot8 오거절 6.64%→2.73%, sheet_fp_rot8 bg_fp_rate=1.0, tools_rot8 OOD 100% 유지, 파란 색종이 위 paper softmax=0.413 오거절 해소).",
     "_basis": "2026-12-08 잠재 분류기 연결(scripts/run_real_round.py --latent, dashboard/server.py 공용 팩토리 build_latent_classifier). mode: off=연결 안 함, shadow=분류만 기록(검출 결과 불변), assist=검출기 보조 규칙. 기본 shadow 근거: .omc/handoffs/solutions-merged-20261208.md 3절 채택안(실기 2판 shadow 로그 확인 후 assist). OOD 정책 is_ood = pred_other OR energy_target < ood_energy_threshold, kNN은 정보용(회전만으로 아는 물체 kNN 0.71~0.73). ood_energy_threshold 1.47321: experiments/20261208_latent_distill/recalibrate_ood.py 실측(recalibrate_ood_result.json) — 번들 도메인 3재질 585크롭 x 회전·반전 8종 LOEO 오거절 ≤2% 동작점(93/4680=1.99%). 같은 조건 기존 thr95_energy 1.95131(ood_stats.npz)은 10.8%, 기존 에너지 AND kNN은 27.3%. 빈 색종이 오검출 2136/2136 차단 유지, 공구 6개 x8 차단은 47/48→12/48로 감소(위험). null이면 ood_stats.npz thr95_energy. is_bg_fp는 이 값과 무관(thr95_energy 기준 유지)."
+  },
+  "siglip2_judge": {
+    "enabled": true,
+    "model": "openai_clip",
+    "_basis": "2026-12-10 순수 CLIP(무-VLM) Test2 기본 판정기 활성화: latent v3.1 is_ood & ~is_bg_fp 및 YOLOE 잔여 other 크롭만 전달한다. fallback_backend=null + ambiguous_policy='clip_argmax'로 VLM 호출을 완전히 껐다. Task1(--test2 미지정)에서는 로드/호출하지 않는다. `model` 키로 `siglip2` | `openai_clip` 전환. 2026-12-10 사용자 지시('무조건 openai clip으로만')로 기본 모델을 openai_clip으로 바꿨다(이전 기본 siglip2). 모델 프리셋의 `id_bucket_phrases_patch`는 공통 id_bucket_phrases에서 해당 버킷 문구만 그 모델용으로 바꾼다.",
+    "models": {
+      "siglip2": {
+        "model_name": "ViT-B-16-SigLIP2-256",
+        "pretrained": "webli",
+        "tau_lse": 0.1,
+        "tau_reject": 0.468591,
+        "tau_accept": 0.572969,
+        "min_material_margin": 0.0,
+        "_basis": "1순위 모델. stage calibration dev AUROC 0.8587(tau_lse=0.1), tau_reject=0.468591(dev ID 5% 분위수 thr_tpr95), tau_accept=0.572969(dev ID 20% 분위수). Mode C 단일 문턱 5개 합격선 전부 통과: real_33 33/33(plastic 16/16), tools 48/48, sheet_fp 267/267, novel_3mat 73/82(CLIP)·75/82(v3), novel_other 37/37, M4 Pro MPS 단건 지연 중앙값 18.47~19.41ms."
+      },
+      "openai_clip": {
+        "model_name": "ViT-B-16-quickgelu",
+        "pretrained": "openai",
+        "score_mode": "softmax_sum",
+        "softmax_scale": 100.0,
+        "none_reject_threshold": 0.65,
+        "accept_prob_min": 0.55,
+        "tta_views": 4,
+        "mask_crop_enabled": false,
+        "_mask_crop_basis": "2026-12-12 18:50 사용자 결정: 사각형(bbox) 크롭 사용. 튜닝에 안 쓴 실기 사진 2장에서 SAM3 윤곽 기준 사각형 4/5·5/5, 윤곽 크롭 3/5·5/5(h01 투명 비닐이 윤곽 크롭에서 종이로 오판 — 비치는 검은 매트 단서가 사라짐, 추정). 개발 60물체에서 윤곽 크롭이 평균 +1~3물체 높았으나 그 셋은 문구 선택에 쓴 자료라 낙관적.",
+        "mask_bg_val": 114,
+        "mask_pad_frac": 0.15,
+        "mask_dilate_px": 4,
+        "tau_lse": 0.05,
+        "tau_reject": 0.6335,
+        "tau_accept": 0.9065,
+        "min_material_margin": 0.15,
+        "prompt_templates": [
+          "a photo of {}.",
+          "a photo of {}, seen from above.",
+          "a top-down photo of {}.",
+          "a close-up photo of {}."
+        ],
+        "_cardboard_snackbox_basis": "2026-12-12 21:35 Task2: 과자 사진 면이 위인 빨간 종이 과자상자를 CLIP이 호일 과자 포장(비닐 0.84)으로 판정(글씨 면은 종이 0.99). 종이 문구가 음료 팩·갈색 골판지만 설명해서다. 인쇄된 과자 종이상자 문구 3개 추가(experiments/20261212_paperbox_clip). 운영 판정기 615크롭 회귀: 3재질 282/301 그대로, 초코파이 접음 35/35·펼침 33/33·누운 컵 78/78·real_33 27/33 그대로, 비닐 정답 117개 판정 변화 0. 바뀐 것은 정답 other 2건(원래 오답, plastic→paper)과 과자상자 앞면 비닐 0.84→종이 0.72. 문구 선택에 진단용 상자 크롭 1장을 봤다(과적합 주의, 우리 세트 회귀 없음으로만 채택).",
+        "id_bucket_phrases_patch": {
+          "paper_sheet": [
+            "a small 3 to 4 cm crumpled ball of A4 waste paper",
+            "a wad of scrunched printer or notebook paper with matte texture",
+            "a crushed sheet of paper rolled into a small ball with sharp creases",
+            "a matte folded scrap paper lump or paper napkin wad"
+          ],
+          "paper_carton": [
+            "a small empty rectangular paper juice box",
+            "a small empty paper milk carton or beverage carton",
+            "an empty tetra pak drink carton lying flat on its broad printed side",
+            "a small empty brick-shaped paperboard drink box with straight edges",
+            "a printed cardboard beverage carton with folded corners and straw hole",
+            "a small empty laminated paper drink box standing upright or lying sideways"
+          ],
+          "cardboard": [
+            "discarded cardboard or folding paper box",
+            "corrugated cardboard box or brown paper box",
+            "folded paperboard packaging box",
+            "a printed paperboard snack or cookie box with straight edges and sharp corners",
+            "a long rectangular folding carton box of biscuits with printed food pictures",
+            "a rigid flat-sided printed paper box of chocolate snacks"
+          ],
+          "plastic_bag": [
+            "a thin plastic grocery bag tied or folded into a small knotted bundle",
+            "a knotted plastic shopping bag with twisted handles and glossy folds",
+            "a crumpled translucent or opaque plastic film bag tied in a knot",
+            "a bunched flexible vinyl bag knotted in the middle",
+            "a folded or tied thin flexible plastic wrap bundle"
+          ],
+          "foil_wrapper": [
+            "a small empty sealed flexible plastic snack bag",
+            "an empty flattened foil cookie or pie wrapper with crimped ends",
+            "a shiny metallized plastic snack pouch with crinkled wrinkles",
+            "a small empty crinkly chip bag or candy wrapper"
+          ],
+          "pet_bottle": [
+            "a small empty 65ml rigid plastic yogurt drink bottle",
+            "a tiny empty molded plastic beverage bottle with a narrow neck or cap",
+            "a small empty plastic drink bottle standing upright or lying on its side",
+            "a clear or colored rigid PET plastic drink bottle",
+            "a small cylindrical smooth molded plastic bottle"
+          ],
+          "plastic_cup": [
+            "a small empty disposable rigid plastic yogurt cup",
+            "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+            "an empty rigid plastic food cup turned upside down showing its flat bottom",
+            "a small empty rigid plastic yogurt cup lying on its side",
+            "a hard molded plastic beverage cup, lid, or food tub"
+          ],
+          "rigid_container": [
+            "other rigid molded plastic waste container or packaging",
+            "hard molded plastic food container, lid, or bottle cap",
+            "smooth glossy white rigid plastic surface"
+          ]
+        },
+        "ood_bucket_phrases_patch": {
+          "metal_tool": [
+            "metal scissors, screwdriver, pliers, box cutter, or wrench",
+            "a metal hand tool or steel hardware",
+            "a black metal robot arm link or robot gripper"
+          ],
+          "stationery": [
+            "a ballpoint pen, marker pen, pencil, eraser, or plastic ruler",
+            "an office stationery item"
+          ],
+          "tape_or_cable": [
+            "a roll of adhesive tape, masking tape, or strip of tape on a table",
+            "an electrical wire, USB cable, or power cord"
+          ],
+          "wood_ceramic_glass": [
+            "a wooden block, ceramic mug, porcelain bowl, or glass bottle",
+            "glass jar or ceramic tableware"
+          ],
+          "electronics": [
+            "an electronic device, battery, circuit board, or computer mouse",
+            "a metal aluminum beverage can or tin can"
+          ],
+          "empty_background": [
+            "an empty dark table mat surface with no object",
+            "a flat colored square paper placement marker on a black mat",
+            "a printed black and white square fiducial AprilTag marker",
+            "a human hand over a table"
+          ]
+        },
+        "_basis": "2026-12-12 Test2 CLIP 재질 판정 개선(experiments/20261212_t2_run4/REPORT_clip_agy.md). (1) 윤곽 마스킹 크롭(mask_bg_val=114, mask_pad_frac=0.15, mask_dilate_px=4): 검정 0 배경 대비 회색 114 + 4px 팽창이 9종 문구 평균 58.67/60 vs 57.00/60으로 일관 우세(흰 비닐·컵 가장자리 과대비 방지). (2) 과제 PDF 2쪽 6종 특징(빈 용기·A4 3~4cm 뭉치·소형 음료 종이팩 세움/누움·초코파이 이하 과자봉지·묶거나 접은 비닐봉지·65ml 야쿠르트형 병·요플레형 컵) + cardboard/rigid_container 일반 설명 문구(상표 포함 문구 대비 Test2·615크롭 모두 우세, 종이/비닐의 'white' 과편향 제거). (3) softmax_sum(scale=100, 8 ID + 6 OOD) + 4뷰 회전 TTA(90°×4, ~53ms/물체): 교정 기억 없이 누출 없는 Test2 60물체 60/60(오전 40/40, 오후 20/20, 1716+ 9/9, live_top3 2/2; 기준선 47/60), 615크롭 일반화 3재질 264/301(기준선 251/301, lying_cup_78 44→66/78). (4) OOD 차단 none_reject_threshold=0.65: Test2 60물체 오거절 0/60(최대 0.570), real_33/lying_cup_78 오거절 0, 빈 색종이 오검출 262/267(98.1%)·공구 4/6 차단. accept_prob_min=0.55, min_material_margin=0.15(Test2 최소 마진 0.186, 중앙값 0.837). tau_lse/reject/accept는 cal 438행(ID 330·OOD 108, AUROC 0.7441) 참고 보정값."
+      }
+    },
+    "hf_cache_dir": "models/hf_cache",
+    "offline_only": true,
+    "device": "mps",
+    "input_size": 256,
+    "pad_val": 114,
+    "fallback_backend": null,
+    "ambiguous_policy": "clip_argmax",
+    "prompt_templates": [
+      "a top-down photo of {}",
+      "a close-up photo of {} on a dark workbench",
+      "an overhead camera image of {}",
+      "{}"
+    ],
+    "id_buckets": {
+      "paper_sheet": "paper",
+      "paper_carton": "paper",
+      "cardboard": "paper",
+      "plastic_bag": "vinyl",
+      "foil_wrapper": "vinyl",
+      "pet_bottle": "plastic",
+      "plastic_cup": "plastic",
+      "rigid_container": "plastic"
+    },
+    "id_bucket_phrases": {
+      "paper_sheet": [
+        "loose waste paper or paper tissue (not a colored placement square)",
+        "crumpled white waste paper ball or tissue paper",
+        "folded scrap paper or paper napkin"
+      ],
+      "paper_carton": [
+        "paper beverage or milk carton",
+        "milk carton or juice paper box packaging",
+        "coated paper beverage carton"
+      ],
+      "cardboard": [
+        "discarded cardboard or folding paper box",
+        "corrugated cardboard box or brown paper box",
+        "folded paper box or paper packaging"
+      ],
+      "plastic_bag": [
+        "thin flexible plastic bag or clear film",
+        "translucent thin vinyl shopping bag or plastic film",
+        "crumpled clear plastic wrap or flexible plastic pouch"
+      ],
+      "foil_wrapper": [
+        "flexible snack or food wrapper including metallized film",
+        "shiny metallic snack wrapper or chocolate pie pouch",
+        "flexible aluminum foil snack bag or candy wrapper"
+      ],
+      "pet_bottle": [
+        "rigid plastic beverage bottle, with or without cap",
+        "clear or colored rigid PET plastic bottle or yogurt drink bottle",
+        "small molded plastic drink bottle"
+      ],
+      "plastic_cup": [
+        "disposable molded plastic cup or yogurt cup, upright or sideways",
+        "disposable plastic yogurt cup or beverage cup",
+        "rigid plastic cup lying on its side or upright"
+      ],
+      "rigid_container": [
+        "other rigid molded plastic waste container or packaging",
+        "hard molded plastic food container, lid, or bottle cap",
+        "rigid solid plastic packaging or tub"
+      ]
+    },
+    "ood_bucket_phrases": {
+      "metal_tool": [
+        "hand tool or hardware: scissors, screwdriver, pliers, cutter, bolt",
+        "metal scissors, screwdriver, pliers, box cutter, or wrench",
+        "steel hand tool or metal hardware"
+      ],
+      "stationery": [
+        "pen, marker, eraser or similar reusable stationery",
+        "ballpoint pen, marker pen, pencil, eraser, or ruler",
+        "office stationery item"
+      ],
+      "tape_or_cable": [
+        "tape roll, cable, cable tie or cord",
+        "roll of adhesive tape, masking tape, or duct tape",
+        "electrical wire, USB cable, or power cord"
+      ],
+      "wood_ceramic_glass": [
+        "wood, ceramic or glass object",
+        "wooden object, ceramic mug, porcelain bowl, or glass bottle",
+        "glass jar or ceramic tableware"
+      ],
+      "electronics": [
+        "battery, electronic component or device",
+        "electronic device, battery, circuit board, or computer mouse",
+        "metal aluminum beverage can or tin can"
+      ],
+      "empty_background": [
+        "no target object, bare mat or flat colored placement square",
+        "empty black mat with a flat colored square paper marker",
+        "bare dark table surface with no trash object"
+      ]
+    },
+    "explicit_other_buckets": [
+      "metal_tool",
+      "stationery",
+      "tape_or_cable",
+      "wood_ceramic_glass",
+      "electronics",
+      "empty_background"
+    ]
+  },
+  "yolo_clip_fastpath": {
+    "enabled": true,
+    "_basis": "2026-12-10 Test2 경량 빠른 경로(experiments/20261210_test2_fastpath/REPORT.md): YOLO v12 1차 검출 + YOLOE-26m-pf 잔여 미지 물체 제안만 수행(MoGe-2·SAM2.1·SelfCalDINO 미로드·미실행) + 1차 YOLO 겹침 사전 제거(pre-dedup) + 조건부 SAM 3 fallback_proposer 훅. Task1 기본은 proposal_backend='yolo', Test2(--test2) 기본은 test2_proposal_backend='yolo_clip'.",
+    "primary_conf_min": 0.55,
+    "residual_overlap_max": 0.30,
+    "yoloe_conf": 0.08,
+    "yoloe_iou": 0.55,
+    "yoloe_imgsz": 640,
+    "min_area_nadir_px": 200,
+    "max_area_nadir_px": 26000,
+    "unocc_sheet_iou_max": 0.62,
+    "dedup_iou_max": 0.50,
+    "sam3_fallback_min_giant_area_px": 12000,
+    "occupied_sheet_overlap_max": 0.35,
+    "_occupied_sheet_basis": "2026-12-12 SAM3 실기 19:04: 놓은 물체가 있는 파랑·주황 색종이 위가 잔여 '비닐 둔덕'(-0.0,23.3)·(-12.9,8.1)으로 다시 검출됨. 빈 색종이는 기존 unocc_sheet_iou_max가 거르지만 점유 색종이는 통과했다. 잔여 마스크 면적의 35% 넘게 점유 색종이에 걸치면 제외(색종이 한 장 7.5cm 안에 놓인 물체 + 색종이 테두리, 추정).",
+    "sam3_sheet_overlap_max": 0.5,
+    "_sam3_sheet_basis": "2026-12-12 19:04 실기: SAM3가 색종이 자체·놓은 물체+색종이를 'object'로 제안(점수 0.50~0.61)해 비닐 둔덕으로 검출됨(YOLOE 시절엔 드묾). SAM3 제안은 점유 여부와 무관하게 어느 색종이든 마스크 면적 50% 넘게 걸치면 제외. 처음부터 색종이에 일부 걸친 물체(절반 미만)는 남는다.",
+    "residual_proposer": "sam3",
+    "sam3": {
+      "model_dir": "/Volumes/KAPR/sam3",
+      "endpoint": "http://100.97.215.87:8766",
+      "remote_timeout_s": 3.0,
+      "local_fallback": true,
+      "_endpoint_basis": "diglab-ub22(RTX 4070 Ti, Tailscale) tools/sam3_remote/sam3_server.py. 2026-12-12 실측 h02 사진 왕복 0.66초(GPU 추론 0.2초, 서버 디코드·윤곽 0.38초) vs 맥북 MPS 2.7초, 점수 동일. 원격 실패 시 로컬 MPS(model_dir)로, 그것도 실패하면 YOLOE로 폴백.",
+      "prompt": "object",
+      "score_threshold": 0.4,
+      "mask_threshold": 0.5,
+      "dtype": "float16",
+      "min_deadline_s": 4.0,
+      "_basis": "2026-12-12 실기 사진 2장(팔 이동 없음): YOLOE는 세운 피크닉을 윗면·옆면 두 조각으로 나눴고 투명 비닐·구긴 종이는 YOLO가 놓침. SAM3 'object' 한 단어로 매트 위 5/5·5/5를 한 덩어리로 분할. MPS 추론 fp32 3.1~3.2초, fp16 2.5~2.9초(점수 동일), 입력 1008 고정. 점수 문턱 0.4는 두 사진에서 매트 위 물체 최저 0.50·색종이 0.50~0.61(색종이는 빈 색종이 차단이 거름). 마감 여유 4초 미만이면 YOLOE로 폴백."
+    },
+    "material_judge": {
+      "enabled": true,
+      "_basis": "2026-12-10 사용자 지시('Task2는 OpenAI CLIP 하나로만 재질 판정'). yolo_clip 백엔드가 낸 모든 물체(YOLO 1차 + YOLOE 잔여)의 조각을 siglip2_judge.model(기본 openai_clip) 판정기에 넣고 그 결과로 재질을 정한다. YOLO는 위치·마스크 제안에만 쓴다. 판정기 로드·추론 실패나 마감 초과면 그 물체는 검출기 원래 결과를 그대로 둔다. enabled=false면 이전 동작(YOLO 재질 + 잔여 other)과 같다. Task1(yolo 백엔드)은 이 블록을 읽지 않는다.",
+      "model": null,
+      "_model_basis": "null이면 siglip2_judge.model을 따른다.",
+      "accept_confidence_min": 0.6,
+      "_accept_confidence_min_basis": "수용(lse>=tau_accept) 판정 물체 신뢰도 하한. stage_select가 vlm_yolo_conf_threshold(0.55) 이상이면 다시 묻지 않고 그대로 쓰므로 그보다 크게 둔다.",
+      "low_confidence": 0.45,
+      "_low_confidence_basis": "애매(argmax) 또는 other 판정을 최고 점수 재질로 둘 때의 신뢰도. 0.55 미만이라 선정 순위가 뒤로 가고 stage_select가 같은 판정기에 한 번 더 묻는다. scripts/run_real_round.py DROP_VERIFY_MIN_CONF(0.35) 이상이라 놓기 검증에서는 계속 보인다.",
+      "other_keep_buckets": ["metal_tool", "stationery", "tape_or_cable", "wood_ceramic_glass", "electronics", "empty_background"],
+      "_other_keep_buckets_basis": "YOLOE 잔여 물체가 이 버킷으로 other 판정되면 재질을 붙이지 않고 other로 둔다(stage_select가 제외해 장애물로만 남는다). 평가 615조각(openai_rows_v6_rigid_only.json): other 판정된 색종이 오검출 218개 전부 empty_background, 공구 5개는 stationery 2·tape 1·metal 1·empty 1. 반대로 재질 물체가 other로 막힌 것은 4개(처음 보는 플라스틱 3, nexi 봉지 1). 빼고 싶은 버킷만 목록에서 지우면 그 버킷은 최고 점수 재질+low_confidence로 넣는다. YOLO 1차 물체는 other여도 지우지 않고 최고 점수 재질+low_confidence로 둔다.",
+      "small_noise_max_side_cm": 3.0,
+      "small_noise_max_height_cm": 2.6,
+      "_small_noise_basis": "stage_select._resolve_materials 소형 잡음 기준(최대 변<3.0cm 그리고 높이<2.6cm)과 같다. 이 크기의 YOLOE 잔여는 재질을 붙이지 않는다(붙이면 stage_select 잡음 필터를 우회하므로).",
+      "task1_known_objects_enabled": false,
+      "task1_known_objects_keep": [],
+      "_task1_known_objects_basis": "Test2에서는 종이팩·초코파이·야쿠르트 색 규칙을 기본으로 끈다(타 조 유사 색 오인 방지). keep에 이름을 넣으면 허용한 기존 색 규칙만 남긴다. v14 bottle은 야쿠르트 규격을 쓰지 않고 task_spec.json의 미확인 병 축 상한만 적용한다.",
+      "bucket_to_kind": {
+        "paper_sheet": "paper_ball",
+        "paper_carton": "carton",
+        "cardboard": "carton",
+        "plastic_bag": "vinyl_bundle",
+        "foil_wrapper": "snack_bag",
+        "pet_bottle": "bottle",
+        "plastic_cup": "cup",
+        "rigid_container": "cup"
+      },
+      "_bucket_to_kind_basis": "2026-12-12 Test2 YOLOE 잔여 후보·CLIP 재질 변경 물체에 6종(paper_ball/carton/snack_bag/vinyl_bundle/bottle/cup)을 이어 붙여 자세·3D 직육면체 재맞춤·파지 규칙까지 일관 연결한다. Test2 60물체 6종 일치 57/60(95.0%).",
+      "scene6_weak_prior": {
+        "enabled": false,
+        "max_override_prob_gap": 0.25,
+        "max_overrides": 2,
+        "_basis": "2026-12-12 과제 PDF 3쪽(조별 6물체: 종이 2·비닐 2·플라스틱 2) 선택형 약한 사전 확률 배정. 정확히 6개 검출 + 변경 2개 이하 + 확률 차 0.25 이내일 때만 적용하는 안전장치 포함. 단 누출 없는 평가(REPORT_clip_agy.md)에서 단독 CLIP이 이미 60/60이며 비-2-2-2 장면(누락·오검출 혼합 3-2-1 500장면 시뮬레이션)에서는 gap=0.20에서도 50/500회 오변경이 발생해 기본값 false(선택 기능)."
+      }
+    }
+  },
+  "open_world_perception": {
+    "_basis": "2026-12-09 experiments/20261209_perception_drop_fix 실측(raw rest 31장 fast/full 264행, live_touching_vinyl_paper_raw, 211 raw 프레임 팔 오버레이). nadir 1px≈0.0743cm(z=0).",
+    "arm_mask": {
+      "_basis": "링크 반폭 2.4cm·손목 2.8cm는 DOFBOT 브래킷 실측 폭 절반, 지연 여유 1.8cm는 상태 폴링 0.8s 동안 끝단 이동 추정치. 핸드오프 요구 팽창 4.2~5.0cm = 2.4/2.8+1.8. 초록 HSV는 arm_diag 실측(팔 8.6%, 매트 0.13%).",
+      "link_half_width_cm": 2.4,
+      "wrist_half_width_cm": 2.8,
+      "latency_margin_cm": 1.8,
+      "reject_overlap": 0.3
+    },
+    "ghost_filter": {
+      "_basis": "유령 면적 1.5~5.7cm²·베이스 거리 7.2~8.6cm / 실물 최소 9.2cm·8cm²; 유령 dE 3.7~19.2·에지 16~85 / 실물 dE 최소 58.9; 작업원 바깥 띠 이탈 비율 1.0 / 실물 0.0.",
+      "base_fringe_max_area_cm2": 6.0,
+      "base_fringe_max_rbase_cm": 9.0,
+      "weak_contrast_max_de": 24.0,
+      "weak_contrast_max_edge": 60.0,
+      "rim_outside_margin_cm": 2.5,
+      "rim_outside_min_frac": 0.5,
+      "blank_sheet_min_overlap": 0.5,
+      "blank_sheet_max_de": 20.0
+    },
+    "splitter": {
+      "_basis": "DINOv2 크롭 2-군집 중심 코사인: 단일 비닐 0.92~0.97, 종이+비닐 0.88~0.93 → 0.975 이하만 후보. 조각 응집도: 단일 봉지 테두리 0.65~0.86 → 0.85. 2026-12-09 요플레 컵(8892px)+내부 빨간 바닥(4339px) C자 도넛 2분할 방지를 위해 carve_min_container_px=9500, carve_min_rem_solidity=0.72 적용.",
+      "giant_min_area_px": 5500,
+      "giant_min_long_cm": 13.5,
+      "max_center_cos": 0.975,
+      "min_part_cm2": 10.0,
+      "min_part_coherence": 0.85,
+      "verify_min_part_prob": 0.3,
+      "carve_min_container_px": 9500,
+      "carve_min_remainder_px": 1500,
+      "carve_min_rem_solidity": 0.72,
+      "carve_min_lab_diff": 18.0
+    },
+    "run_state_trust": {
+      "_basis": "run_real_round.py 활성 단계만 신뢰. 1판 실측 36.8s 대비 120s 초과는 오래된 상태로 간주.",
+      "active_phases": [
+        "starting",
+        "detect",
+        "placed",
+        "missed"
+      ],
+      "max_age_s": 120.0
+    }
+  },
+  "virtual_nadir": {
+    "width_px": 760,
+    "height_px": 440,
+    "px_per_cm_z0": 13.46275,
+    "x_left_cm": -29.99058,
+    "y_top_cm": 33.94845,
+    "_basis": "2026-12-11 Claude 시점 점검(experiments/20261210_claude_view_audit/README.md 1절). 가상 직하방 화면을 카메라 바로 밑(주점 380,330 고정)이 아니라 작업판 고정 창(z=0에서 u=(x-x_left)·s, v=(y_top-y)·s)으로 정한다. 가상 초점 fx=fy=s·카메라높이, 주점 cx=s·(Cx-x_left), cy=s·(y_top-Cy)는 보정마다 계산(nadir_geometry._NadirState). 값은 종전 직하방 보정(configs/calib/ribbon_pose_nadir_20261207.json, c_rob z=40.1107cm)에서 쓰던 760x440·fx=fy=540·주점(380,330)과 z=0에서 같은 창이 되도록 역산했다(s=540/40.1107, x_left=Cx-380/s, y_top=Cy+330/s). 창 범위 x -29.99~26.46cm, y 1.27~33.95cm로 작업 호(중심 (0,4.8) 반지름 23cm) 전부를 담는다. 종전 방식으로 새 비스듬 보정(카메라 x -10.6, y 1.8, 높이 36.1cm)을 쓰면 창이 x -36.0~14.8, y -5.5~23.9cm로 밀려 작업 호 면적의 20.1%(x>14.8 또는 y>23.9, 종이 색종이 위쪽 포함)가 화면 밖이었다(실측 계산). 화소 단위 임계값(min_area_nadir_px 등)은 z=0에서 종전과 같은 cm 의미를 유지한다."
+  },
+  "projection_correction": {
+    "reproject_on_posture_change": false,
+    "_basis": "D1.5(2026-12-10): hybrid 깊이 공유로 standing→lying 자세를 바꿀 때, 세움 평면에 투영한 발자국·중심을 같은 광선 위 누움 평면(0.5·h)으로 옮긴다(perception.geometry.RayPlaneReprojector). r=20cm·z=8.4cm에서 바닥 투영과 4.19cm 차이. 모든 물체 좌표에 영향을 줄 수 있어 12-14 시험 전에는 기본 꺼짐(검토 의견). 분석: experiments/20261210_oop_refactor/projection_bias.md"
+  },
+  "test2_paper_box_from_mound": {
+    "enabled": true,
+    "min_height_cm": 3.0,
+    "min_aspect": 1.8,
+    "_basis": "2026-12-12 Task2 3물체 실기: 다른 조 빨간 종이팩(누움)이 CLIP 종이 판정 뒤 '둔덕' 4.8cm·발자국 6.7x15.1cm(비 2.25)로 남아 종이공처럼 다뤄질 뻔함. 높이 3cm는 task1_gate.carton_min_height_cm과 같은 상자 경계(추정), 길쭉함 1.8은 둥근 종이공(대략 1~1.4, 추정)과 팩(2 이상)을 가르는 사이값(추정). 누운 팩으로 바꾼 물체는 치수 자유 직육면체(free_box_fit)로 다시 맞춘다."
+  },
+  "task1_gate": {
+    "enabled": true,
+    "bank_path_template": "src/dofbot_hybrid/assets/task1_exemplars_{model}.npz",
+    "threshold": {
+      "openai_clip": 0.85,
+      "siglip2": 0.8
+    },
+    "_basis": "2026-12-12 사용자 지시: 물체마다 Task1 물체인지 먼저 빠르게 가르고 아니면 Task2 경로. 사진첩=Task1 녹화(12-11~12-12 01:53 전) 첫 프레임 크롭. 같은 이름(다른 회차) 최대 유사도 최소: openai 0.891~0.962, siglip2 0.856~0.975. 다른 조 Picnic 음료팩→초코파이 사진첩: openai 0.810, siglip2 0.657. 문턱은 두 값 사이(우리 물체 쪽 여유를 더 둠, 추정). scripts/build_task1_exemplars.py로 다시 만든다",
+    "apply_in_task1": true,
+    "use_in_test2": false,
+    "_use_in_test2_basis": "2026-12-12 Task2 3물체 실기(다른 조 종이팩 2·흰 비닐 1) 사용자 지시 'task1 규칙 task2에서 꺼': 관문이 다른 조 분홍 팩을 우리 팩 사진첩과 0.92로 통과시키고 빨간 팩을 초코파이와 0.82~0.85로 오락가락 판정해 Task1 이름 규칙(초코파이 4.5cm 봉지·팩 규격)과 YOLO 재질(비닐)이 그대로 쓰였다. Test2(--test2, yolo_clip)는 관문 없이 기존 Test2 경로(Task1 규격 끄기 material_judge.task1_known_objects_enabled=false + CLIP 재질)로 돈다. Task1 단독 경로 관문(apply_in_task1)은 그대로.",
+    "carton_min_height_cm": 3.0,
+    "carton_min_height_basis": "관문 불통과로 종이로 바뀐 누움·세움 물체를 강체 팩(carton)으로 볼 최소 높이. 2026-12-12 오프라인 강건성 분석: 종류를 비우면 무른 종이 경로로 가 J5 비정렬·직육면체 검사 생략, 세운 팩은 32/32 계획 실패. 3cm는 분석 제안값(얇은 종이 조각과 팩을 가르는 추정 경계, 실측 미확인)",
+    "_apply_in_task1_basis": "Task1 기본 경로(yolo)에도 물체별 관문을 건다: 불통과 물체만 CLIP 재질(YOLOE 잔여 탐지 없음). 2026-12-12 Task1 녹화 130회차 비교: yolo_clip 전체 경로는 잔여 탐지가 가짜 other·플라스틱(높이 0.6~4.5cm)을 109회차에 추가하고 프레임 중앙 190→540ms라 Task1에 그대로 쓰지 않는다. --test2는 잔여 탐지까지 켠 yolo_clip+관문"
+  },
+  "yolo_clip_detector_judgment_final": {
+    "enabled": true,
+    "_basis": "2026-12-12 05:19 Task2 실기(사실): 검출기(yolo_clip)는 분홍 팩을 YOLO carton으로 확인해 CLIP 판정을 생략(paper 유지)했는데, 선택 단계(stage_select)가 latent OOD를 이유로 siglip2_cascade(openai_clip)에 다시 물어 'VLM 재라벨: paper#3 → plastic'으로 바꿨다. 종이 색종이에 잘 놓인 팩을 플라스틱으로 다시 집으려다 빈손 닫힘. 같은 판에서 검출기가 other로 둔 #4도 vinyl로 바뀜. 아까 '종이팩을 플라스틱으로 분류'도 같은 경로(추정). Test2는 검출기 안 CLIP 판정 1회를 최종으로 쓴다."
+  },
+  "test2_snack_bag_size_guard": {
+    "enabled": true,
+    "max_long_side_cm": 17.0,
+    "_basis": "2026-12-12 21:30 Task2: 과자 사진이 인쇄된 빨간 종이 과자상자(검출 긴 변 23.4cm)를 YOLO snack_bag + CLIP 호일 과자 포장(0.795)으로 비닐·초코파이 규칙 계획. 과제 PDF 2쪽 Test2 과자봉지 정의 '초코파이 이하'. 우리 실기 에피소드 target_obs 긴 변: 초코파이 33회 5.6~13.2cm, 묶은 비닐 29회 9.7~16.1cm. 17.0 = 초코파이 최대 13.2cm × 약 1.3(발자국 과대 추정 여유, 묶은 비닐 최대 16.1cm보다도 위). snack_bag 종류에만 적용(묶은 비닐은 크기 정의 없음). 다른 조 상자 실측 치수는 쓰지 않았다(검출 추정 23.4cm는 진단용)."
+  },
+  "test2_shape_to_task1_rules": {
+    "enabled": true,
+    "rules": [
+      {"material": "paper", "kinds": ["carton"], "task1_name": "paper_pack"},
+      {"material": "vinyl", "kinds": ["snack_bag"], "task1_name": "chocopie"}, {"material": "plastic", "kinds": ["bottle"], "task1_name": "yakult"}
+    ],
+    "_basis": "2026-12-12 사용자 지시 'task2에서 새로운 물체가 나와도 형상이 task1과 비슷한 물체들을 최대한 맵핑해서 룰을 적용': Test2(yolo_clip)에서 이름 없는 물체에 형상이 같은 Task1 이름 규칙을 붙인다. 종이 상자(carton) → 보라팩(paper_pack) 규칙, 납작·둔덕 비닐 → 초코파이(chocopie) 중앙 저손끝 규칙. 치수는 free_box_refit 등 카메라 추정값(규격 덮어쓰기 아님). 2026-12-12 Task2 실기에서 이름 없는 비닐·종이가 초코파이에서 폐기한 모서리 집기(edge_pinch)로 떨어져 실패한 것이 계기. 플라스틱(요플레·야쿠르트)은 형상 규칙이 이미 이름 없이 도는 부분이 많고 크기 판별 기준이 미확인이라 아직 넣지 않았다. 손교시 고정값(누운 보라팩 패드 z·피치 등)이 크기가 다른 물체에서 맞는지는 미확인."
+  },
+  "test2_single_judge": {
+    "enabled": true,
+    "latent_off": true,
+    "yolo_posture_final": true,
+    "_basis": "2026-12-12 사용자 지시('뱃사공이 많으니 배가 산으로 감, task2는 CLIP만, 틀리는 것만 따로 고치기'). Test2(yolo_clip)에서 질문마다 한 판정자: 위치=YOLO(+YOLOE 잔여), 재질=CLIP(+clip_correction_memory) 단독, 자세=YOLO 클래스, 치수=기하(자세를 뒤집지 않음). YOLO 종류는 CLIP 재질과 같을 때만 쓰고 다르면 kind_after_reroute로 재질·형상에서 다시 정한다. 끄는 층: latent(보조 분류기), Task1 관문·이름 규격(색 규칙), 납작 봉지 형상 관문, kindpose_geometry 자세 뒤집기, 확인된 YOLO 종류의 CLIP 생략. 근거(05:25~05:28 Task2 실기 real_t2c 로그·녹화, 사실): 같은 Picnic 팩이 11번 판정 중 5번 종이·6번 비닐(윤곽 길쭉함 관문 통과 여부로 CLIP 호출이 갈림), 서 있는 요플레가 7/11번 기하로 누움(가로·세로·높이 6.0~6.7cm로 기하 구분 불가), 묶은 흰 비닐이 YOLO paper_ball 0.64 '확인된 종류'로 CLIP 생략·latent 종이 → 파랑(종이) 판에 놓임. latent는 Task2 물체 거의 전부 ood=True. false면 종전 경로."
+  },
+  "clip_correction_memory": {
+    "enabled": false,
+    "_enabled_basis": "2026-12-12 Test2 누출 없는 평가(experiments/20261212_t2_run4/REPORT_clip_agy.md): 윤곽 마스킹 + 4뷰 TTA + PDF 기반 문구로 교정 기억 없이 60/60(오후 누출 없음 20/20) 달성. 기존 교정 기억(datasets/clip_corrections 87장)은 오전 동일 물체 원본 bbox로 만들어져 평가 누출을 일으키며, 17:16 실기 뒤 live_top3.jpg 매트 밖 잔여 물체(#3 other)를 유사도 0.888로 vinyl 오판했다. Test2 처음 보는 타 조 세트에서는 기본 꺼짐(필요 시 마스킹 크롭으로 재수집 후 수동 활성화).",
+    "dir": "datasets/clip_corrections",
+    "labels": ["paper", "vinyl", "plastic", "not_object"],
+    "min_cos": 0.85,
+    "min_margin": 0.03,
+    "_threshold_basis": "2026-12-12 오늘 Task2 녹화 29장(04:06~05:28) 첫 프레임을 단일 판정 검출기로 다시 판정한 물체 크롭 87개(사람이 정답 라벨: 종이 45·플라스틱 22·비닐 20). CLIP 단독 79/87(틀림: 묶은 흰 비닐 5개 종이·플라스틱, 누운 분홍 BR 팩 2개 비닐, 포도팩 1개 플라스틱). 같은 녹화를 뺀 나머지를 기억으로 쓰는 교차검증: min_cos 0.85·min_margin 0.03 → 84/87, 맞던 것을 틀리게 덮은 것 0건. margin 0이면 3건을 틀리게 덮음(흰 비닐 vs 구긴 흰 종이 유사도 최대 0.928로 겹침 → 두 라벨 예시를 함께 넣고 차이로 가름). 같은 날 같은 물체끼리라 실제보다 낙관적일 수 있음(추정). 기억 초기 예시 = 이 87개(datasets/clip_corrections, git 제외).",
+    "_basis": "2026-12-12 사용자 지시 'CLIP이 틀리는거마다 고치게'. CLIP이 틀린 크롭을 datasets/clip_corrections/<정답>/에 넣으면(scripts/clip_correct.py) 다음 판정부터 CLIP 이미지 임베딩 최근접 예시가 min_cos 이상·다른 라벨보다 min_margin 이상 높을 때 그 라벨을 쓴다(Test2 단일 판정에서만). 문턱 근거는 아래 _threshold_basis."
+  },
+  "dashboard_render_live_run": {
+    "enabled": true,
+    "max_state_age_s": 120.0,
+    "max_snapshot_age_s": 600.0,
+    "_basis": "2026-12-12 사용자 지시('브라우저도 판정하는거를 렌더만', '중복 호출 없게'): 실기(run_real_round)가 판정할 때마다 experiments/live_vision_snapshot.pkl(프레임 JPEG + 판정 배치)을 쓰고, experiments/live_run_state.json이 진행 단계(done·aborted 아님)면 대시보드는 카메라 재요청·YOLO·CLIP·IK 미리보기를 하지 않고 이 스냅샷을 그린다. 120s = 한 물체 1분 제한의 2배(상태가 이보다 오래 안 바뀌면 실기가 죽은 것으로 보고 자체 판정으로 돌아감, 추정)."
+  },
+  "free_box_refit": {
+    "enabled": true,
+    "carton_catalog": {
+      "enabled": true,
+      "short_range_cm": [3.0, 6.5],
+      "mid_range_cm": [3.0, 6.5],
+      "long_range_cm": [9.0, 13.5],
+      "min_long_to_mid": 1.8,
+      "step_cm": 0.5,
+      "refine_top_k": 6,
+      "min_iou": 0.8,
+      "lock_radius_cm": 3.0,
+      "relock_below_iou": 0.85,
+      "_basis": "2026-12-12 Task2 녹화 6장(052546~052811, 같은 자리 정지 피크닉 팩, 영상 거의 동일)에서 치수 자유 맞춤이 높이 2.75~8.75cm·중심 y 15.63~18.25cm로 흔들림(Codex 검토·오프라인 재생). 우리 보라 팩(실측 5x3.5x12cm)처럼 크기를 고정하고 위치·방향·자세만 맞추면 중심 y 17.73~18.07cm. 크기 후보: 짧은·중간 변 3.0~6.5cm(집게 최대 열림 5.82cm 근처까지, 보라 팩 3.5·5.0 포함), 긴 변 9~13.5cm(보라 팩 12cm 포함, 녹화 팩 발자국 긴 변 9.6~12.2cm), 긴 변 >= 중간 변x1.8(종이팩다운 모양: 보라 팩 12/5=2.4, 4.6x9.6x8.8 같은 정육면체 해 배제). 0.5cm 간격에서 이 녹화의 후보 최적 IoU 0.89~0.97. 한 번 고른 크기는 윤곽 바닥 투영 중심 3cm 안의 같은 물체에 고정(그 크기 IoU가 0.85 미만이면 다시 고름). 실물 자 실측 대조는 미확인."
+    },
+    "test2_all_cartons": true,
+    "_test2_all_cartons_basis": "2026-12-12 Task2 3물체 실기 사용자 지시(Task2에서 Task1 규칙 끄기): 이름 없는 세운 분홍 팩이 우리 팩 규격 3.5x5.0x12cm로 나와 기울기·깊이 계획이 규격 기준이 됨. Test2(yolo_clip)는 종이 상자(carton) 전부 치수 자유 직육면체로 실측한다.",
+    "width_trigger_cm": 5.3,
+    "width_range_cm": [2.0, 8.0],
+    "length_range_cm": [4.0, 18.0],
+    "height_range_cm": [1.5, 10.0],
+    "standing_height_range_cm": [6.0, 22.0],
+    "coarse_step_cm": [1.5, 3.0, 2.0],
+    "refine_top_k": 3,
+    "refine_rounds": 3,
+    "posture_keep_iou": 0.02,
+    "posture_basis": "누움·세움 높이 범위로 둘 다 맞춰 IoU가 0.02 넘게 높은 쪽 자세를 쓴다(세움은 높이가 바닥 긴 변보다 클 때만). 친구 조 원리(2026-12-10 세운 우유팩을 누움으로 오분류 → 맞춤으로 자세 측정) 재구현. 마스크는 볼록 껍질로 맞춘다(열린 팩 윗면 홈 대응, 같은 출처)",
+    "tie_iou": 0.01,
+    "min_iou": 0.85,
+    "_basis": "2026-12-12 Picnic 종이팩(넓은 면 위로 누움): 바닥 투영 발자국 짧은 변 6.7cm → 계획 불가였으나 사용자 실측 윗면 폭 4.3cm. 보정 투영(robot_to_pixel_3d) 직육면체를 치수 자유로 맞추면 폭 4.0~5.5cm가 IoU 0.94~0.96(오프라인). 폭·높이가 한 시점에서 서로 바뀌므로 최고 IoU−tie_iou 이내 해 중 최대 폭을 집기 폭으로 씀. width_trigger_cm 5.3 = 집게 J6 40° 내폭 5.824cm(grasp_policies 실측 메시) − 여유 0.5cm. 대상: 관문 불통과로 상자(carton)가 된 물체 + 발자국 짧은 변이 trigger 이상인 종이 상자(Task1 규격 물체 제외)"
   }
 }

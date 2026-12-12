@@ -160,7 +160,7 @@ def _project_ribbon_overlay(
     arc_radius_cm: float,
     bins: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """최신 12-07 리본 보정으로 23cm 호·5cm 색종이 3곳·보정 마커를 1296×972 SVG 좌표로 투영한다."""
+    """요청 시 디스크의 현재 리본 보정을 읽어 작업 호·색종이·마커를 원본 픽셀에 투영한다."""
     intr_path = PACKAGE_ROOT / "configs" / "calib" / "ribbon_1296x972_fisheye_kdu_20261116.json"
     pose_path = PACKAGE_ROOT / "configs" / "calib" / "ribbon_pose_current.json"
     mm_path = PACKAGE_ROOT / "configs" / "calib" / "marker_map_20261128.json"

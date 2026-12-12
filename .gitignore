@@ -1,5 +1,8 @@
 ._*
 .DS_Store
+.env
+.env.*
+.env.openai
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -12,6 +15,7 @@ models/
 *.onnx
 *.npz
 *.pkl
+*.tar
 *.tar.gz
 *.zip
 *.jpg

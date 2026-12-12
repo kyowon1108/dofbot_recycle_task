@@ -1,0 +1,60 @@
+Created yolo_clip: single_judge=True, mem=None, score_mode=softmax_sum, tta=4, mask=False, bg=114
+SAM3 원격 실패 → 로컬 MPS로: timed out
+W1212 21:43:22.199000 28507 torch/distributed/elastic/multiprocessing/redirects.py:29] NOTE: Redirects are currently not supported in Windows or MacOs.
+[transformers] `memory_attention_rope_theta` is deprecated and will be removed in v5.0. Use `rope_parameters['rope_theta']` instead.
+
+=== 1) STRICT HOLD-OUT EVALUATION (ZERO TUNING) ===
+Holdout columns: ['image', 'x_cm', 'y_cm', 'object', 'material', 'kind', 'posture', 'note']
+
+  [h01_1748.jpg] total=18585ms, detected=5
+    DET #1: mat=vinyl   kind=vinyl_bundle pos=mound      conf=0.97 src=local_vlm  xy=(  0.3,18.4) sz=5.0x11.9x4.5 rule=- raw=('vinyl', 0.9687635898590088)
+    DET #2: mat=paper   kind=carton       pos=lying      conf=0.67 src=local_vlm  xy=( -8.7,12.7) sz=5.0x10.5x4.0 rule=paper_pack raw=('vinyl', 0.6696134209632874)
+    DET #3: mat=vinyl   kind=snack_bag    pos=flat_pouch conf=0.60 src=local_vlm  xy=(  7.2,24.1) sz=4.5x8.6x4.5 rule=chocopie raw=('other', 0.8745)
+    DET #4: mat=paper   kind=carton       pos=standing   conf=0.60 src=local_vlm  xy=(  8.9,16.1) sz=4.0x5.0x11.0 rule=paper_pack raw=('other', 0.8594)
+    DET #5: mat=paper   kind=paper_ball   pos=lying      conf=0.60 src=local_vlm  xy=( -8.7,19.9) sz=2.7x4.4x4.4 rule=- raw=('other', 0.8398)
+    TRUTH:
+      {'image': 'h01_1748.jpg', 'x_cm': '0.3', 'y_cm': '18.4', 'object': '흰 묶은 비닐', 'material': 'vinyl', 'kind': 'vinyl_bundle', 'posture': 'mound', 'note': '파랑 색종이 오른쪽 아래 걸침'}
+      {'image': 'h01_1748.jpg', 'x_cm': '-8.7', 'y_cm': '12.7', 'object': 'BR 종이팩', 'material': 'paper', 'kind': 'carton', 'posture': 'lying', 'note': '넓은 인쇄면 위'}
+      {'image': 'h01_1748.jpg', 'x_cm': '-8.6', 'y_cm': '20.4', 'object': '투명 작은 비닐 묶음', 'material': 'vinyl', 'kind': 'vinyl_bundle', 'posture': 'mound', 'note': '사진 판독(추정)'}
+      {'image': 'h01_1748.jpg', 'x_cm': '6.5', 'y_cm': '23.3', 'object': '구긴 종이', 'material': 'paper', 'kind': 'paper_ball', 'posture': 'mound', 'note': '파랑 색종이 오른쪽 뒤'}
+      {'image': 'h01_1748.jpg', 'x_cm': '10.5', 'y_cm': '17.9', 'object': '피크닉 종이팩', 'material': 'paper', 'kind': 'carton', 'posture': 'standing', 'note': '초록 색종이 위쪽'}
+    CLIP/KIND NOTES:
+      yolo_clip SAM3(remote) 잔여 제안 8건 (1245.8ms)
+      yolo_clip YOLOE 잔여=3/8 (1245.8ms)
+      #3 잔여 사선3D 근거 부족: 기존 높이·자세·기하 사용
+      #4 잔여 사선3D 생략: CLIP 종이팩 → 종이팩 상자 맞춤 사용
+      #5 잔여 사선3D cyl_lying IoU=0.893 높이후보=(4.25, 4.36)cm 가림=0.0% 모호=False 164.31ms
+      CLIP(openai_clip) 수용 #1 vinyl 유지(신뢰도 0.97→0.97, lse=0.691, margin=0.908, none=0.050, kind=vinyl_bundle, top_ood=empty_background)
+      CLIP(openai_clip) 수용 #2 vinyl→paper (신뢰도 0.67, 자세 flat_pouch→flat_pouch, 높이 4.5→4.5cm, lse=1.677, margin=0.982, none=0.000, kind=carton, top_ood=stationery)
+      CLIP(openai_clip) 수용 #3 other→vinyl (신뢰도 0.60, 자세 unknown→flat, 높이 3.2→4.5cm, lse=1.181, margin=0.414, none=0.005, kind=snack_bag, top_ood=empty_background)
+      CLIP(openai_clip) 수용 #4 other→paper (신뢰도 0.60, 자세 unknown→mound, 높이 4.7→4.7cm, lse=0.938, margin=0.730, none=0.012, kind=carton, top_ood=stationery)
+      CLIP(openai_clip) 수용 #5 other→paper (신뢰도 0.60, 자세 unknown→mound, 높이 3.4→3.5cm, lse=0.726, margin=0.232, none=0.041, kind=paper_ball, top_ood=empty_background)
+      CLIP(openai_clip) 재질 판정: 5/5개 판정, 재질 변경 4개
+      CLIP 재질·종류 재배정 #2: 종류 snack_bag(vinyl)→carton(paper/lying)
+      YOLOE 잔여 CLIP 종류 #3: vinyl/flat → snack_bag/flat_pouch
+      YOLOE 잔여 CLIP 종류 #4: paper/mound → carton/lying
+      YOLOE 잔여 CLIP 종류 #5: paper/mound → paper_ball/mound
+      #2 종이팩 크기 후보 맞춤: lying 6.8x12.8x4.5 → lying 5.0x10.5x4.0cm (팩 (4.0, 5.0, 10.5), IoU 0.974, 중심 (-8.7,12.7), yaw 63°)
+      #4 종이팩 크기 후보 맞춤: lying 6.7x17.2x4.7 → standing 4.0x5.0x11.0cm (팩 (4.0, 5.0, 11.0), IoU 0.944, 중심 (8.9,16.1), yaw 114°)
+
+=== 2) TEST2 SCENES END-TO-END (MEMORY OFF) ===
+Loading weights:   0%|          | 0/1468 [00:00<?, ?it/s]Loading weights:  37%|███▋      | 541/1468 [00:00<00:00, 1428.78it/s]Loading weights:  53%|█████▎    | 771/1468 [00:00<00:00, 1616.92it/s]Loading weights:  65%|██████▍   | 952/1468 [00:01<00:00, 703.32it/s] Loading weights:  72%|███████▏  | 1064/1468 [00:01<00:00, 528.96it/s]Loading weights:  78%|███████▊  | 1143/1468 [00:01<00:00, 513.81it/s]Loading weights:  82%|████████▏ | 1210/1468 [00:01<00:00, 504.12it/s]Loading weights:  87%|████████▋ | 1270/1468 [00:01<00:00, 476.53it/s]Loading weights:  90%|█████████ | 1323/1468 [00:02<00:00, 466.71it/s]Loading weights:  94%|█████████▎| 1373/1468 [00:02<00:00, 448.16it/s]Loading weights:  97%|█████████▋| 1420/1468 [00:02<00:00, 446.73it/s]Loading weights: 100%|██████████| 1468/1468 [00:02<00:00, 611.24it/s]
+SAM3 원격 실패 → 로컬 MPS로: timed out
+/Volumes/KAPR/Dofbot_LKW/src/dofbot_hybrid/perception/task1_gate.py:106: RuntimeWarning: divide by zero encountered in matmul
+  sims = self.emb[mask] @ np.asarray(e, dtype=np.float32)
+/Volumes/KAPR/Dofbot_LKW/src/dofbot_hybrid/perception/task1_gate.py:106: RuntimeWarning: overflow encountered in matmul
+  sims = self.emb[mask] @ np.asarray(e, dtype=np.float32)
+/Volumes/KAPR/Dofbot_LKW/src/dofbot_hybrid/perception/task1_gate.py:106: RuntimeWarning: invalid value encountered in matmul
+  sims = self.emb[mask] @ np.asarray(e, dtype=np.float32)
+  All: 81/83 | Morning(nomem): 40/40 | Afternoon(leak-free): 41/43 | 1716+: 8/9 | live_top3: 1/2
+  Kind match: 80/83 | Latency: median=3697ms, max=14483ms
+  live_top3.jpg detections: [(1, 'plastic', 'bottle', 'lying', 0.45, 'local_vlm', -4.21, 10.19), (2, 'vinyl', 'vinyl_bundle', 'mound', 0.92, 'local_vlm', 9.02, 21.31)]
+  Errors: [('live_top3.jpg', 'carton', 'paper', (1, 'plastic', 'bottle', 'lying', 0.45)), ('20261212_154119_plastic', 'paper_ball', 'paper', (2, 'vinyl', 'vinyl_bundle', 'mound', 0.45))]
+
+=== 3) TASK1 REGRESSION CHECK (yolo + task1_gate, 20261212_154003..154211) ===
+  20261212_154003_vinyl: 532ms, n=5, gate_pass=5, gate_fail=0, objs=[(1, 'paper', 'carton', 'standing', 'paper_pack'), (2, 'vinyl', 'snack_bag', 'flat_pouch', 'chocopie'), (3, 'vinyl', 'vinyl_bundle', 'mound', ''), (4, 'plastic', 'cup', 'lying', ''), (5, 'plastic', 'bottle', 'standing', 'yakult')]
+  20261212_154030_paper: 300ms, n=4, gate_pass=4, gate_fail=0, objs=[(1, 'paper', 'carton', 'standing', 'paper_pack'), (2, 'vinyl', 'vinyl_bundle', 'mound', ''), (3, 'plastic', 'cup', 'lying', ''), (4, 'plastic', 'bottle', 'standing', 'yakult')]
+  20261212_154053_plastic: 731ms, n=4, gate_pass=4, gate_fail=0, objs=[(1, 'vinyl', 'vinyl_bundle', 'mound', ''), (2, 'plastic', 'cup', 'lying', ''), (3, 'paper', 'paper_ball', 'mound', ''), (4, 'plastic', 'bottle', 'standing', 'yakult')]
+  20261212_154119_plastic: 270ms, n=3, gate_pass=3, gate_fail=0, objs=[(1, 'vinyl', 'vinyl_bundle', 'mound', ''), (2, 'paper', 'paper_ball', 'mound', ''), (3, 'plastic', 'bottle', 'standing', 'yakult')]
+  20261212_154142_vinyl: 235ms, n=2, gate_pass=2, gate_fail=0, objs=[(1, 'vinyl', 'vinyl_bundle', 'mound', ''), (2, 'paper', 'paper_ball', 'mound', '')]
+  20261212_154211_paper: 235ms, n=1, gate_pass=1, gate_fail=0, objs=[(1, 'paper', 'paper_ball', 'mound', '')]

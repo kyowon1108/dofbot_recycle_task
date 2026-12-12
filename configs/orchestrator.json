@@ -4,7 +4,10 @@
   "record_fps_basis": "docs/ARCHITECTURE.md·DATA_AND_VLA.md 10Hz Oracle 녹화 + collector.EpisodeRecorder 기본 fps=10",
   "record_max_consecutive_errors": 20,
   "record_max_consecutive_errors_basis": "설계값(추정): 기록 예외가 연속 2초(10Hz×20) 이어지면 해당 에피소드 기록만 끄고 팔 제어는 계속",
-  "cameras": {"top": "ribbon", "wrist": "wrist"},
+  "cameras": {
+    "top": "ribbon",
+    "wrist": "wrist"
+  },
   "cameras_basis": "configs/cameras.json 카메라 이름. collector의 top_jpeg=리본, wrist_jpeg=손목",
   "move_min_ms": 500,
   "move_extra_ms": 150,
@@ -15,22 +18,62 @@
   "approach_above_tip_cm": 5.0,
   "approach_above_basis": "원본 LKW_skills.py:39 APPROACH_CM=5.0 (집기 직전 위 대기 거리)",
   "approach_clear_above_top_cm": 3.0,
+  "axial_approach": {
+    "enabled": true,
+    "min_tilt_deg": 0.0,
+    "rim_back_off_cm": [
+      3.0,
+      2.5,
+      2.0
+    ],
+    "min_tilt_basis_20261211": "12→0: 기울기 12° 미만 파지에서 위 대기가 34°로 따로 풀려 물체 근처에서 34→12° 휘두르기(target_approach_guard가 검출). 모든 기울기에 축 방향 위 대기 적용",
+    "back_off_cm": [
+      6.0,
+      5.0,
+      4.0
+    ],
+    "min_rise_cm": 2.5,
+    "max_line_dev_cm": 0.8,
+    "_basis": "2026-12-11 실기: 손끝 수직 위 대기→기울어진 집기 관절 보간이 호를 그려 집게 아랫부분이 비닐을 침. 집기와 같은 기울기·J5로 집게 축을 따라 4~6cm 물러난 위 대기에서 거의 직선으로 하강(손끝 직선 이탈 0.8cm 이하만 허용). 수치는 추정값(실기 확인 전)"
+  },
   "approach_clear_basis": "원본 LKW_grasp_spec.py DEFAULT_SPEC clear=3.0 (물체 꼭대기 위 여유)",
   "pad_mid_from_tip_cm": 1.6,
   "pad_mid_basis": "kinematics.pad_mid_offset_cm(SSOT): 열림(40°)=1.46cm, 닫힘(>=120°)=1.60cm 패드 중앙 오프셋 상한",
-  "grasp_z_raise_steps_cm": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.5, 1.8],
+  "grasp_z_raise_steps_cm": [
+    0.0,
+    0.2,
+    0.4,
+    0.6,
+    0.8,
+    1.0,
+    1.2,
+    1.5,
+    1.8
+  ],
   "grasp_z_raise_basis": "설계값: 바닥/관절 여유로 IK 해가 없을 때 패드 목표 z를 단계적으로 올려 재시도(cm)",
   "close_width_ratio": 0.75,
   "close_width_ratio_basis": "원본 LKW_robot.py:453 close_angle(): 물체 폭×0.75 간격이 되는 J6 (gripper_geom.npz gap 표)",
   "j2_gravity_droop_deg": -0.94,
   "j2_gravity_droop_basis": "실측 최대치: configs/arm_limits.json shoulder_load_test_20261207 load_65 dj2_deg=-0.94(|ΔJ2|<=0.94°, Δz -0.81~-0.95cm, experiments/20261207_hw_calib/README.md §4). 계획기는 열린 집기 자세의 J2가 이만큼 처진 실측에서 첫 닫기 경로를 검사한다(서버가 실측 시작점으로 다시 검사, 12-08 실기 400 '경로 10/200에서 바닥 여유 위반'). 2026-12-08 이전 코드 상수는 -0.9",
-  "gravity_droop_j234_deg": [-0.94, -0.64, -0.66],
+  "gravity_droop_j234_deg": [
+    -0.94,
+    -0.64,
+    -0.66
+  ],
   "gravity_droop_j234_min_load": 64.0,
   "gravity_droop_j234_basis": "실측(configs/arm_limits.json shoulder_load_test_20261207 load_65=65.36): dJ2=-0.94, dJ3=-0.64, dJ4=-0.66°를 함께 적용하면 FK 실측 처짐 Δz=-0.81cm를 0.01cm 안에서 재현한다(해당 실측 구간 load >= 64.0 적용; 저·중부하 20261208_001520_vinyl load=42.6 실측은 dJ2=-0.84, dJ3=-0.45, dJ4=+0.45)",
-  "profile_fallbacks": ["extended_verified"],
+  "profile_fallbacks": [
+    "extended_verified"
+  ],
   "profile_fallbacks_basis": "2026-12-08 전수 점검 실측(experiments/20261208_plan_sweep/before_fixes.md vs before_fixes_extended_repo.md): conservative는 로봇 중심 10cm 안에서 모든 물체가 '집기 IK 해 없음'(물체별 85~89%), extended_verified(arm_limits.json, 12-07 토크 ON 원거리·초근거리 실측 통과분)는 94~100%. 기본 프로필 계획이 아래 사유로 실패했을 때만 순서대로 한 번씩 다시 계획한다. 빈 목록이면 폴백 없음",
-  "profile_fallback_on_reasons": ["집기 IK 해 없음", "위 대기 IK 해 없음"],
-  "profile_fallback_on_reasons_basis": "stage_plan 실패 사유 문구(IK 해 없음 계열). 충돌·바닥 여유·림 삽입 등 다른 사유는 관절 한계를 넓혀도 안전 근거가 바뀌지 않으므로 폴백하지 않는다",
+  "profile_fallback_on_reasons": [
+    "집기 IK 해 없음",
+    "위 대기 IK 해 없음",
+    "직육면체 몸체 침범"
+  ],
+  "profile_fallback_on_reasons_basis": "stage_plan 실패 사유 문구(IK 해 없음 계열). 2026-12-12 추가: '직육면체 몸체 침범'은 기본 프로필 자세에서 열린 집게가 팩 몸체에 닿는다는 뜻이라 넓은 관절 범위의 다른 자세(J5 159° 등)로 풀릴 수 있다(Task1 6물체 실기 042008: 반경 9.4cm 누운 팩이 같은 자리에서 확장 프로필로 계획·성공). 폴백 계획도 몸체·이웃·바닥 검사와 서버 등가 검사를 똑같이 거치므로 안전 근거는 바뀌지 않는다. 그 밖의 충돌·바닥 여유·림 삽입 사유는 평소에는 폴백하지 않는다(계획 시간 절약).",
+  "profile_fallback_any_reason_after_resets": 1,
+  "profile_fallback_any_reason_after_resets_basis": "2026-12-12 Task1 6물체 실기 교착: 보이는 물체가 모두 계획 불가 → 제외 기억 초기화 8회(약 20s씩)를 같은 장면으로 반복하다 검출 흔들림으로 실패 문구가 'IK 해 없음'으로 바뀐 순간에야 풀림. 초기화가 1번이라도 일어난 뒤(=판 교착)에는 사유와 상관없이 폴백 프로필까지 시도해 같은 계획 반복 대신 다른 자세를 찾는다. 0이면 끔.",
   "profile_fallback_server_check_profile": "conservative",
   "profile_fallback_server_check_basis": "읽기 전용 서버 소스 확인(2026-12-08): wt/integ2/members/LKW/pi/LKW_robot_server.py LIMITS=LKW_robot.LIMITS=[[0,180],[0,152],[0,170],[0,170],[0,270],[10,165]](J3·J4 음수면 move() 1261행 HTTP 400 '관절 목표의 개수 또는 각도가 명령 한계 밖입니다.'), LKW_safety._check 어깨 부하>70(dofbot/kin/arm_model.MAX_SHOULDER_LOAD)·반경>29cm(LKW_robot.REACH_MAX_CM)면 400 '작업 범위·어깨 부하 한계 위반'. 이 값들은 arm_limits.json conservative 프로필과 같다. 프로필 이름을 넣으면 폴백 계획의 모든 실행 구간을 그 프로필로 다시 검사해 서버가 거부할 계획을 계획 단계에서 버린다. null = 검사 안 함(서버가 400으로 거부하면 실행기가 그 물체만 포기). Pi에 배포된 서버의 한계가 소스와 같은지는 미확인",
   "regrasp": {
@@ -38,20 +81,64 @@
     "object_time_budget_s": 60.0,
     "object_time_budget_basis": "오케스트레이터 작업 지시(2026-12-08)의 물체당 60s 제한(규정 원문 미확인). 재파지 전에 '이 물체 경과 + 재파지 grasp 단계 추정 + 남은 들기~대기 추정'(stage_plan.move_ms 합, 서버 정착 시간 미포함 → 실제보다 짧게 나오는 추정)이 이 값을 넘으면 재파지를 건너뛴다",
     "variants": [
-      {"name": "next_j5", "skip_used_j5": true, "pad_z_delta_cm": 0.0, "advance_cm": 0.0},
-      {"name": "lower_pad", "skip_used_j5": false, "pad_z_delta_cm": -0.2, "advance_cm": 0.0},
-      {"name": "advance", "skip_used_j5": false, "pad_z_delta_cm": 0.0, "advance_cm": 0.5}
+      {
+        "name": "next_j5",
+        "skip_used_j5": true,
+        "pad_z_delta_cm": 0.0,
+        "advance_cm": 0.0
+      },
+      {
+        "name": "lower_pad",
+        "skip_used_j5": false,
+        "pad_z_delta_cm": -0.2,
+        "advance_cm": 0.0
+      },
+      {
+        "name": "advance",
+        "skip_used_j5": false,
+        "pad_z_delta_cm": 0.0,
+        "advance_cm": 0.5
+      }
     ],
     "_basis": "설계값(추정, 실기 미검증): 빈손 닫힘(stage_execute 빈손 판정) 직후 대기 자세로 돌아가지 않고 제자리에서 변형 계획으로 1회 다시 집는다. 변형은 순서대로 시도해 계획 함수(stage_plan.plan_regrasp → 모든 안전 검사)를 처음 통과한 것 하나만 쓴다. next_j5 = 정렬 J5 후보 중 방금 쓴 J5(와 180° 차이 = 같은 손가락 선)를 뺀 다음 것, lower_pad = 패드 중심 z를 -0.2cm(grasp_z_raise_steps_cm 간격과 같은 단계, 바닥 여유 IK 하한은 그대로 적용), advance = 목표점을 베이스→물체 수평 방향(접근 축)으로 0.5cm 전진(검출 위치 오차 추정치). 모든 변형은 패드 z 상향 단계를 쓰지 않는다(같은 자세로 되돌아가는 것 방지). 통과하는 변형이 없으면 재파지를 건너뛰고 기존 빈손 처리(들어 올린 뒤 열고 대기 자세)"
   },
   "endgame_min_remaining_s": 20.0,
-  "endgame_min_remaining_basis": "실측 하한(2026-12-08): experiments/20261208_live_verify/README.md §3 12:32 실기 판(3/3, 92.144s)에서 가장 짧은 물체 실행 paper#1이 녹화 200프레임 @ record_fps 10Hz = 약 20s(재파지 0, 비전·계획 시간 미포함이라 실제 한 물체 소요보다 짧은 값). 판 남은 시간(task_spec time_limit_s 180 - 경과)이 이 값보다 작으면 가장 빠른 실측 집기도 끝낼 수 없으므로 round_runner가 새 집기를 시작하지 않는다(바퀴 시작·실행 직전 확인). 마감 뒤 완료 물체 인정 여부는 시험 규정 미확인. null = 끔",
+  "endgame_min_remaining_basis": "실측 하한(2026-12-08): experiments/20261208_live_verify/README.md §3 12:32 실기 판(3/3, 92.144s)에서 가장 짧은 물체 실행 paper#1이 녹화 200프레임 @ record_fps 10Hz = 약 20s(재파지 0, 비전·계획 시간 미포함이라 실제 한 물체 소요보다 짧은 값). 판 남은 시간(판 시간 한도 = task_spec time_limit_per_object_s 60 × 물체 수, 기본 3개 180s - 경과)이 이 값보다 작으면 가장 빠른 실측 집기도 끝낼 수 없으므로 round_runner가 새 집기를 시작하지 않는다(바퀴 시작·실행 직전 확인). 마감 뒤 완료 물체 인정 여부는 시험 규정 미확인. null = 끔",
   "close_tilt_co_solve_max_delta_deg": 6.0,
   "close_tilt_co_solve_basis": "2026-12-08 Round 2 세운 야쿠르트(2.55, 13.21) 오프라인 스윕: 단일 최소 open_tilt(18/20/22°)만 뽑으면 closed_tilt(28~34°)와 ±4° 창 밖으로 어긋남. open×closed 기울기를 Δ<=6.0° 공동 탐색(co-solve)하면 conservative에서 pz=8.34(dt=0°) 및 pz=7.74(tip_z=6.73cm, 깊이 1.67cm) 해가 복구됨",
-  "rim_pinch_allowed_materials": ["plastic"],
+  "rim_pinch_allowed_materials": [
+    "plastic"
+  ],
   "rim_pinch_allowed_materials_basis": "2026-12-08 Round 2 paper#1 부검: rim_pinch(close_width=0.25cm, J6=165°)는 중공 컵 림 전용인데 paper 상자에 잘못 폴백되어 모서리를 밀어냄. 플라스틱(컵) 외 재질은 rim_pinch 금지",
   "standing_cylinder_fixed_j5_deg": 90.0,
   "standing_cylinder_fixed_j5_basis": "2026-12-08 오프라인 검증: 세운 비컵 원통형 plastic(야쿠르트)은 회전 대칭이며 J5=180°에서 앞/뒤 손끝 높이 차 Δz=2.6~2.8cm 비대칭이 생기고, r>=17cm 어안 원근 왜곡(aspect 1.27~1.57)이 strict_j5를 오발동시킬 수 있으므로 J5=90.0° 고정",
+  "target_approach_guard": {
+    "enabled": true,
+    "max_tilt_change_deg": 5.0,
+    "near_xy_extra_cm": 4.0,
+    "near_z_extra_cm": 4.0,
+    "rigid_materials": [
+      "plastic"
+    ],
+    "box_check": false,
+    "box_check_basis": "상자(직육면체) 몸체 검사는 세운 야쿠르트 4.2×4.2×8.4 위쪽 파지·뒤집힌 컵 등 실기 성공 파지까지 막아(테스트 회귀) 끈다. 몸체·손가락 검사는 누운 컵 원뿔대에만 적용",
+    "tilt_check_z_extra_cm": 1.0,
+    "tilt_check_skip_postures": [
+      "standing"
+    ],
+    "tilt_check_skip_postures_basis": "2026-12-11 실기: 서 있는 야쿠르트 side_enclose 2회(20261211_162450·163257, 위 대기 23°→집기 하강 35°)와 서 있는 종이팩 side_enclose(184506, 41°→53°)가 물체 근처 12° 기울기 변화로 성공. 기울기 급변 검사(5°)는 누운 요플레 림 진입 근거라 서 있는 물체에는 적용하지 않는다. 가드를 Task1 이름 경로·후보 단위로 넓히면서(같은 날 Codex 검토 공통 P0) 이 성공 파지가 막혀 범위를 근거에 맞춤",
+    "finger_contact_tol_cm": 0.2,
+    "body_xy_margin_cm": 0.3,
+    "body_z_margin_cm": 0.3,
+    "samples": 11,
+    "_basis": "2026-12-11 사용자 지시(끄고 검사 넣기): 누운 요플레 림 진입에서 집게 윗부분이 컵을 밀었고(손끝 직선·기울기 40° 유지), 밀기는 물체 근처에서 기울기 46→26°로 휘둘렀다. 물체 근처 접근 구간의 기울기 변화 5° 이하, 강체(플라스틱) 대상 상자와 집게 몸체(손가락 제외) 침범 금지. 수치는 추정값(실기 조정 예정)",
+    "body_enclose_margin_cm": -0.3,
+    "body_enclose_margin_basis": "2026-12-11 사용자 지시(원기둥 가운데 잡기): 누운 요플레 몸통 감싸기(taper_body_enclose, 기울기 33.8°, 손끝 z 1.36)는 집게 몸체 576점 중 20점이 원기둥 표면 ±0.3cm(최대 0.25cm 안쪽)에 걸려 막혔다. 걸린 점은 손바닥이 아니라 손가락 링크 안쪽(J5 프레임 z 6.6~7.8cm, x ±1.5~2.4cm). 친구 조 저장소 bag_pick.py CUP_LYING(손교시, pitch 56=우리 기울기 약 34°, 손끝 판 위 약 1.8cm, '컵이 손가락 안쪽까지 깊게')과 같은 자세라 이 전략에서만 0.3cm 접촉을 허용(추정, 실기 확인 예정)"
+  },
+  "non_grasp_motions": {
+    "enabled": false,
+    "_basis": "2026-12-11 사용자 지시(끄고 검사 넣기): 실기 누운 요플레 밀기에서 손끝이 바닥 1.6~1.9cm로 4.7cm 미끄러지는 동안 집게 기울기가 46→26°(J3 5→54°, J4 72→18°)로 바뀌어 집게 몸통이 크게 휘둘렸고 끌어오기도 위험했다. 밀기·끌어오기·근거리 밀어내기(재배치 전부)를 기본으로 끈다. run_real_round --allow-reposition으로만 켠다"
+  },
   "pull_into_workspace": {
     "direct_max_radius_cm": 25.5,
     "hook_max_radius_cm": 27.5,
@@ -63,6 +150,26 @@
     "max_attempts_per_spot": 2,
     "min_remaining_s": 36.0,
     "basis": "2026-12-08 Round 2 paper#1(-7.9, 25.3, 원단 31.2~32.9cm) 오프라인 감사: conservative center_enclose 한계 r=25.5cm, 닫힌 J6=165° tip_z=1.5cm 후크 최대 도달 r=27.50cm, 빈 측면 대각선 긁기(Lateral Rake) 경로는 conservative·Pi 한계·이웃 4개 충돌 전부 통과(load<=63.9), Pull(16~20s)+재인식+Pick(20~24s) 최소 잔여 36.0s"
+  },
+  "reposition_same_object": {
+    "_basis": "2026-12-09 실기 20261209_144624~144742: 초코파이 봉지 hook_pull 4연속(-8.95,16.65)→(-8.78,15.81)→(-8.60,15.59)×2. 2.5cm 격자 키(_spot_key)가 끌릴 때마다 (-4,7)→(-4,6)→(-3,6)으로 바뀌어 위치별 상한 2회가 매번 초기화됨. 같은 재질 그룹(paper·vinyl은 한 그룹: VLM 재라벨이 번갈아도 상한 유지)·반경 매칭(끌기 1회 이동 0.3~0.9cm, 끌기 목표 (-8.29,15.41)까지 포함, 성공 배치하면 기록 삭제)으로 같은 물체 재배치를 max_per_object회로 제한하고, 넘으면 재배치 없이 다음 물체로 넘어간다(직접 파지는 계속 시도). enabled=false 또는 블록 없음 = 상한 없음(기존 동작).",
+    "enabled": true,
+    "max_per_object": 2,
+    "same_object_radius_cm": 3.5
+  },
+  "flat_pouch_edge_pinch": {
+    "_basis": "2026-12-09 초코파이 봉지 8.66x12.08cm(높이 1.5~2.0cm 교사 추정, 실기 메타 4.8cm는 paper 규칙값) 대응. 자세 flat_pouch(latent v3 flat_pouch 확률 >= sheets_5cm.json latent_flat_fusion.flat_pouch_min_prob)이고 짧은 변이 열린 집게 간격보다 넓으면, 발자국 모서리 쪽 국소 현(chord)이 min_chord_cm~(열린 간격-edge_margin_cm)인 지점을 닫힘 방향에 정렬된 J5(strict, 미세 편차 제외)로 걸쳐 모서리를 접어 쥔다. 오프라인 실측 열린 간격 finger_gap_cm(open_deg=40) 5.82cm, 국소 현 상한 5.22cm. 높이 융합만으로는 자세가 flat(edge_pinch 아님)이므로 v2 롤백 시 edge_pinch는 나오지 않는다. 모서리를 쥔 봉지의 늘어짐(운반 중 쓸림)은 실기 미검증(추정).",
+    "enabled": false,
+    "_enabled_basis": "2026-12-12 사용자 지적(Task2 실기에서 종이팩·비닐을 모서리로 집다 실패, 'task1에서도 안 쓰던 과거 잔재'): 2026-12-10 초코파이를 중앙 저손끝 파지로 바꾼 뒤 Task1은 모서리 집기를 쓰지 않는다. 이름 없는 납작 비닐(Test2)이 여기로 떨어졌으므로 끈다. Test2 납작 비닐은 vision.json test2_shape_to_task1_rules로 초코파이 중앙 규칙을 쓴다.",
+    "materials": [
+      "vinyl",
+      "paper"
+    ],
+    "edge_margin_cm": 0.6,
+    "min_chord_cm": 2.0,
+    "band_half_cm": 0.6,
+    "max_pad_z_cm": 1.2,
+    "close_width_cm": 1.4
   },
   "meridian_blocking": {
     "enabled": true,
@@ -81,10 +188,29 @@
   "vinyl_aligned_max_closed_tip_z_basis": "2026-12-08 126포즈 및 Round 3/5 실측 스윕: 기존 1.05cm 상한은 Round 3 vinyl#1(20.62cm, closed_tip=1.38cm)과 Round 5 vinyl#2(22.95cm, J5=165.6도 auto 비대칭-Z open_pz=2.8→close_pz=1.40, load=63.2, pad_low=0.61)의 정렬 J5를 탈락시켜 중립 J5=86도 empty_close 유발 → 1.45cm로 상향(비닐 높이 2.21cm 대비 여전히 0.76cm 아래)",
   "vinyl_aligned_asym_z": {
     "enabled": true,
-    "open_pad_z_cm": [2.2, 2.5, 2.8, 3.0],
-    "close_pad_z_cm": [1.2, 1.3, 1.4, 1.5],
-    "open_pad_offsets_cm": [0.35, 0.2, 0.0],
-    "close_pad_offsets_cm": [0.75, 0.55, 0.35, 0.0],
+    "open_pad_z_cm": [
+      2.2,
+      2.5,
+      2.8,
+      3.0
+    ],
+    "close_pad_z_cm": [
+      1.2,
+      1.3,
+      1.4,
+      1.5
+    ],
+    "open_pad_offsets_cm": [
+      0.35,
+      0.2,
+      0.0
+    ],
+    "close_pad_offsets_cm": [
+      0.75,
+      0.55,
+      0.35,
+      0.0
+    ],
     "basis": "2026-12-08 비대칭-Z 핀치-스쿱 오프라인 스윕: J5가 90도 대비 크게 회전(Round 5 vinyl#2 J5=165.6도)하면 열린(40도) 하단 손가락이 TCP보다 1.96cm 처져 동일 pad_z에서는 open이 바닥 하한에 걸리지만, open_pz(2.2~3.0cm)에서 시작해 닫힘과 동시에 close_pz(1.2~1.5cm)로 내리면 126포즈(3방위x6반경x7각) 정렬 커버리지가 84/126(66.7%)에서 126/126(100.0%)으로 향상"
   },
   "near_field_paddle_nudge": {
@@ -101,7 +227,10 @@
     "exit_az_offset_deg": 24.0,
     "push_out_extra_r_cm": 3.0,
     "min_push_out_r_cm": 15.0,
-    "az_clamp_deg": [12.0, 168.0],
+    "az_clamp_deg": [
+      12.0,
+      168.0
+    ],
     "paddle_j5_real_deg": 180.0,
     "min_pad_low_cm": 0.35,
     "basis": "2026-12-08 S2 방사형 패들 전도 스윕(Round 5 plastic#3 -0.68,9.32cm h=8.4cm): 닫힌 L4(10.84~11.25cm)로는 r<=12.5cm conservative 해 없음. 열린 J6=40도(L4 8.62cm, ±3.28cm) + J5_real=180도로 r_tcp=max(r_b+2.2, 11.2)cm, z=4.0cm 접선-외향 스윕 시 r=8.5~12.5cm x az=30~140도 42/42 지점 전 구간 안전 통과(load<=41.6) 및 r>=10~15cm로 전도/이탈(전도 후 7/7 방향 plan_pick 통과)"
@@ -110,24 +239,98 @@
   "select_crowd_basis": "계산값(2026-12-08, 실기 측정 아님): src/dofbot_hybrid/assets/gripper_geom.npz 볼록 껍질(kinematics.grip_hull_m)을 J6=40도(placement.gripper_open_deg, conservative·extended_verified 공통)에서 손끝부터 4cm 띠로 자른 개방축(x) 범위 -3.642~3.669cm → 열린 손끝 바깥 폭 7.31cm. 같은 각의 안쪽 간격 finger_gap_cm(40)=5.82cm라 손가락 한쪽 두께 약 0.74cm. stage_select._crowded_ids 혼잡 판정: 가장 가까운 다른 후보와의 가장자리 거리 < (7.31 - min(물체 단축 폭, 5.82))/2(0.74~3.66cm)이면 혼잡으로 보고, 점유 회수·색종이 뒤 막힘 다음 순위에서 고립 물체를 먼저 집는다(이웃 후보를 먼저 치우는 효과). 색종이 위에 놓인 물체처럼 옮기지 않을 물체는 이웃으로 세지 않는다. 위치 오차 여유는 더하지 않았다.",
   "materials": {
     "paper": {
-      "pad_z": ["abs", 1.50],
+      "round_ball_j5_sweep": {
+        "enabled": true,
+        "step_deg": 15.0,
+        "max_aspect": 1.3,
+        "_basis": "2026-12-11 16:35 라운드 스캔 9 재현: 종이공 옆 이웃으로 기존 J5 후보(90·45·135·4·180°) 모두 열린 집게 이웃 충돌, 10° 간격 탐색에서 160·170° 통과, 15° 간격으로도 같은 재현 결과(실패 시 계획 시간 9→7s 이하). 장단비 1.3 이하 종이공만, 기존 후보 뒤에 덧붙임(추정값)"
+      },
+      "pad_z": [
+        "abs",
+        1.5
+      ],
       "close_width_cm": null,
       "close_width_cap_cm": 3.2,
-      "basis": "구긴 종이 공은 폭 한계 검사 유지 후 말랑한 특성을 감안해 pad_z=1.50cm(비스듬히 바닥 근처 파지)와 닫힘 폭 상한 3.2cm(약 136°)로 단단히 압축 파지"
+      "mound_max_pad_z_cm": 2.0,
+      "mound_max_pad_z_basis": "2026-12-11 실기: 이웃 회피로 패드가 3.3cm(4.5cm 공의 윗부분)까지 올라가 놓침. 사용자 지시(과감하게 아래로)로 2.0cm 이상 올리지 않음",
+      "basis": "구긴 종이 공은 폭 한계 검사 유지 후 말랑한 특성을 감안해 pad_z=1.50cm(비스듬히 바닥 근처 파지)와 닫힘 폭 상한 3.2cm(약 136°)로 단단히 압축 파지",
+      "standing_top_clear": {
+        "height_margin_cm": 0.1,
+        "palm_clear_cm": 0.45,
+        "basis": "2026-12-10 Task1 서 있는 보라 종이팩(높이 12cm, configs/task_spec.json task1_known_objects.paper_pack): 자세 standing일 때만 적용. 값은 materials.plastic.standing_top_clear(야쿠르트 실기 검증)와 같게 두어 손바닥이 팩 윗면에 닿아 넘어뜨리지 않도록 패드를 올린다. 종이공(mound)·누운 팩에는 적용되지 않는다."
+      }
     },
     "vinyl": {
-      "pad_z": ["abs", 1.50],
-      "close_width_cm": 2.0,
-      "basis": "원거리·근거리 모두 비닐 바닥에 얕게 튀지 않도록 pad_z=1.50cm(풀패드 파지)로 내리고 닫기 폭 2.0cm로 눌러 쥐기"
+      "pad_z": [
+        "abs",
+        1.5
+      ],
+      "close_width_cm": 1.4,
+      "basis": "원거리·근거리 모두 비닐 바닥에 얕게 튀지 않도록 pad_z=1.50cm(풀패드 파지)로 내리고 닫기 폭 1.4cm(패드 간격 1.05cm)로 눌러 쥐기"
     },
     "plastic": {
-      "pad_z": ["frac", 0.42],
+      "pad_z": [
+        "frac",
+        0.42
+      ],
       "close_width_cm": null,
       "basis": "원본 LKW_grasp_spec.py yakult|경사면 밀림 방지를 위해 더 깊게 파지(패드 = 키×0.42, 야쿠르트 등 연속-피치 IK)",
       "standing_top_clear": {
-        "height_margin_cm": 0.3,
-        "palm_clear_cm": 0.6,
-        "basis": "2026-12-08 16:46 실기(datasets/real_raw/20261208_164626_plastic) 사실: 세운 야쿠르트(추정 높이 8.4cm)를 패드 3.53cm(키×0.42)로 계획했는데, 열린 집게 손바닥은 손끝 위 3.22cm(gripper_geom.npz body 점, J6=40도)라 손바닥이 병 윗면보다 약 3cm 아래로 내려가야 하는 계획이었다. 실제로 하강이 목표보다 1.2~1.7cm 위에서 '관절 무반응'으로 멈췄고 병이 쓰러졌다. height_margin_cm: 사용자 보고('야쿠르트병을 너무 낮게 판정')에 따른 높이 여유. 원본 LKW_grasp_spec.py HEIGHTS의 사용자 자 실측 8.3cm(2026-11-23)보다 0.4cm 높은 8.7cm를 윗면으로 본다. palm_clear_cm: 기존 palm_clear 0.15cm + 하강 처짐(experiments/20261207_hw_calib/README.md §4, 최대 Δz -0.81~-0.95cm)의 약 절반. 손가락 길이(손끝→손바닥 3.22cm)가 고정이라 여유를 키울수록 병을 잡는 깊이가 줄어 빈손 위험이 커지는 맞교환이다(여유 1.5cm일 때 잡는 깊이 0.8cm, 오프라인 계산). 계획기는 실제 IK 자세(열림·닫힘)의 몸체 점이 윗면+여유(9.3cm) 아래로 내려가면 그 후보를 버리고 패드를 올린다(stage_plan._top_clear_violation). 실기 미검증."
+        "height_margin_cm": 0.1,
+        "palm_clear_cm": 0.45,
+        "basis": "2026-12-08 실기 및 2026-12-09 보완: 실측 8.3cm 야쿠르트 기준 윗면 8.5cm+0.45cm=8.95cm 여유(+0.65cm)로 손바닥 윗면 충돌을 방지하면서도 상단 파지 깊이(+0.35cm)를 확보해 empty_close를 줄인다."
+      },
+      "lying_cup_rim_taught": {
+        "enabled": true,
+        "tilt_deg": 30.8,
+        "spread_deg": [
+          0,
+          -2,
+          2,
+          -4,
+          4,
+          -6,
+          6
+        ],
+        "_basis": "2026-12-11 손 교시 datasets/grasp_labels/20261211_175151(_j5flip): 먼 누운 요플레 입구 벽 안팎 파지, 기울기 30.8°, 패드 중심 z 3.79cm(규칙 pad_z 3.96과 일치), 실기 닫기 153°에서 멈춤·들기·운반 유지 확인. 놓기는 손가락이 컵 안에 걸려 실패"
+      },
+      "lying_cup_place": {
+        "enabled": true,
+        "cup_low_z_cm": [
+          0.3,
+          0.8
+        ],
+        "place_bias_cm": [
+          2.6,
+          2.2
+        ],
+        "place_bias_basis_20261211": "실기 2회: 예측 컵 중심 대비 실제 놓인 위치 (-2.9,-2.1), (-2.3,-2.3)cm로 같은 방향 치우침. 평균의 반대 방향으로 목표를 옮긴다(2회 표본, 추정값). 원인(놓은 뒤 구름·비전 중심 편향) 미확인. 최저점 상한 1.5→0.8cm는 구름 줄이기용",
+        "finger_low_min_cm": 0.6,
+        "xy_search_cm": 4.0,
+        "tip_z_cm": [
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ],
+        "max_center_err_cm": 2.5,
+        "withdraw_cm": [
+          4.0,
+          3.0,
+          2.5,
+          2.0
+        ],
+        "max_line_dev_cm": 1.0,
+        "above_extra_cm": 6.0,
+        "_basis": "2026-12-11 실기: 림 파지 컵을 색종이 위 10cm에서 열자 안쪽 손가락에 걸려 매달림. 컵 최저점을 색종이 0.3~1.5cm 위에 두고 연 뒤 집게 축 방향으로 빼서 진입의 반대로 손가락을 입구에서 뺀다(실측 전, 추정)"
+      },
+      "lying_cup_orientation": {
+        "enabled": true,
+        "mouth_facing_max_deg": 40.0,
+        "bottom_facing_min_deg": 140.0,
+        "_basis": "2026-12-11 사용자 규칙: 팔에서 볼 때 입구가 팔 쪽이면 아래쪽 림 잡기, 바닥(빨간 원)이 팔 쪽이면 그쪽으로 집게를 넣어 바닥 끝 감싸기, 옆으로 누웠으면 수직 하강 원통(몸통) 잡기를 먼저 시도. Δ=0°가 입구가 팔 쪽. 40°/140° 경계는 추정값(실기 조정 예정)"
       },
       "lying_bottom_enclose": {
         "_source": "2026-12-08 grasp_strategy.lying_bottom_enclose: 누운 테이퍼 컵의 좁은 바닥 끝 단면을 컵 축에 수직으로 감싸 쥐는 전략. 기본 전략이 아니라 림 파지 다음의 좁은 조건 후보다. 전부 실기 미검증(추정) 값이다. 자문 원문: experiments/20261208_lying_cup/astra_advice.md",
@@ -149,5 +352,317 @@
         "close_gap_basis": "추정(아스트라 자문, 실기 미검증): 무부하 명령 간격 5.30~5.40cm의 가운데(J6 약 68도). plan_pick이 close_width_ratio를 곱하므로 전략은 close_width_cm = close_gap_cm / close_width_ratio(0.75) = 7.13을 넘긴다. 국소 폭 5.61cm에 닿는 J6는 약 57도라 j6_stall 판정(열림+3도)과 겹치지 않는다. 종전 0.75 x 폭(약 4.21cm)은 얇은 컵 과압착 의심 값."
       }
     }
+  },
+  "grasp_tamp_overhaul": {
+    "_basis": "2026-12-10 CLAUDE_OVERHAUL_SPEC(D1~D5) + astra6_grasp_ik_advice/astra6_vision_oop_advice + 사용자 결정(초코파이 중앙 유지, D2·D4·투영 보정은 기본 꺼짐 플래그). 수치는 각 _basis에 출처를 적었고 실기 미검증 값은 '추정'으로 표시한다.",
+    "finger_path_check": {
+      "enabled": true,
+      "contact_tol_cm": 0.1,
+      "steps": 11,
+      "_basis": "실측 집게 메시(gripper_geom.npz) 손바닥(palm 5.32cm) 너머 손가락 점을 FK로 옮겨, 열린 손가락(J6=open_deg)이 위 대기→집기 하강 중 직육면체(서 있는 종이팩) 안으로 0.1cm 넘게 들어가면 거부한다. 0.1cm는 박스 모델 경계 접촉 허용(추정)."
+    },
+    "paper_pack": {
+      "side_first_min_radius_cm": 13.0,
+      "side_eff_width_margin_cm": 0.35,
+      "side_j5_search_fracs": [
+        0.0,
+        0.25,
+        0.5,
+        0.75,
+        1.0
+      ],
+      "side_pad_contact_len_cm": 1.5,
+      "task1_side_max_j5_rot_deg": 55.0,
+      "task1_side_max_j5_rot_deg_basis_2": "2026-12-11 20:43 실기: (10.9,21.6) yaw 45° 세운 팩이 45° 상한에서 옆잡기 후보가 FK 폭(5.67>5.47cm)으로 탈락→위 집기 빈손 2회. 55°면 넓은 면 정렬 J5 36°(폭 4.87cm) 통과, 위치 4×방향 4 = 16/16 옆잡기(오프라인 계획)",
+      "side_j5_search_both_faces": true,
+      "axis_grasp": {
+        "enabled": true,
+        "apply_to_unnamed_carton": true,
+        "_basis_unnamed_carton": "2026-12-12 Task2 3물체 실기: Task1 규칙을 끄자 다른 조 세운 분홍 팩(이름 없음, carton)이 옆잡기 대기 IK 실패 → 위잡기(기울기 42°)로 떨어짐. 축 관통 감싸기는 물체 이름이 아니라 검출 치수(폭·길이·높이)로 계획하므로 이름 없는 세운 팩에도 쓴다(실기 근거: 우리 팩 3회 성공, 다른 조 팩은 미확인).",
+        "tilts_deg": [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60],
+        "grip_depth_below_top_cm": [3.0, 2.5, 2.0, 1.5, 3.5, 4.5, 5.5, 6.5],
+        "_basis_depth": "2026-12-12 1물체 실기(035417·035437) 녹화: 닫는 동안 팔이 1.7~1.9cm 물러나고 1.1~1.3cm 올라감(열림·닫힘 IK를 따로 풀던 결함) → 제자리 닫기로 고침. 제자리 닫기에서 패드 2.5cm 이상 깊이는 손가락 사이 연결 링크가 팩 윗부분에 들어감(계획 모델, 침범 z 7.7~12.2cm). 성공한 2차 시도는 닫힘 중 1.2cm 올라가 실제로는 얕게 잡혔음(추정) → 꼭대기 아래 2.0·1.5cm 추가.",
+        "pull_toward_robot_cm": [0.0, 0.5, 1.0],
+        "pad_inside_face_cm": 1.5,
+        "pad_inside_face_lateral_cm": 0.75,
+        "_basis_lateral": "좌우 잡기는 팔 쪽 당김이 닫힘 방향과 수직이라 두 손가락이 팩 좌우 면을 그대로 감싼다 → 패드 중심이 앞면에서 0.75cm(패드 반폭 추정) 이상 안쪽이면 허용. 앞뒤 잡기 1.5cm(040752 실패 근거)는 유지. 오프라인: 좌우 잡기 자리 11→15/17.",
+        "_basis_pull_20261212_0408": "1물체 실기 040752: 반경 25cm 팩, 팔 쪽 1.5cm 당김 자리에서 집게가 팩 로봇 쪽 옆 허공에서 닫힘(빈손 J6 130°, 실측 J2 명령보다 1.5° 덜 내려감). 같은 판 재시도 0.5cm 당김은 성공, 040642(0.5cm)도 성공 → 당김 최대 1.0cm·패드 중심은 앞뒤 면에서 1.5cm 이상 안쪽. 오프라인 17자리 중 16자리 축 관통 계획(나머지는 기존 규칙).",
+        "_basis_pull": "비스듬할수록 손바닥이 팩 로봇 쪽 윗모서리로 들어가 패드를 팔 쪽으로 당기되(단면 실험: 넓은 면 패드 6cm·1cm 당김 침범 0점), 패드 중심은 앞뒤 면에서 1cm 이상 안쪽(모서리 간신히 물기 방지, 사용자 지시). 1cm는 추정값.",
+        "axis_cross_below_top_cm": 1.5,
+        "faces": ["narrow", "wide"],
+        "vertical_tilt_max_deg": 15.0,
+        "_basis_faces": "2026-12-12 사용자 지시: 가까워 수직으로 갈 수 있으면 짧은 축(어느 방향이든), 멀어 비스듬히 가면 기둥을 좌우로 감싸는 면(닫힘 선이 접근 방향에 가장 수직)을 모든 기울기에서 먼저, 앞뒤 잡기는 마지막. 근거: 040752 앞뒤 잡기(J5≈0°)가 팩을 다 감싸지 못함. 15°는 추정.",
+        "wide_open_deg": 5.0,
+        "max_closing_yaw_error_deg": 6.0,
+        "test2_far": {
+          "min_radius_cm": 18.0,
+          "max_extra_pull_radius_cm": 22.0,
+          "tilts_deg": [30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60],
+          "grip_depth_below_top_cm": [3.0, 2.5, 2.0, 1.75],
+          "extra_pull_cm": [1.2, 1.25, 1.5],
+          "min_high_pad_depth_cm": 1.5,
+          "retry_depth_gain_cm": 0.15,
+          "retry_match_radius_cm": 2.5,
+          "_basis": "2026-12-12 저장 관측 163300·163354·163414의 오프라인 IK: 기존 좌우 파지보다 1.2~1.5cm 당김에서 더 깊은 후보가 생긴다. 기존 좌우 끝 여유를 접촉 패드 FK에도 적용한다. 040752 반경 25cm의 1.5cm 당김 빈손 기록을 반영해 확장 당김은 반경 18~22cm에서만 허용한다. 각도 간격·깊이·고가 패드 깊이 1.5cm·재시도 0.15cm는 모델 기반 추정, 가까운 재검출 반경 2.5cm는 기존 위치 기억 격자 기준. 실기 미확인."
+        },
+        "_basis": "2026-12-12 사용자 지시: 세운 팩은 요플레처럼 가까우면 수직, 멀면 같은 겨냥을 유지한 채 비스듬히 위에서 팩 중심을 감싼다(모서리 대각선 잡기 금지). 기울기 0°부터 가파른 순으로 IK 가능한 첫 각을 쓴다. 잡는 깊이 3cm(꼭대기 아래)·집게 축이 꼭대기 1.5cm 아래에서 팩 축과 만남은 상대 조 손교시 수치(손끝 꼭대기 아래 3.1cm, 축 교차 1.3cm 아래)를 참고한 추정값(우리 실기 미확인). 얇은 축(3.5cm) 먼저, 막히면 넓은 면(5cm)을 넓은 열림 J6 5°(6.6cm, 사용자 확인값)로. 닫힘선 오차 6°는 추정."
+      },
+      "test2_lying": {
+        "floor_based_pad_z_cm": 2.25,
+        "height_overestimate_cm": 1.5,
+        "top_inset_cm": 0.25,
+        "min_pad_engagement_cm": 0.65,
+        "close_below_narrow_cm": 0.6,
+        "_basis": "2026-12-12 BR 팩 저장 관측 h=5.0cm·사용자 관찰(실제 더 낮음), 상자 맞춤 대안 높이 3.0~4.0cm. 추정 과대 1.5cm를 빼고 그 윗면보다 양쪽 패드의 끝 쪽 0.65cm 구간이 0.25cm 아래에 닿도록 검사한다. 바닥 기준 목표는 2.25cm. 좁은 변 추정치보다 0.6cm 닫으면 BR 재현에서 과잉 닫힘 때의 손끝 연장과 바닥 간섭을 줄인다. 수치는 모델 기반 추정으로 실기 미확인."
+      },
+      "test2_lying_near": {
+        "radius_cm": [9.0, 13.0],
+        "modeled_open_deg": 30.0,
+        "long_axis_fractions": [0.0, 0.15, -0.15, 0.25, -0.25],
+        "pregrasp_radial_offsets_cm": [0.0, 0.5, 1.0, 1.5, 2.5, -0.5, -1.5],
+        "pregrasp_tilt_offsets_deg": [0.0, -4.0, 4.0, -8.0, 8.0, -16.0, 16.0, 22.0],
+        "pregrasp_extra_height_cm": [0.0, 1.0],
+        "_basis": "2026-12-12 171622·171707 관측 반경 12.9·10.7cm. 30°는 집게 메시에서 실제 열림 형상이 있는 최대 벌림, 더 넓은 열림은 last_resort_wide_open의 간격 근거와 메시 검사를 함께 사용한다. 장축 위치·위 대기 이격·피치는 하강 중 모서리 충돌을 피해 보는 오프라인 탐색 간격(추정)."
+      },
+      "task1_side_wide_open": {
+        "enabled": true,
+        "open_deg": 5.0,
+        "gap_cm": 6.6,
+        "pad_z_cm": 7.0,
+        "pad_z_fallback_cm": [
+          8.0
+        ],
+        "low_pad_radial_shift_cm": [
+          -0.5,
+          -1.0,
+          -1.5
+        ],
+        "skip_open_body_check": true,
+        "skip_open_body_check_basis": "2026-12-11 21:4x 실기: J6 5°·팔 쪽 2cm에서 집게가 팩에 덜 붙어 빈손 2회. 사용자: 바닥 여유 충분하니 다가간 상태에서 닫기만. 집게 메시가 J6<30° 자료가 없어 열림 침범을 과대 판정 → 넓은 열림 옆잡기는 열림 검사 생략, 닫힘 검사는 유지",
+        "low_pad_radial_shift_basis_2": "2026-12-11 21:3x 실기: (14.1,13.5) 팩을 팔 쪽 1.0cm·패드 7cm로 2회 빈손(손가락이 팩을 밀어 0.9cm 이동). 사용자 지시로 팔 쪽 2.0cm부터 시도",
+        "low_pad_radial_shift_basis": "오프라인 계획(2026-12-11): 패드 7cm에서 팩 중심을 겨누면 열린 집게 손바닥이 몸체에 들어감(67~114점). 목표를 팔 쪽으로 1.0~1.5cm 당기면 3자리 모두 통과(팩 깊이 절반 1.75~2.5cm 안이라 옆면 접촉 유지 추정)",
+        "pad_z_basis": "2026-12-11 21:09 실기: 패드 9.0cm(꼭대기 아래 3cm) 옆잡기 빈손 → 사용자 지시로 더 아래(7cm)부터 시도. 오프라인 계획에서 낮출수록 열린 집게가 몸체에 닿는 자리가 늘어 8cm, 기존 9cm 순으로 예비 후보",
+        "_basis": "2026-12-11 21:0x 사용자 지시: 집게는 J6 40°보다 더 벌릴 수 있고 그렇게 벌리면 사선 세운 팩(투영 6.0cm)을 수평으로 잡을 수 있다. open_deg 10 = conservative J6 하한. gap_cm 6.6은 사용자 확인 기반 추정값(gripper_geom.npz 표는 J6>=30만 유효, 30° 5.86cm). 실측 미확인"
+      },
+      "side_j5_search_both_faces_basis": "2026-12-11 20:43 실기: 먼 사선 세운 포도 팩(10.9,21.6, yaw 45°)이 짧은 변 정렬만 탐색해 J5 72° 회전 필요 → 옆잡기 후보 0 → 위에서 집기 빈손 2회. 넓은 면(5cm) 정렬은 18° 회전으로 열림 안(사용자: 세운 팩은 위가 아니라 앞으로 집기)",
+      "task1_side_max_j5_rot_basis": "2026-12-11 19:23 실기: 사선 세운 종이팩(-10.1,19.8)이 J5 90° 고정 측면 폭 초과+상단 얕음으로 계획 불가. 폭으로 거른 정렬 쪽 J5 후보를 90°에서 45° 이내만 허용(IK 단계 FK 유효 폭 재검사). 45°는 추정값, 회전 측면 파지 실기 성공 미확인",
+      "return_shallow_top": false,
+      "empty_check_rigid": true,
+      "_basis": "R(90490172...) Attempt 13: 상단 tip 11.42cm(물림 0.58cm) 얕은 안이 대안 없음으로 반환돼 empty_close. 측면 후보는 J5=90°에서 yaw=165° eff_w=6.03>5.42cm로 탈락. 측면 1순위 반경 13cm와 여유 0.35cm는 명세 D1.2 값. 강체 팩은 압축성 예외에서 빼 빈손을 즉시 판정한다(D3). 측면 패드 접촉 길이 1.5cm는 패드 중심 오프셋(1.46~1.60cm, kinematics.py) 근사(추정).",
+      "task1_side_horizontal_max_eff_width_cm": 5.95,
+      "task1_side_horizontal_max_eff_width_basis": "2026-12-12 세운 보라 팩 옆잡기 9회(녹화 첫 프레임 3D 직육면체 위치·yaw로 계산한 J5 90° 수평 닫힘 방향 유효 폭 vs 닫힘 J6): 5.82cm(J6 113°)·5.95cm(112°) 잡힘, 6.06~6.10cm 5회 모두 빈손(J6 118~123°, 6차 실기 팩 yaw 81°는 6.10cm로 2회 빈손). 5.52cm 1회 빈손은 원인 미확인. 잡힌 최대값 5.95cm를 수평 상한으로 두고 넘으면 정렬 J5(task1_side_max_j5_rot_deg 이내)로 돌린다"
+    },
+    "vinyl_steep_wrist": {
+      "enabled": false,
+      "j5_dev_threshold_deg": 45.0,
+      "soft_arrival_sag_deg": 3.1,
+      "extra_margin_cap_cm": 0.6,
+      "_basis": "[2026-12-10 기본 끔: 저장 판 비닐 실측(logs/round_decisions) — 가파른 J5 166.5°/171.5°에서 손끝 1.08/1.40cm는 빈손 2/2, path_reject(손끝 0.2cm)는 |J5-90|=31°(121.4°, 문턱 45° 미만)에서도 발생해 J5 편차 여유로 설명되지 않음. 손끝을 더 올리면 빈손이 늘고 Round 5 단축 정렬 J5 회귀(test_round5_vinyl_aligned_j5)가 깨진다. 정책 코드는 유지, 오프라인 비교용] 명세 D1.4: |J5-90°|>45°이면 한쪽 손가락 팁이 내려가고 soft arrival 처짐 3.1°가 겹쳐 Pi 0.20cm path_reject가 났다. 추가 바닥 여유 = TCP(cm)·sin(3.1°)·|sin(J5-90°)|, 상한 0.6cm(추정)."
+    },
+    "held_object_sweep": {
+      "enabled": false,
+      "xy_inflate_cm": 0.3,
+      "floor_tol_cm": 0.3,
+      "support_band_cm": 1.5,
+      "_basis": "D2.2 AttachedObject 계약(T_world_obj = T_world_J5·T_J5_obj). 기본 꺼짐: 사용자 검토 의견(3/3 되는 판을 막을 수 있음). 저장 장면 비교 후 켠다. 0.3cm 부풀림·바닥 허용은 보정·유격 미실측 추정값, 지지면 접촉 허용 띠 1.5cm는 놓기 하강 마지막·들기 시작 구간(추정)."
+    },
+    "multi_cylinder_obstacles": {
+      "enabled": false,
+      "min_aspect": 1.5,
+      "three_part_min_aspect": 2.5,
+      "_basis": "D2.1: 등가원 0.5·sqrt(w·l)은 외접원이 아니다(8.5×12 초코파이 5.55 대 반대각선 7.35cm). 장축비 1.5 이상은 2~3개 원기둥(각 부분 외접원)으로 나눈다. 기본 꺼짐(검토 의견)."
+    },
+    "dynamic_carry_height": {
+      "enabled": true,
+      "tall_heights_cm": [
+        16.0,
+        18.0,
+        20.0
+      ],
+      "tall_protrusion_cm": 6.0,
+      "safety_margin_cm": 1.0,
+      "_basis": "D2.3: TCP_min_z = 이웃 최고 높이 + 손끝 아래 부착물 돌출 + 여유 1.0cm(추정). 돌출 6cm 이상(서 있는 종이팩 측면 파지 등)은 16→18→20cm 순. 기본 꺼짐(검토 의견)."
+    },
+    "temp_buffer": {
+      "enabled": true,
+      "max_evictions_per_round": 4,
+      "grid_step_cm": 2.0,
+      "min_clear_cm": 1.5,
+      "sheet_keepout_cm": 1.0,
+      "min_radius_cm": 11.0,
+      "max_radius_cm": 22.0,
+      "_basis": "D4: 다른 물체 색종이를 점유한 물체가 자기 색종이로 못 갈 때만 크기 인지형 임시 대피. 대피 이동은 성공 미집계. 기본 꺼짐(검토 의견: 시간 소모·옆 물체 밀기 위험, 마지막 순위). 버퍼 반경 11~22cm는 저장 판 직접 파지 성공 반경 범위 안쪽(추정).",
+      "max_spot_tries": 6,
+      "_basis_20261212": "2026-12-12 켬: 판은 시간 안에서 끝나지 않아야 하는데(round_loop), 6차 실기 장면은 서로 막는 교착이었다 — 종이공(주황 위) 놓기는 파란 색종이 옆 누운 컵에 막히고 컵 놓기는 종이공이 점유한 주황, 세운 팩 놓기는 컵에 막히고 컵 집기는 팩에 막힘. 제외 기억 초기화만으로는 같은 장면이 반복되므로 대피가 유일한 해소책. 대상: 다른 색종이 점유 또는 다른 물체 집기를 막은(blocker) 물체이면서 놓기가 막힌 경우. 이웃 간격은 바닥 윤곽 기준, 후보 자리 최대 6곳 계획 시도. 대피 상한 4회(판 6물체 기준 교착 2쌍 추정)",
+      "relaxed": {
+        "min_clear_cm": 0.8,
+        "sheet_keepout_cm": 0.3,
+        "_basis": "엄격 기준 후보 0개일 때만: 대피 물체 반경을 외접원 대신 긴 변 절반으로, 이웃 여유 0.8cm(계획 단계 이웃 충돌 검사가 따로 있음), 색종이 여유 0.3cm. 2026-12-11 163257 장면 교착(후보 0개) 근거"
+      }
+    },
+    "floating_grasp_guard": {
+      "materials": {
+        "vinyl": {
+          "max_height_cm": 5.0
+        },
+        "paper": {
+          "max_height_cm": 2.6
+        }
+      },
+      "min_tip_z_cm": 2.15,
+      "height_margin_cm": 0.15,
+      "_basis": "종전 VinylGraspGuardPolicy 하드코딩(높이<=2.6cm 물체만, tip_z > max(2.15, 높이+0.15)면 허공). 2.15는 비닐/종이 몸통 높이 띠 상한(ik_pair_solver tip_band), 0.15는 계획 손끝 반올림·잔차 여유(추정). 비닐은 사용자 실측 4.5cm 높이에서도 판정이 동작하도록 상한을 5.0cm로 올렸다(4.5cm 봉지에서 tip 3.30cm는 봉지 안쪽이라 허공 아님). 종이공(2.4~4.8cm)은 종전 상한 2.6cm 유지."
+    },
+    "pull_transition_reasons": [
+      "집기 IK 해 없음",
+      "위 대기 IK 해 없음",
+      "폭",
+      "허공 파지 차단",
+      "서버 등가 검사",
+      "어깨 부하"
+    ],
+    "pull_transition_reasons_basis": "round_runner 직접 파지 실패 → 끌어오기 전환 사유 문구. 앞 3개는 종전 하드코딩. 22:48 실기(a796e5d4): 먼 비닐이 '허공 파지 차단'(conservative)과 폴백 '어깨 부하 70.4/70.0'·'서버 등가 검사'로 막혀 끌어오기도 안 했다. 이 경우도 끌어온다.",
+    "active_plan_overlay": {
+      "max_age_s": 60.0,
+      "match_radius_cm": 4.0,
+      "_basis": "D5(2026-12-10): 실행 중 대시보드가 미리보기(독립 재계획) 대신 라운드가 확정한 계획을 보인다. 22:54 요플레 판에서 실행은 rim_pinch인데 대시보드는 누운 몸통 파지를 보여 사용자가 문제를 제기했다. 1판 60초 제한이라 상태 신선도 60s, 같은 물체 판정은 파지 중 검출 흔들림(재생 자료 최대 0.5~3.6cm 점프)을 덮는 4cm(추정)."
+    },
+    "blocker_first": {
+      "enabled": true,
+      "_basis": "2026-12-11 다물체 MuJoCo CPU 재생(experiments/20261211_soft_gpu/crowd/CROWD_REPORT.md): 이웃 여유 0이나 이웃 무시로 계획을 열면 이웃이 3.7~9.6cm 밀리고 색종이 위 팩이 밀려 나감 → 거부 완화 근거 없음. 같은 무리에서 순서가 성공 수를 0↔1로 바꿈 → '이웃 X 충돌'로 거부되면 X를 남은 후보 맨 앞으로, 다음 스캔에서도 그 자리 먼저(실기 효과 미확인)"
+    },
+    "unplannable_retry": {
+      "max_plan_failures_per_spot": 2,
+      "_basis": "90490172 판: 세운 야쿠르트 (9.6,19.2)가 '놓기 IK 해 없음'으로 5회 반복 계획됐다. 장면이 바뀌어도 같은 자리 계획 실패가 2회 누적되면 그 판에서 더 계획하지 않는다(추정 상한)."
+    },
+    "last_resort_wide_open": {
+      "enabled": true,
+      "open_deg": 5.0,
+      "gap_cm": 6.6,
+      "trigger_margin_cm": 0.5,
+      "real_margin_cm": 0.3,
+      "plan_margin_cm": 0.4,
+      "_basis": "2026-12-12 사용자 지시: Task1·Task2 모두 집을 수 없는 물체는 없다. 일반 계획이 모두 실패하고 짧은 변이 J6 40° 간격(5.82cm)−0.5 초과 ~ 6.6−0.3cm 이하면 J6 5°로 열고 재계획. gap_cm 6.6은 paper_pack.task1_side_wide_open과 같은 사용자 확인값(2026-12-11, 자 실측 미확인). 집게 메시는 J6<30° 자료가 없어 5.86cm로 보므로 계획 폭은 5.86−0.4로 줄여 검사"
+    },
+    "round_loop": {
+      "until_deadline": true,
+      "_basis": "2026-12-12 사용자 지시: 파이프라인은 정해진 시간 안에서 무한 루프로 돈다. 판이 끝나는 경우는 시간 초과 또는 판 위에 집을 물체가 안 보일 때뿐. 6차 실기(152s/360s)에서 계획 실패 2회 제외·총 시도 상한 때문에 물체 3개를 남기고 끝남 → 후보가 모두 제외되거나 계획 불가면 제외 기억을 비우고 다시 돈다. 실패 포함 총 시도 상한도 끈다(한 물체 시간 예산·엔드게임 보호는 유지)"
+    }
+  },
+  "lying_body_enclose_pad_raise_cm": [
+    0.4,
+    0.8,
+    1.2
+  ],
+  "lying_body_enclose_pad_raise_basis": "2026-12-11 오프라인(누운 요플레 실측 규격 지름 4.5·길이 5.0, 사진 1장): 기본 몸통 감싸기(패드 2.6, 손끝 1.36cm)는 열린 집게(J6 40) 하강 때 손가락 사이 몸체(J5 프레임 x ±1.5, z 4.8~5.4cm)가 컵 윗면 0.9cm 안으로 들어가 막힘. 패드 +0.8(손끝 2.19cm, 기울기 35.8°)부터 통과. 친구 조 손교시 CUP_LYING 손끝 판 위 약 1.8cm와 비슷한 깊이. 실기 확인 전 추정",
+  "lying_body_enclose_min_tilt": {
+    "enabled": true,
+    "tilt_range_deg": [
+      0.0,
+      50.0,
+      2.0
+    ],
+    "_basis": "2026-12-11 사용자 관찰·지시: 누운 요플레에 비스듬히(36°) 다가가다 아래 손가락이 원기둥-바닥 틈에 끼어 컵을 2.3cm 밀고 빈손. 인형뽑기처럼 수직이 맞지만 팔이 닿는 최소 기울기가 반경에 따라 커짐(패드 z 3cm 오프라인 계산: 반경 ≤14 약 1°, 16 4°, 18 12°, 20 20°, 22 26°, 24 34°). 0°부터 2° 간격으로 처음 통과하는 기울기를 쓰고, 축 방향 접근 대신 컵 바로 위에서 수직 하강",
+    "reproduce_deep_middle": {
+      "enabled": false,
+      "past_cm": 2.2,
+      "prefer_tilt_deg": 34.0,
+      "pad_z_cm": 1.4,
+      "_basis": "2026-12-11 사용자 지시: 친구 조 누운 요플레 몸통 가운데 파지 방식을 우리 환경에서 재현해 비교(코드 복사 아님, 원리 재구현). 그들 설명: 축에 직각으로 닫고, 손끝을 발자국 중심에서 로봇 방사 방향으로 2.2cm 더 나간 곳, 수평 기준 약 56°(우리 수직 기준 34°), 아래 손가락을 바닥 바로 위까지 깊게. 우리 실기: 손끝 z 2.74·2.76(원기둥 최대폭 2.25 위)은 빈손, 1.76·2.02는 성공. 기울기는 34°에 가까운 순서로, 패드 목표 높이를 낮게 시작해 IK·가드가 허용하는 가장 깊은 곳을 쓴다. 바닥 여유 하한(body 1.0, pad 0.2)은 그대로.",
+      "skip_target_approach_guard": true,
+      "_guard_basis": "재현 비교용: 친구 조 방식에는 컵 원뿔대 침범 검사가 없다(위에서 바로 내려와 닫기). 이 모드에서만 접근 가드를 건너뛰고 IK·관절 한계·바닥 여유·이웃 충돌 검사는 유지"
+    },
+    "bottom_shift_cm": 1.0,
+    "_bottom_shift_basis": "2026-12-11 사용자 관찰: 옆으로 누운 요플레 가운데 파지 시 손가락이 입구 뚜껑 판에 막혀 판을 밀어 컵이 움직임(우리 방식 2회·친구 방식 1회 실패, 로봇 쪽을 볼 때는 둘 다 성공). 입구 방향을 알면 몸통 축을 따라 바닥 쪽으로 1.0cm 옮겨 잡는다(몸통 길이 5cm, 판까지 거리 2.5→3.5cm). 1.0cm는 손가락 폭 약 2cm 가정의 추정값, 실기로 조정"
+  },
+  "drop_fail_fast": {
+    "enabled": true,
+    "consecutive_drop_failures": 4,
+    "_basis": "2026-12-12 Task1 6물체 2차 실기: 놓을 색종이 근처 물체(세운 종이팩·펼쳐진 투명 비닐) 때문에 '놓기 IK 해 없음' 1회에 18~20초(로그 00:26:47→00:27:08, 00:27:50→00:28:08). 녹화 장면 재현 프로파일: 비닐 뭉치 계획 31.1초 중 놓기 재계산 16.1초(집기 후보 72개×0.22초), 실패 뒤 동시 풀이 대체 탐색·프로필 폴백 반복. 놓기는 후보마다 J5·높이를 스스로 탐색하므로 연속 4개가 놓기에서 막히면 놓을 자리 자체가 막힌 것으로 보고 이 전략을 포기한다."
+  },
+  "arrival_verify": {
+    "allow_cleared_as_success": true,
+    "new_object_match_radius_cm": 4.0,
+    "new_object_min_conf": 0.25,
+    "_basis": "2026-12-12 사용자 결정: 놓은 뒤 사람(채점자)이 치워 판 어디에도 안 보이면 성공. 2차 6물체 실기 녹화: 놓기 직후 손이 가져가 대기 자세 검증 사진의 색종이가 비어 6개 모두 실패 기록. 매칭 반경 4.0cm는 arm_occlusion.json match_radius_cm과 같은 값, 신뢰도 하한 0.25는 놓기 검증 하한 0.35보다 낮춰 매트 위 낙하(새 검출)를 더 잘 잡기 위함(실기 미확인). 매트 밖 낙하는 사진 한 장으로 치움과 구분 불가 → 성공으로 침(사용자 결정)."
+  },
+  "close_in_place": {
+    "enabled": true,
+    "materials": [
+      "plastic",
+      "vinyl",
+      "paper"
+    ],
+    "_materials_vinyl_paper_basis": "2026-12-12 20:10 사용자 지시 '비닐·종이공도 빼'(Task1 6물체 녹화 실기에서 종이공 9.7°·초코파이 14.2°·비닐 13.3° 닫기 보상 관찰 후). 비닐 단축 정렬 스쿱 분기도 닫힌 스쿱 자세에서 집게만 연 자세로 내려가 집게만 닫는다. 오늘 비닐·종이 집기 103장면 오프라인 재계획: 닫기 중 팔 변화 보상 55장면 8~25° → 제자리 0장면, 계획 실패 증가 없음, 패드 높이 -0.6~+0.3cm(종이공 1.7→1.9cm). 실기 미확인.",
+    "_materials_basis": "2026-12-12 19:44~19:48 Test2 6물체 실기 사용자 관찰('뒤로 가면서 집는거 요플래에서 또 관측됨 이거 다 빼버리는게'): 플라스틱 닫기에서 닫기 보상이 J2·J3·J4를 최대 27° 움직여 팔이 뒤로 빠지며 닫힘. 오늘 기록한 플라스틱 집기 40장면 오프라인 재계획: 재질 단위 제자리 닫기로 닫는 동안 팔 관절 변화 11~17°→0°, 계획 실패 증가 없음(기존 실패 3건 동일), 누운 컵 패드 높이 +0.2~0.4cm. 종류표 폴백은 kind를 비워 kinds 조건에 걸리지 않아 재질로 고른다. 실기 미확인.",
+    "primitives": [
+      "side_enclose"
+    ],
+    "kinds": [
+      "carton"
+    ],
+    "known_objects": [
+      "paper_pack"
+    ],
+    "_known_objects_basis": "Task1 보라팩은 종류(kind)가 비고 이름(paper_pack)만 붙어 kinds 조건에 걸리지 않았다(06:03 1물체 실기 관절 기록: 닫는 동안 J2 37.5→48.1°).",
+    "_kinds_basis": "2026-12-12 06:58 Task1 6물체 실기 사용자 지적('종이팩은 집게 펼치고 자세로 이동해서 집으라고, 뒤로 가면서 집으니까 이렇게 되잖아'): 누운 보라팩이 center_enclose라 제자리 닫기 목록(side_enclose)에 없어 닫기 보상으로 팔이 빠지며 첫 닫기 빈손, 재파지에서 팩 끝을 물어 비스듬히 매달림(녹화 20261212_055816_paper 94프레임). 종이팩(carton)은 전략과 자세에 상관없이 팔 고정·집게만 닫기.",
+    "far_known_objects": {
+      "yakult": {
+        "min_radius_cm": 20.0
+      }
+    },
+    "_basis_far_known_objects": "2026-12-12 Task1 6물체 실기(042105, 반경 22.6cm 누운 야쿠르트) 사용자 관찰·녹화: 닫기 보상이 J2 +12.8°로 팔을 빼 닫다가 서버가 닫기 경로를 바닥 여유(손끝 0.1cm)로 거부, 재파지도 같은 보상으로 실패. 오프라인 반경 점검(같은 날): 닫기 보상의 로봇 쪽 후퇴는 반경 12·15·18cm에서 0.6~0.95cm, 20cm 1.1cm, 22.6cm 1.7cm, 24cm 1.9cm로 기울기와 함께 커진다. 지름 4.2cm 몸통(반지름 2.1cm)에서 1cm 넘게 빠지면 패드가 중심선을 벗어나므로 후퇴가 1cm를 넘는 반경 20cm부터 팔을 고정하고 손가락이 닿는 J6에서 패드가 목표에 오게 푼다. 가까운 자리는 기존 닫기 보상 유지(그동안의 근거리 성공 유지).",
+    "_basis": "2026-12-12 Task1 6물체 3차 실기·사용자 관찰: 세운 보라 팩 옆잡기에서 집게를 닫으며 팔이 뒤로 빠져 3회 모두 빈손(J6 118°). 원인: 닫기 보상(J6 5°→119.7°에서 J5→손끝 8.3→10.7cm, +2.4cm 앞으로 나오는 만큼 팔을 뒤로 뺌, 계획상 J2 +11.4°·J4 -12.3°). 손가락은 팩 폭(5cm)에서 먼저 닿는데 팔은 끝까지 빠져 패드가 미끄러진다. 패드 z 7cm라 바닥 여유 보상이 필요 없어 팔은 그대로 두고 J6만 닫는다. 다른 전략은 기존 닫기 보상 유지."
+  },
+  "sheet_block_chain": {
+    "enabled": true,
+    "min_edge_cover_frac": 0.1,
+    "evict_cover_frac": 0.5,
+    "sample_step_cm": 0.25,
+    "_basis": "2026-12-12 사용자 설계: 1순위 물체의 목적지 색종이를 다른 물체가 막으면 그 물체 먼저(사슬 끝부터). 서로 막기(고리)는 고리 안 목적지 색종이가 모두 절반 이상 덮였을 때만 하나를 빈 곳으로 대피(시간이 오래 걸리므로), 아니면 목적지가 가장 덜 덮인 물체 먼저(이웃 완화 놓기). 막은 이웃이 굴러가거나(누운 플라스틱) 세운 키 큰 물체면, 또는 이미 완화 놓기 계획이 실패한 고리면 대피. 근거 실기: 2026-12-12 real_t1d 6물체 — 보라 팩 놓기는 파란 색종이 옆 비닐 뭉치에, 비닐 놓기는 초록 색종이 옆 팩에 막혀 둘 다 색종이 옆 인접 놓기(실패 판정). 간선 최소 덮음 0.1 = 5x5cm 색종이에서 가장자리 0.5cm 띠(검출 윤곽 흔들림 수준) 이상. 50% 판정은 윤곽 1cm 어긋남에 약 20%p 흔들리므로(추정) 고리마다 한 번 정하면 성공 배치 전까지 유지. 덮음 면적은 0.25cm 격자 표본(색종이 1장 400점)."
+  },
+  "neighbor_contact_ok": {
+    "enabled": true,
+    "relax_steps_cm": [1.0, 2.0, 3.0],
+    "rolling_max_press_cm": 1.0,
+    "_tall_basis": "세운 키 큰 이웃(tall_neighbor_obstacle, 높이 9cm 이상)은 완화하지 않는다: 2026-12-12 3차 실기에서 집게가 세운 팩 중심 2.2cm까지 들어가 넘어뜨림.",
+    "min_radius_frac_of_narrow": 0.5,
+    "strict_materials_lying": ["plastic"],
+    "_basis": "2026-12-12 사용자 지시: 포기는 없는 경우의 수. 엄격한 여유로 먼저 계획하고, '이웃 X 충돌'로 막히면 그 이웃의 반경만 1→2→3cm 줄여(눌림 허용) 다시 계획한다. 굴러가는 누운 플라스틱(요구르트병·누운 컵)은 최대 1cm. 최소 반경은 좁은 변 절반의 0.5배라 몸통 한가운데 관통은 계속 막는다. 근거 장면 055851(Task1): 누운 야쿠르트(13.6,17.5)가 옆 초코파이 봉지(5.5,17.7) 때문에 계획 불가 → 봉지 반경 2.5cm 축소에서 계획 성공(오프라인 재현). 반대 근거: 2026-12-11 MuJoCo 다물체 재생에서 여유 0이 이웃을 3.7~9.6cm 밀었음 → 실패했을 때만 단계적으로 푼다."
+  },
+  "tall_neighbor_obstacle": {
+    "enabled": true,
+    "min_height_cm": 9.0,
+    "extra_margin_cm": 0.5,
+    "_basis": "2026-12-12 Task1 6물체 3차 실기: 요플레(13.7,18.4) 집으러 대기→위 대기로 내려가다 세운 보라 팩(6.7,21.4, 3.5×5×12cm)을 넘어뜨림(녹화 20261212_010939_plastic 프레임 17~24, 실측 관절로 집게가 팩 중심 2.2cm·z 10.9~12.4cm 통과). 기존 반경 0.5·√(3.5·5)+0.5=2.59cm는 모서리(반대각 3.05cm)를 못 덮어 검사 최소 간격 0.10cm로 통과. 높이 8cm 이상 이웃은 외접 반경 0.5·hypot(w,l)+여유 0.5+추가 0.5(위치 오차·서보 경로 편차, 추정)=4.05cm로 본다. 기준 높이 9cm: 세운 병·컵 추정 높이(최대 8.4cm)는 제외하고 세운 종이팩(12cm)만(녹화 회귀에서 8cm 기준이 누운 팩 계획 2건을 막음)."
+  },
+  "approach_via_lift": {
+    "enabled": true,
+    "_basis": "2026-12-12 3차 실기 요플레 접근: 대기(80,130,75)→위 대기(54,53,62) 관절 직선 이동이 내려가며 옆으로 쓸어 세운 팩을 넘어뜨림. 직선 경로가 이웃 충돌일 때만 그 후보의 들기 자세(집기점 위 운반 높이)를 먼저 거친 뒤 위 대기로 내려간다. 이동 1구간 추가(약 1~2초, 추정)."
+  },
+  "tall_first": {
+    "enabled": true,
+    "min_height_cm": 9.0,
+    "_basis": "2026-12-12 3차 실기 요플레 접근 중 세운 보라 팩(12cm) 넘어짐 + 사용자 지시(세운 물체 먼저). 다른 색종이 점유 물체 회수 다음 순위로, 높이 9cm 이상(세운 종이팩 12cm. 세운 병·컵 추정 높이 8.4cm까지 나오므로 9cm, 친구 조 규칙과 같은 기준) 물체를 먼저 집는다."
+  },
+  "lying_release": {
+    "enabled": true,
+    "postures": [
+      "lying"
+    ],
+    "materials": [
+      "plastic",
+      "paper"
+    ],
+    "open_deg": 5.0,
+    "level_clear_cm": 0.3,
+    "_basis": "2026-12-12 4차 실기: 누운 요플레를 주황 색종이에 놓았는데 (-8.9,12.4)로 6cm 밀려 뒤집힘(사용자 관찰: 놓는 동작이 이상함). 놓기 열림 J6 40°(간격 5.82cm)가 요플레 윗면 6.2cm보다 좁고, 집을 때 기울기 32°·놓을 때 23°라 한쪽 끝이 0.66cm 먼저 닿음(추정). 친구 조 원리(판 바로 위까지 내림→끝까지 활짝 열기→잠깐 멈춤→수직 상승)를 재구현: 쥔 물체 최저점을 판 위 0.3cm에 맞추고, J6 5°(간격 약 6.6cm, task1_side_wide_open 추정값)로 연다. 멈춤은 sheets_5cm.json settle_s 0.6s, 후퇴는 기존 수직 후퇴. 열기·후퇴 구간 검사에 막히면 40°로 되돌린다.",
+    "axial_retreat_cm": [
+      3.0,
+      2.5,
+      2.0
+    ],
+    "axial_retreat_basis": "2026-12-12 5차 실기 녹화(015001_plastic): 요플레를 판 위 0.3cm·J6 5°로 놓은 뒤 '수직 후퇴'가 운반 위 대기 자세로 곧장 가서 손목 기울기 13°→39°→56°로 바뀌며 올라감. 팔이 비킨 뒤 요플레는 뒤집혀 선 채 3cm 옆에 있었음(벌어진 손가락이 컵을 친 것으로 추정). 기울기 그대로 수직 상승은 반경 15cm에서 1~2cm밖에 안 풀림(1cm당 최소 기울기 약 4°↑, 오프라인 IK). 집게 축을 따라 빼면 같은 기울기로 3cm 안팎까지 풀림 → 연 손끝(약 4.3cm)이 누운 컵 윗면(≤6cm, 추정) 위로 빠진 뒤 위 대기로 간다. 3/2.5/2cm 순 시도",
+    "grasp_pose_mirror_note": "2026-12-12 사용자 제안(집은 각도·높이 그대로 내려놓기) 검토: 주황 색종이(반경 15.5cm)는 서보 J3/J4 여유(1.2°) 때문에 손끝 z 1.5cm에서 기울기 11° 이상만 풀려 요플레 집기 3.8°를 재현할 수 없었다(오프라인 IK). 높이는 level_clear_cm(쥔 물체 최저점=판 위 0.3cm)로 맞추고, 각도는 손가락 축 빼기가 되는 기울기를 우선한다"
   }
 }

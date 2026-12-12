@@ -1,6 +1,6 @@
-"""리본 카메라 라이브 프레임 + YOLO v10 + 12-07 보정 기반 3D 좌표 검출기.
+"""리본 카메라 프레임과 YOLO 마스크를 사용하는 3D 좌표 검출기.
 
-Pi 카메라(5558)에서 프레임을 받아 `seg26m_v10_best.pt` 로 물체 마스크·바운딩박스를 추론하고,
+Pi 카메라(5558)에서 프레임을 받아 `configs/vision.json` `yolo_weights`로 물체 마스크·바운딩박스를 추론하고,
 `configs/calib/ribbon_pose_current.json` 어안 외부 보정으로 로봇 평면 좌표(cm)와 크기를 계산해
 `OracleOrchestrator` 가 바로 소비할 수 있는 `DetectedObject` 목록을 생성한다.
 """
@@ -14,15 +14,250 @@ from dataclasses import dataclass, field, replace
 
 LOG = logging.getLogger(__name__)
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 from urllib.request import ProxyHandler, build_opener
 
 import cv2
 import numpy as np
 
-from .config import PACKAGE_ROOT, load_ribbon_pose, load_sheets_5cm, load_task_spec
+from .config import PACKAGE_ROOT, default_yolo_weights, load_json_config, load_ribbon_pose, load_sheets_5cm, load_task_spec
+from .cup_posture import CupPosturePolicy, VERTICAL_HYPOTHESES
 from .depth_height import correct_box_sidewall_geometry, fuse_cylinder_posture_log_odds, fuse_height_cm
+from .grasp_policies import ObjectClass, load_object_classes
+from .oblique_observer import (
+    FitContext, ShapeVisibility, detected_height_posture, fit_mask_geometry, frame_outside,
+    stabilize_upright_dimensions,
+)
+from .oblique_shape import ObliqueShapeFitter, ShapeFit, family_footprint, load_oblique_view_config, oblique_mode_active
+from .latent_fusion import fuse_latent_flat_height
 from .vision_bridge import DetectedObject
+
+if TYPE_CHECKING:
+    from .perception.arm_masker import ArmSilhouette, RobotArmMasker
+
+
+@dataclass(frozen=True, slots=True)
+class _ArmClippedMask:
+    """원본 픽셀의 정제 윤곽과 홀을 보존한 이진 크롭."""
+
+    contour: np.ndarray
+    bounds: tuple[int, int, int, int]
+    crop: np.ndarray
+    occluded: bool
+
+
+def _clip_with_arm_silhouette(
+    contour: np.ndarray, arm: ArmSilhouette,
+) -> tuple[_ArmClippedMask | None, bool]:
+    """차감할 픽셀이 없으면 그대로 두고, 거의 다 가렸으면 새 검출을 만들지 않는다."""
+    from .perception.arm_masker import load_arm_occlusion_config, subtract_arm_mask
+
+    points = contour.astype(np.int32)
+    h, w = arm.padded.shape
+    bx, by, bw, bh = cv2.boundingRect(points)
+    x0, y0, x1, y1 = max(0, bx), max(0, by), min(w, bx + bw), min(h, by + bh)
+    if x1 <= x0 or y1 <= y0:
+        return None, False
+    padded = arm.padded[y0:y1, x0:x1]
+    if not padded.any():
+        return None, False
+    # 원본 픽셀 좌표를 평행 이동한 창에서만 계산한다. 어안→Nadir 재투영은 하지 않는다.
+    mask = np.zeros(padded.shape, dtype=np.uint8)
+    cv2.fillPoly(mask, [points - np.array([x0, y0], dtype=np.int32)], 1)
+    removed = int(np.count_nonzero(mask & padded))
+    if not removed:
+        return None, False
+    area = int(np.count_nonzero(mask))
+    retained = subtract_arm_mask(mask, padded).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(retained, connectivity=8)
+    if count <= 1:
+        return None, True
+    component = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    x, y, width, height, pixels = (int(v) for v in stats[component])
+    overlap_threshold = load_arm_occlusion_config().freeze_overlap_ratio
+    # 기존 4px 검출 하한과 지도 고정의 최소 유효 면적 비율을 적용한다.
+    if min(width, height) < 4 or pixels / area < overlap_threshold:
+        return None, True
+    crop = (labels[y:y + height, x:x + width] == component).astype(np.uint8)
+    contours, _ = cv2.findContours(crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    boundary = contours[0].reshape(-1, 2)
+    if len(boundary) < 3 or cv2.contourArea(boundary) <= 0:
+        return None, True
+    u, v = x + x0, y + y0
+    occluded = removed / area >= overlap_threshold or bool((mask & arm.core[y0:y1, x0:x1]).any())
+    return _ArmClippedMask(boundary.astype(float) + (u, v), (u, v, u + width, v + height), crop, occluded), False
+
+
+def resolve_kindpose_classes(model_names: Mapping[int, str]) -> tuple[ObjectClass, ...]:
+    """가중치의 전체 id·이름이 클래스 표와 정확히 맞을 때만 표를 반환한다."""
+    if len(model_names) != 11 or not all(type(idx) is int for idx in model_names):
+        return ()
+    classes = load_object_classes()
+    if len(classes) != 11:
+        return ()
+    expected = {idx: entry.name for idx, entry in enumerate(classes) if idx == entry.id}
+    return classes if len(expected) == 11 and model_names == expected else ()
+
+
+@dataclass(frozen=True, slots=True)
+class _KindposeGeometryPolicy:
+    """YOLO 자세를 뒤집는 데 쓰는 추가 기하 신뢰 문턱."""
+
+    min_iou: float
+    max_hidden_frac: float
+    min_pose_iou_margin: float
+    min_cuboid_iou_margin: float
+    carton_standing_min_ratio: float
+    carton_lying_max_ratio: float
+    yolo_final_kinds: tuple = ()
+
+    @classmethod
+    def from_config(cls, cfg: Mapping[str, Any]) -> "_KindposeGeometryPolicy":
+        """설정에서 근거 메모(_로 시작)를 빼고 만든다."""
+        kw = {k: v for k, v in dict(cfg).items() if not str(k).startswith("_") and k != "enabled"}
+        kw["yolo_final_kinds"] = tuple(kw.get("yolo_final_kinds", ()) or ())
+        return cls(**kw)
+
+    def agrees(
+        self, *, geometry_posture: str, iou: float, hidden: float, pose_margin: float,
+        min_margin: float, height_range: tuple[float, float], length: float, carton: bool,
+    ) -> bool:
+        """가려지지 않은 강한 맞춤과 확실한 팩 높이/장축 비만 허용한다."""
+        if iou < self.min_iou or hidden > self.max_hidden_frac or pose_margin < min_margin or length <= 0.0:
+            return False
+        if not carton:
+            return True
+        if geometry_posture == "standing":
+            return height_range[0] >= length * self.carton_standing_min_ratio
+        return height_range[1] <= length * self.carton_lying_max_ratio
+
+    def from_oblique_fit(self, entry: ObjectClass, fit: ShapeFit) -> str | None:
+        """클래스 방향과 독립적으로 선택된 3D 원형이 반대 자세를 확증하는지 본다."""
+        if entry.kind in tuple(self.yolo_final_kinds or ()):
+            return None  # 이 종류는 기하로 자세를 가를 수 없다(vision.json kindpose_geometry.yolo_final_kinds)
+        geometry_posture = fit.posture
+        carton = entry.kind == "carton"
+        if carton and fit.family == "box":
+            opposite = max(
+                (score for family, score in fit.scores.items() if family in ("mound", "cyl_up", "cyl_lying")),
+                default=0.0,
+            )
+        elif entry.kind in ("bottle", "cup") and fit.family in ("cyl_up", "cyl_lying"):
+            if entry.kind == "bottle" and geometry_posture == "inverted":
+                geometry_posture = "standing"
+            if {entry.posture, geometry_posture} == {"standing", "inverted"}:
+                if fit.ambiguous or fit.profile not in ("cup_upright", "cup_inverted"):
+                    return None
+                opposite = fit.scores.get("cup_inverted" if geometry_posture == "standing" else "cup_upright")
+                if opposite is None:
+                    return None
+            else:
+                # 반대 자세 원형을 아예 맞춰 보지 않은 결과(예: 누운 원통 재맞춤)는 차이를 잴 수 없으므로 YOLO를 유지한다.
+                # 2026-12-12 실기: 반대 점수가 없어 0으로 보고 IoU 차 0.82로 YOLO '뒤집힘'을 '누움'으로 덮어썼다.
+                key = "cyl_lying" if fit.family == "cyl_up" else "cyl_up"
+                if key not in fit.scores:
+                    return None
+                opposite = fit.scores[key]
+        else:
+            return None
+        if geometry_posture != entry.posture and self.agrees(
+            geometry_posture=geometry_posture, iou=fit.iou, hidden=fit.occluded_frac,
+            pose_margin=fit.iou - opposite, min_margin=self.min_pose_iou_margin,
+            height_range=fit.height_range_cm, length=fit.length_cm, carton=carton,
+        ):
+            return geometry_posture
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _BottleGeometry:
+    """검출기 기하를 바탕으로 계획기에 넘길 병 치수와 바닥 점유 윤곽."""
+
+    width_cm: float
+    length_cm: float
+    height_cm: float
+    footprint: np.ndarray
+
+    def use_yakult_spec(
+        self, posture: str, xy: tuple[float, float], yaw: float, size: tuple[float, float, float],
+    ) -> _BottleGeometry:
+        """관측 중심과 축은 유지하고 확인된 야쿠르트의 병 치수로 윤곽을 만든다."""
+        short, long, axis_len = size
+        half = max(short, long) / 2.0
+        if posture == "lying":
+            foot = family_footprint("cyl_lying", (*xy, yaw + 90.0, axis_len, half, half))
+            return _BottleGeometry(max(short, long), axis_len, max(short, long), foot)
+        foot = family_footprint("cyl_up", (*xy, half, half, axis_len))
+        return _BottleGeometry(min(short, long), max(short, long), axis_len, foot)
+
+    def cap_axis(self, posture: str, xy: tuple[float, float], yaw: float, max_axis_cm: float) -> _BottleGeometry:
+        """미확인 병의 높이(누우면 바닥 장축)에 상한만 적용한다."""
+        if posture == "standing" and self.height_cm > max_axis_cm:
+            return replace(self, height_cm=max_axis_cm)
+        if posture == "lying" and self.length_cm > max_axis_cm:
+            angle = math.radians(yaw)
+            axis = np.array((-math.sin(angle), math.cos(angle)))
+            offset = (self.footprint - xy) @ axis
+            footprint = self.footprint + np.outer(offset * (max_axis_cm / self.length_cm - 1.0), axis)
+            return replace(self, length_cm=max_axis_cm, footprint=footprint)
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class _StandingBoxPouchGuard:
+    """YOLO 납작 봉지(초코파이·과자봉지) 검출의 형상이 그 종류와 맞지 않을 때의 처리 규칙.
+
+    2026-12-11 사용자 보고: 세운 빨강 'Picnic' 종이팩을 v14가 snack_bag(비닐 0.96)로 보고, 초코파이 이름 규칙이
+    높이 4.5cm를 덮어써 종류·규격 물체라서 Test2 CLIP·latent 재검증도 건너뛰었다. 납작 봉지는 1차 투영 길이/폭 비가
+    규격(12/8.5)을 크게 넘지 않는다(형상 불일치 = 길이/폭 비 ≥ 문턱).
+    - Task1(YOLO만): 형상 불일치이고 자유 3D 직육면체 맞춤이 높은 '서 있음'일 때만 `reinterpret_class`(종이팩)로 바꾼다.
+    - Test2(`yolo_clip`, `defer_to_material_judge`=True): 형상 불일치면 Task1 물체로 인정하지 않고 종류·규격 이름을 비운
+      `other`로 넘겨 CLIP이 재질을 정하게 한다(종이로 강제하지 않음).
+    문턱과 근거는 `configs/vision.json` `standing_box_pouch_guard`.
+    """
+
+    min_footprint_aspect: float
+    min_box_height_cm: float
+    min_box_iou: float
+    reinterpret_class: str
+    test2_defer_to_material_judge: bool = True
+
+    @classmethod
+    def from_config(cls, cfg: Mapping[str, Any] | None) -> _StandingBoxPouchGuard | None:
+        if not cfg or not bool(cfg.get("enabled", False)):
+            return None
+        return cls(
+            float(cfg["min_footprint_aspect"]), float(cfg["min_box_height_cm"]),
+            float(cfg["min_box_iou"]), str(cfg["reinterpret_class"]),
+            bool(cfg.get("test2_defer_to_material_judge", True)),
+        )
+
+    def footprint_allows(self, width_cm: float, length_cm: float) -> bool:
+        """납작 봉지 규격으로는 나올 수 없는 길쭉한 1차 투영인지 본다(맞춤 비용을 아끼는 사전 검사)."""
+        lo, hi = sorted((float(width_cm), float(length_cm)))
+        return hi / max(lo, 0.1) >= self.min_footprint_aspect
+
+    def standing_box(self, fit: ShapeFit | None, max_hidden_frac: float) -> bool:
+        """자유 3D 직육면체 맞춤이 가려지지 않은 높은 세운 상자인지 본다(높이 후보 하한까지 문턱 이상)."""
+        return (
+            fit is not None and fit.family == "box" and fit.tall and fit.iou >= self.min_box_iou
+            and fit.height_range_cm[0] >= self.min_box_height_cm and fit.occluded_frac < max_hidden_frac
+        )
+
+    def target_class(self) -> ObjectClass:
+        return next(entry for entry in load_object_classes() if entry.name == self.reinterpret_class)
+
+
+def _default_yolo_device() -> str:
+    """Apple Silicon MPS가 가능하면 'mps', 아니면 'cpu'를 반환한다."""
+    try:
+        import torch
+
+        if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
 
 _NO_PROXY = build_opener(ProxyHandler({}))
 
@@ -191,6 +426,97 @@ def apply_gray_world_wb(
     return corrected
 
 
+def _mask_hue_fraction(frame_bgr: np.ndarray, poly_px: np.ndarray, lo: int, hi: int) -> float:
+    """다각형 마스크 안에서 색상(H, OpenCV 0~179)이 [lo, hi]인 유채색 화소 비율. lo > hi면 0을 지나는 구간(빨강)."""
+    h_img, w_img = frame_bgr.shape[:2]
+    mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.asarray(poly_px, dtype=np.int32).reshape(-1, 2)], 1)
+    n = int(mask.sum())
+    if n <= 0:
+        return 0.0
+    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    sel = (mask > 0) & (hsv[..., 1] > 60) & (hsv[..., 2] > 50)
+    hue = hsv[..., 0][sel]
+    hit = ((hue >= lo) & (hue <= hi)) if lo <= hi else ((hue >= lo) | (hue <= hi))
+    return float(hit.sum()) / float(n)
+
+
+def task1_known_object_override(
+    frame_bgr: np.ndarray,
+    poly_px: np.ndarray,
+    material: str,
+    width_cm: float,
+    length_cm: float,
+    known_cfg: Mapping[str, Any],
+) -> Optional[Tuple[str, str, float, float]]:
+    """Task1 신규 물체(`configs/task_spec.json` `task1_known_objects`)를 마스크 색으로 찾아 규격 자세·높이를 돌려준다.
+
+    반환 `(이름, 자세, 높이cm, 색 비율)` 또는 None. 상자(`standing_max_aspect` 있음)는 1차 투영 길이/폭 비로
+    서 있음(높이=가장 긴 변)과 누움을 가른다. 누우면 위에서 보이는 폭이 넓은 면이면 높이=가장 짧은 변, 좁은 면이면 가운데 변.
+    봉지는 `flat_pouch`, 높이 `pouch_height_cm`.
+    """
+    for name, spec in known_cfg.items():
+        if name.startswith("_") or not isinstance(spec, Mapping) or spec.get("material") != material:
+            continue
+        lo, hi = spec.get("hue_range") or spec.get("hue_range_wrap")
+        frac = _mask_hue_fraction(frame_bgr, poly_px, int(lo), int(hi))
+        if frac < float(spec["min_hue_frac"]):
+            continue
+        if "standing_max_aspect" in spec:
+            dims = sorted(float(v) for v in spec["size_cm"])  # [가장 짧은 변, 가운데 변, 가장 긴 변]
+            aspect = max(width_cm, length_cm) / max(min(width_cm, length_cm), 0.1)
+            if aspect < float(spec["standing_max_aspect"]):
+                return name, "standing", dims[2], frac
+            # 누움: 위에서 넓은 면(가운데 변 폭)이 보이면 짧은 변이 높이, 좁은 면이 보이면 가운데 변이 높이
+            wide = min(width_cm, length_cm) >= float(spec["lying_wide_face_min_width_cm"])
+            return name, "lying", (dims[0] if wide else dims[1]), frac
+        return name, "flat_pouch", float(spec["pouch_height_cm"]), frac
+    return None
+
+
+def _known_object_duplicates(
+    objects: Sequence[DetectedObject],
+    footprints_cm: Mapping[int, List[List[float]]],
+    overlaps: Mapping[int, List[Dict[str, Any]]],
+    known_tids: Mapping[int, Tuple[str, float]],
+    known_cfg: Mapping[str, Any],
+) -> Dict[int, str]:
+    """Task1 신규 물체와 같은 재질로 크게 겹친 다른 검출을 중복으로 골라 `{번호: 메모}`로 돌려준다.
+
+    겹침 비율 = 겹친 넓이 / 두 발자국 중 작은 넓이. 문턱은 `task1_known_objects.<이름>.duplicate_min_overlap_ratio`.
+    둘 다 같은 이름으로 확인됐으면 `(발자국 넓이 × 신뢰도)`가 큰 전체 마스크를 남긴다(반쪽 조각이 전체 봉지를 지우지 않도록).
+    """
+    by_id = {o.track_id: o for o in objects}
+
+    def _score(tid: int) -> Tuple[float, float, float, float]:
+        obj = by_id.get(tid)
+        pts = footprints_cm.get(tid) or []
+        area = abs(float(cv2.contourArea(np.asarray(pts, dtype=np.float32)))) if len(pts) >= 3 else 0.0
+        conf = float(obj.confidence) if obj is not None else 0.0
+        return (area * conf, conf, area, float(known_tids[tid][1]))
+
+    out: Dict[int, str] = {}
+    for k_tid, (k_name, _k_frac) in sorted(known_tids.items(), key=lambda kv: _score(kv[0]), reverse=True):
+        spec = known_cfg.get(k_name) or {}
+        ratio_min = spec.get("duplicate_min_overlap_ratio")
+        k_obj = by_id.get(k_tid)
+        if ratio_min is None or k_obj is None or k_tid in out:
+            continue
+        k_area = abs(float(cv2.contourArea(np.asarray(footprints_cm[k_tid], dtype=np.float32))))
+        for ov in overlaps.get(k_tid, []):
+            o_tid = int(ov["other_id"])
+            o_obj = by_id.get(o_tid)
+            if o_obj is None or o_tid in out or o_obj.material != k_obj.material:
+                continue
+            if o_tid in known_tids and (known_tids[o_tid][0] != k_name or _score(o_tid) > _score(k_tid)):
+                continue
+            o_area = abs(float(cv2.contourArea(np.asarray(footprints_cm[o_tid], dtype=np.float32))))
+            ratio = float(ov["overlap_cm2"]) / max(min(k_area, o_area), 1e-6)
+            if ratio >= float(ratio_min):
+                out[o_tid] = f"#{o_tid} {o_obj.material} 제거: Task1 {k_name}(#{k_tid})와 같은 물체로 판단(겹침 {ratio:.2f})"
+    return out
+
+
 def estimate_height_and_posture(
     material: str,
     cx_cm: float,
@@ -204,7 +530,8 @@ def estimate_height_and_posture(
 
     - `plastic`: 카메라 직하점 기준 방사 벡터와 주축 정렬 및 폭/세장비로 `standing`(8.4cm) vs `lying`(폭×0.92) 판별.
     - `paper`: 뭉친 종이 공(`mound`), `clamp(width*0.75, 2.4, 4.8)`.
-    - `vinyl`: 납작한 비닐(`flat`), `clamp(min(width, 6.5)*0.34, 1.5, 2.6)`.
+    - `vinyl`: 납작한 비닐(`flat`). `task_spec.json height_rules.vinyl.measured_height_cm`(사용자 실측 4.5cm)가 있으면 그 값,
+      없으면 규칙 `clamp(min(width, 6.5)*0.34, 1.5, 2.6)`(상수도 같은 절에서 읽는다).
     """
     mat = str(material).lower().strip()
     w = max(0.5, float(width_cm))
@@ -229,9 +556,21 @@ def estimate_height_and_posture(
         return "mound", round(min(4.8, max(2.4, w * 0.75)), 2)
 
     if mat == "vinyl":
-        return "flat", round(min(2.6, max(1.5, min(w, 6.5) * 0.34)), 2)
+        return "flat", vinyl_flat_height_cm(w)
 
     return "unknown", round(min(6.0, max(2.5, w * 0.70)), 2)
+
+
+def vinyl_flat_height_cm(width_cm: float) -> float:
+    """투명 비닐(규격 물체 아님)의 깊이 없는 경로 높이(cm). 실측값 우선, 없으면 종전 규칙(config 상수)."""
+    cfg = (load_task_spec().get("height_rules") or {}).get("vinyl") or {}
+    measured = cfg.get("measured_height_cm")
+    if measured is not None:
+        return round(float(measured), 2)
+    cap = float(cfg.get("rule_width_cap_cm", 6.5))
+    factor = float(cfg.get("rule_factor", 0.34))
+    lo, hi = float(cfg.get("rule_min_cm", 1.5)), float(cfg.get("rule_max_cm", 2.6))
+    return round(min(hi, max(lo, min(max(0.5, float(width_cm)), cap) * factor)), 2)
 
 
 def _simplify_polygon_px(pts_px: np.ndarray) -> List[List[float]]:
@@ -243,6 +582,287 @@ def _simplify_polygon_px(pts_px: np.ndarray) -> List[List[float]]:
     if len(approx) < 3:
         approx = arr
     return [[round(float(x), 1), round(float(y), 1)] for x, y in approx]
+
+
+def _fit_box_3d_pose(
+    obs_bool: np.ndarray,
+    obs_area: int,
+    x0: float,
+    y0: float,
+    sx: float,
+    sy: float,
+    w_box: float,
+    l_box: float,
+    h_box: float,
+    init_xy_cm: Tuple[float, float],
+    project_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    fixed_yaw_deg: float | None = None,
+) -> Tuple[float, float, float, float]:
+    """직육면체를 맞춘다. 고정 yaw 재평가는 기존 미세 탐색과 같은 중심 간격을 사용한다."""
+    grid = int(obs_bool.shape[0])
+    hw, hl = 0.5 * w_box, 0.5 * l_box
+    local_offsets = np.array(
+        [
+            [-hw, -hl, 0.0],
+            [hw, -hl, 0.0],
+            [hw, hl, 0.0],
+            [-hw, hl, 0.0],
+            [-hw, -hl, h_box],
+            [hw, -hl, h_box],
+            [hw, hl, h_box],
+            [-hw, hl, h_box],
+        ],
+        dtype=float,
+    )
+
+    def _eval_batch(cands: List[Tuple[float, float, float]]) -> Tuple[float, float, float, float]:
+        n = len(cands)
+        pts_3d = np.empty((n, 8, 3), dtype=float)
+        for i, (cx, cy, yaw_deg) in enumerate(cands):
+            yr = math.radians(yaw_deg)
+            c, s = math.cos(yr), math.sin(yr)
+            lx = local_offsets[:, 0]
+            ly = local_offsets[:, 1]
+            pts_3d[i, :, 0] = cx + lx * c - ly * s
+            pts_3d[i, :, 1] = cy + lx * s + ly * c
+            pts_3d[i, :, 2] = local_offsets[:, 2]
+        proj = np.asarray(project_fn(pts_3d.reshape(-1, 3)), dtype=float).reshape(n, 8, 2)
+        best = (-1.0, cands[0][0], cands[0][1], cands[0][2])
+        pred_mask = np.empty((grid, grid), dtype=np.uint8)
+        for i in range(n):
+            p = proj[i]
+            if not np.all(np.isfinite(p)):
+                continue
+            ps = np.stack([(p[:, 0] - x0) * sx, (p[:, 1] - y0) * sy], axis=1)
+            hull = cv2.convexHull(np.rint(ps).astype(np.int32))
+            pred_mask.fill(0)
+            cv2.fillConvexPoly(pred_mask, hull, 1)
+            pred_bool = pred_mask > 0
+            inter = int(np.logical_and(obs_bool, pred_bool).sum())
+            if inter <= 0:
+                continue
+            union = int(obs_area + int(pred_bool.sum()) - inter)
+            iou = float(inter) / float(max(union, 1))
+            if iou > best[0]:
+                best = (iou, cands[i][0], cands[i][1], cands[i][2])
+        return best
+
+    ix, iy = float(init_xy_cm[0]), float(init_xy_cm[1])
+    fine_offsets = (-0.4, -0.2, 0.0, 0.2, 0.4)
+    if fixed_yaw_deg is not None:
+        return _eval_batch([
+            (ix + dx, iy + dy, fixed_yaw_deg % 180.0)
+            for dx in fine_offsets for dy in fine_offsets
+        ])
+    coarse = [
+        (ix + dx, iy + dy, float(y))
+        for y in range(0, 180, 15)
+        for dx in (-0.9, 0.0, 0.9)
+        for dy in (-0.9, 0.0, 0.9)
+    ]
+    best_iou, bx, by, byaw = _eval_batch(coarse)
+    if best_iou < 0.25:
+        return best_iou, bx, by, byaw
+    fine = [
+        (bx + dx, by + dy, float((byaw + dyaw) % 180.0))
+        for dyaw in range(-12, 13, 3)
+        for dx in fine_offsets
+        for dy in fine_offsets
+    ]
+    return _eval_batch(fine)
+
+
+def _prepare_cuboid_obs_grid(
+    poly_px: np.ndarray,
+    grid: int = 72,
+    *,
+    arm_clipped: _ArmClippedMask | None = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray, int, float, float, float, float]]:
+    pts_obs = np.asarray(poly_px, dtype=np.float32).reshape(-1, 2)
+    if len(pts_obs) < 3:
+        return None
+    x0, y0 = float(pts_obs[:, 0].min()) - 18.0, float(pts_obs[:, 1].min()) - 18.0
+    x1, y1 = float(pts_obs[:, 0].max()) + 18.0, float(pts_obs[:, 1].max()) + 18.0
+    sx = float(grid - 1) / max(x1 - x0, 8.0)
+    sy = float(grid - 1) / max(y1 - y0, 8.0)
+    if arm_clipped is None:
+        obs_scaled = np.stack([(pts_obs[:, 0] - x0) * sx, (pts_obs[:, 1] - y0) * sy], axis=1)
+        obs_mask = np.zeros((grid, grid), dtype=np.uint8)
+        cv2.fillPoly(obs_mask, [np.rint(obs_scaled).astype(np.int32)], 1)
+    else:
+        u, v, _, _ = arm_clipped.bounds
+        affine = np.array([[sx, 0, (u - x0) * sx], [0, sy, (v - y0) * sy]])
+        obs_mask = cv2.warpAffine(arm_clipped.crop, affine, (grid, grid), flags=cv2.INTER_NEAREST)
+    obs_bool = obs_mask > 0
+    obs_area = int(obs_bool.sum())
+    if obs_area < 8:
+        return None
+    return pts_obs, obs_bool, obs_area, x0, y0, sx, sy
+
+
+def fit_standing_cuboid_3d(
+    poly_px: np.ndarray,
+    size_cm: Sequence[float],
+    init_xy_cm: Tuple[float, float],
+    project_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    min_iou: float = 0.65,
+    arm_clipped: _ArmClippedMask | None = None,
+) -> Optional[Tuple[float, float, float, float, float, Tuple[float, float], Tuple[float, float], float]]:
+    """보정된 3D→픽셀 투영으로 서 있는 직육면체(`W×L×H`)의 `(cx, cy, yaw)`를 2D 마스크에 맞춘다.
+
+    반환 `(cx_cm, cy_cm, width_cm, length_cm, grasp_yaw_deg, u_min, u_maj, iou)` 또는 `None`.
+    """
+    if len(size_cm) < 3:
+        return None
+    dims = sorted(float(v) for v in size_cm[:3])
+    w_box, l_box, h_box = dims[0], dims[1], dims[2]
+    if w_box <= 0.2 or l_box <= 0.2 or h_box <= 0.5:
+        return None
+    prep = _prepare_cuboid_obs_grid(poly_px, arm_clipped=arm_clipped)
+    if prep is None:
+        return None
+    _, obs_bool, obs_area, x0, y0, sx, sy = prep
+    best_iou, bx, by, byaw = _fit_box_3d_pose(
+        obs_bool, obs_area, x0, y0, sx, sy, w_box, l_box, h_box, init_xy_cm, project_fn
+    )
+    if best_iou < float(min_iou):
+        return None
+    yr = math.radians(byaw)
+    u_min = (round(math.cos(yr), 6), round(math.sin(yr), 6))
+    u_maj = (round(-math.sin(yr), 6), round(math.cos(yr), 6))
+    yaw_out = round(math.degrees(math.atan2(u_min[1], u_min[0])), 2)
+    return round(bx, 2), round(by, 2), round(w_box, 2), round(l_box, 2), yaw_out, u_min, u_maj, round(best_iou, 4)
+
+
+def fit_cuboid_postures_3d(
+    poly_px: np.ndarray,
+    size_cm: Sequence[float],
+    pixel_to_robot_fn: Callable[..., np.ndarray],
+    robot_to_pixel_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    frame_bgr: Optional[np.ndarray] = None,
+    hue_range: Optional[Tuple[int, int]] = None,
+    cam_pos_cm: Sequence[float] = (-1.765, 9.436, 40.111),
+    min_iou: float = 0.65,
+    arm_clipped: _ArmClippedMask | None = None,
+) -> Optional[Tuple[str, float, float, float, float, float, float, Tuple[float, float], Tuple[float, float], float, Dict[str, float]]]:
+    """3가지 물리 자세(`standing` / `lying_wide` / `lying_narrow`)의 3D 직육면체 투영 IoU를 겨뤄 자세·치수·yaw를 확정한다.
+
+    반환 `(posture_std, height_cm, cx, cy, width_cm, length_cm, grasp_yaw, u_min, u_maj, iou, scores_dict)` 또는 `None`.
+    극단 외곽에서 카메라 방사선과 나란히 놓여 `standing`과 `lying_*` IoU 차가 `0.05` 이내일 때는
+    z=0 방사 원근 폭 배율(바깥 끝 / 안쪽 끝)과 `standing` 예측 윗면 색상 밀도로 타이브레이크한다.
+    """
+    if len(size_cm) < 3:
+        return None
+    dims = sorted(float(v) for v in size_cm[:3])
+    w_s, l_s, h_s = dims[0], dims[1], dims[2]
+    if w_s <= 0.2 or l_s <= 0.2 or h_s <= 0.5:
+        return None
+    prep = _prepare_cuboid_obs_grid(poly_px, arm_clipped=arm_clipped)
+    if prep is None:
+        return None
+    pts_obs, obs_bool, obs_area, x0, y0, sx, sy = prep
+
+    hypotheses: Tuple[Tuple[str, float, float, float], ...] = (
+        ("standing", w_s, l_s, h_s),
+        ("lying_wide", l_s, h_s, w_s),
+        ("lying_narrow", w_s, h_s, l_s),
+    )
+    results: Dict[str, Tuple[float, float, float, float, float, float, float]] = {}
+    for label, wb, lb, hb in hypotheses:
+        rob_init = np.asarray(pixel_to_robot_fn(pts_obs, z_cm=0.5 * hb), dtype=float)
+        if len(rob_init) < 3 or not np.all(np.isfinite(rob_init)):
+            continue
+        rect = cv2.minAreaRect(rob_init.astype(np.float32))
+        init_xy = (float(rect[0][0]), float(rect[0][1]))
+        iou, bx, by, byaw = _fit_box_3d_pose(
+            obs_bool, obs_area, x0, y0, sx, sy, wb, lb, hb, init_xy, robot_to_pixel_fn
+        )
+        results[label] = (iou, wb, lb, hb, bx, by, byaw)
+
+    if not results:
+        return None
+
+    scores_dict = {k: round(float(v[0]), 4) for k, v in results.items()}
+    lying_keys = [k for k in ("lying_wide", "lying_narrow") if k in results]
+    stand_entry = results.get("standing")
+    best_lying_key = max(lying_keys, key=lambda k: results[k][0]) if lying_keys else None
+    lying_entry = results[best_lying_key] if best_lying_key is not None else None
+
+    chosen_key: Optional[str] = None
+    if stand_entry is not None and lying_entry is not None and abs(stand_entry[0] - lying_entry[0]) <= 0.05 and max(stand_entry[0], lying_entry[0]) >= float(min_iou):
+        # 극단 외곽 방사 정렬 타이브레이커: z=0 투영 원근 배율 + 예측 윗면 색상 밀도
+        stand_bonus = 0.0
+        pts_z0 = np.asarray(pixel_to_robot_fn(pts_obs, z_cm=0.0), dtype=float)
+        if len(pts_z0) >= 4 and np.all(np.isfinite(pts_z0)):
+            mx, my = float(pts_z0[:, 0].mean()), float(pts_z0[:, 1].mean())
+            dx, dy = mx - float(cam_pos_cm[0]), my - float(cam_pos_cm[1])
+            d_cam = math.hypot(dx, dy)
+            if d_cam > 1e-6:
+                ur = np.array([dx / d_cam, dy / d_cam], dtype=float)
+                ut = np.array([-ur[1], ur[0]], dtype=float)
+                s_proj = pts_z0 @ ur
+                t_proj = pts_z0 @ ut
+                s_lo, s_hi = np.quantile(s_proj, 0.25), np.quantile(s_proj, 0.75)
+                near_t = t_proj[s_proj <= s_lo]
+                far_t = t_proj[s_proj >= s_hi]
+                if len(near_t) >= 2 and len(far_t) >= 2:
+                    w_near = float(near_t.max() - near_t.min())
+                    w_far = float(far_t.max() - far_t.min())
+                    persp_ratio = w_far / max(w_near, 0.2)
+                    if persp_ratio >= 1.24:
+                        stand_bonus += 0.04
+                    elif persp_ratio <= 1.16:
+                        stand_bonus -= 0.04
+        if frame_bgr is not None and hue_range is not None:
+            _, sw_b, sl_b, sh_b, sbx, sby, sbyaw = stand_entry
+            syr = math.radians(sbyaw)
+            sc, ss = math.cos(syr), math.sin(syr)
+            top_corners = np.array(
+                [
+                    [sbx + sx_ * sc - sy_ * ss, sby + sx_ * ss + sy_ * sc, sh_b]
+                    for sx_, sy_ in (
+                        (-0.5 * sw_b, -0.5 * sl_b),
+                        (0.5 * sw_b, -0.5 * sl_b),
+                        (0.5 * sw_b, 0.5 * sl_b),
+                        (-0.5 * sw_b, 0.5 * sl_b),
+                    )
+                ],
+                dtype=float,
+            )
+            top_px = np.asarray(robot_to_pixel_fn(top_corners), dtype=float)
+            if np.all(np.isfinite(top_px)):
+                top_hue_frac = _mask_hue_fraction(frame_bgr, top_px, int(hue_range[0]), int(hue_range[1]))
+                if top_hue_frac >= 0.35:
+                    stand_bonus += 0.03
+        chosen_key = "standing" if (stand_entry[0] + stand_bonus) >= lying_entry[0] else best_lying_key
+    else:
+        chosen_key = max(results.keys(), key=lambda k: results[k][0])
+
+    assert chosen_key is not None
+    iou, wb, lb, hb, bx, by, byaw = results[chosen_key]
+    if iou < float(min_iou):
+        return None
+    posture_std = "standing" if chosen_key == "standing" else "lying"
+    yr = math.radians(byaw)
+    u_min = (round(math.cos(yr), 6), round(math.sin(yr), 6))
+    u_maj = (round(-math.sin(yr), 6), round(math.cos(yr), 6))
+    yaw_out = round(math.degrees(math.atan2(u_min[1], u_min[0])), 2)
+    return (
+        posture_std,
+        round(hb, 2),
+        round(bx, 2),
+        round(by, 2),
+        round(wb, 2),
+        round(lb, 2),
+        yaw_out,
+        u_min,
+        u_maj,
+        round(iou, 4),
+        scores_dict,
+    )
 
 
 def _rect_geometry(pts_2d: np.ndarray) -> Tuple[float, float, float, float, Tuple[float, float], Tuple[float, float], float]:
@@ -419,6 +1039,12 @@ class CupObservation:
     # 색종이에 걸친 컵에서 노출 색종이 화소를 뺀 뒤에도 테이퍼 형상이 물리적으로 맞지 않으면 True.
     # True면 grasp_strategy가 정밀 전략(taper_body_enclose·lying_bottom_enclose·림)을 내지 않는다.
     shape_untrusted: bool = False
+    # 축은 확실하지만 입구·바닥 방향을 모르는 누운 규격 컵(곧은 몸통). 몸통 감싸기만 허용하고 림·바닥 끝 전략은 뺀다.
+    axis_only: bool = False
+    # 규격 재맞춤(곧은 몸통) 누운 컵: 물체 중심=몸통 중심, axis_xy=몸통 축. 몸통 감싸기 목표를 이것으로 정한다.
+    known_body: bool = False
+    # 같은 물체의 YOLO 세움·뒤집힘 마스크가 충돌하면 재관측에서 검증할 두 가설을 보존한다.
+    posture_hypotheses: tuple[str, ...] = ()
 
 
 def _footprint_axis_ends(
@@ -552,12 +1178,24 @@ def analyze_cup_observation(
     red_marker_xy_cm: Optional[Tuple[float, float]] = None,
     red_ratio: Optional[float] = None,
     latent_posture: Optional[str] = None,
+    min_red_ratio: float = CUP_RED_INVERTED_MIN_RATIO,
+    latent_upright_revert_max_asym_cm: Optional[float] = None,
+    oblique_fit: ShapeFit | None = None,
 ) -> CupObservation:
-    """요플레 등 컵형 플라스틱 물체의 자세(upright/inverted/lying/unknown)와 입구·바닥 좌표를 분석한다."""
+    """요플레 등 컵형 플라스틱 물체의 자세(upright/inverted/lying/unknown)와 입구·바닥 좌표를 분석한다.
+
+    `latent_upright_revert_max_asym_cm`: 잠재 분류기가 cup_upright_inv를 높은 확률로 준 경우(호출자가 문턱 확인)에만 값을 준다.
+    적색 마커가 없고 테이퍼 비대칭이 이 값 미만이면 작은 비대칭(색종이 겹침 잘림 등)으로 lying을 판정하지 않고 upright로 본다.
+    """
     mat = str(obj.material).lower().strip()
     post_raw = str(getattr(obj, "posture", "unknown")).lower().strip()
     if mat != "plastic":
         return CupObservation(is_cup_like=False, posture=post_raw, reason="비플라스틱")
+    if oblique_fit is not None:
+        obs = _oblique_cup_observation(obj, oblique_fit, red_marker_xy_cm=red_marker_xy_cm)
+        if getattr(oblique_fit, "profile", "") == "cup_lying_known" and obs.posture == "lying" and any(obs.axis_xy):
+            obs = replace(obs, known_body=True)
+        return obs
 
     cx, cy = float(obj.x_cm), float(obj.y_cm)
     w = min(float(obj.width_cm), float(obj.length_cm))
@@ -578,8 +1216,15 @@ def analyze_cup_observation(
     taper = _analyze_footprint_taper(footprint_cm)
     asym = taper[4] if taper is not None else 0.0
 
-    # 규칙 A: 등방성 컵 상단에 빨간 원 마커(1.8% 이상)가 보이면 뒤집힌 컵(inverted) 100% 확정
-    if aspect <= 1.32 and red_ratio_val >= CUP_RED_INVERTED_MIN_RATIO:
+    # 규칙 A: 등방성 컵 상단에 빨간 원 마커(min_red_ratio 이상)가 보이면 뒤집힌 컵(inverted) 확정.
+    # 외곽 어안 시차로 aspect가 1.32~1.50까지 늘어나도 latent_posture=="cup_upright_inv"이거나 대칭 테이퍼(<0.55cm) + 적색>=max(0.04, min_red_ratio)면 확정한다.
+    eff_min_red = float(min_red_ratio)
+    inv_aspect_ok = (aspect <= 1.32) or (
+        aspect <= 1.50
+        and red_ratio_val >= max(0.04, eff_min_red)
+        and (latent_posture == "cup_upright_inv" or (taper is not None and asym < 0.55))
+    )
+    if inv_aspect_ok and red_ratio_val >= eff_min_red:
         bot_xy = red_marker_xy_cm if red_marker_xy_cm is not None else (round(cx, 2), round(cy, 2))
         upper_w = round(min(4.85, max(4.35, w * 0.79)), 2)
         return CupObservation(
@@ -633,10 +1278,18 @@ def analyze_cup_observation(
         and w >= CUP_UPRIGHT_MIN_WIDTH_AT_TOP_CM
         and (taper is None or asym < CUP_UPRIGHT_STANDING_MAX_ASYM_CM)
     )
+    latent_upright_revert = (
+        latent_upright_revert_max_asym_cm is not None
+        and latent_posture == "cup_upright_inv"
+        and red_marker_xy_cm is None
+        and red_ratio_val < eff_min_red
+        and asym < float(latent_upright_revert_max_asym_cm)
+    )
     if (
         (post_raw == "upright" and latent_posture != "cup_lying")
         or is_standing_flange_cup
         or is_symmetric_square_cup
+        or latent_upright_revert
         or (
             post_raw == "unknown"
             and latent_posture != "cup_lying"
@@ -657,7 +1310,11 @@ def analyze_cup_observation(
             mouth_facing_approach=True,
             approach_delta_deg=0.0,
             mouth_confidence=0.85,
-            reason="정립 컵(상단 입구 노출)",
+            reason=(
+                f"정립 컵(상단 입구 노출; latent cup_upright_inv 고확률로 비대칭 {asym:.2f}cm lying 되돌림)"
+                if latent_upright_revert and not (is_standing_flange_cup or is_symmetric_square_cup)
+                else "정립 컵(상단 입구 노출)"
+            ),
         )
 
     if post_raw == "lying" or (taper is not None and (aspect > 1.08 or asym >= 0.25)):
@@ -736,6 +1393,109 @@ def analyze_cup_observation(
     )
 
 
+def _red_bottom_axis_sign(
+    center: Tuple[float, float], yaw_deg: float, length_cm: float,
+    red_marker_xy_cm: Optional[Tuple[float, float]],
+) -> Optional[float]:
+    """빨간 원(요플레 바닥 마커)이 컵 축의 어느 끝에 있는지. +1이면 yaw 방향이 입구(바닥→입구), -1이면 반대, 모르면 None.
+
+    2026-12-11 사용자 확인: 요플레 빨간 원은 바닥 쪽. 마커가 축 방향으로 중심에서 길이의 25% 이상 떨어져야 쓴다(추정 문턱).
+    """
+    if red_marker_xy_cm is None or length_cm <= 0.0:
+        return None
+    ux, uy = math.cos(math.radians(yaw_deg)), math.sin(math.radians(yaw_deg))
+    proj = (float(red_marker_xy_cm[0]) - center[0]) * ux + (float(red_marker_xy_cm[1]) - center[1]) * uy
+    if abs(proj) < 0.25 * float(length_cm):
+        return None
+    return -1.0 if proj > 0.0 else 1.0
+
+
+def _oblique_cup_observation(
+    obj: DetectedObject, fit: ShapeFit, *, red_marker_xy_cm: Optional[Tuple[float, float]] = None,
+) -> CupObservation:
+    """실루엣이 아닌 3D 원형의 두 끝으로 컵을 분석한다. 가려진 림은 힌트로 승격하지 않는다.
+
+    누운 컵에서 양 끝 반지름으로 방향을 못 정하면(모호·테이퍼 작음) 빨간 원(바닥) 위치로 방향을 정한다.
+    """
+    center = (obj.x_cm, obj.y_cm)
+    if fit.family == "cyl_up":
+        base, top = 2.0 * fit.params[2], 2.0 * fit.params[3]
+    elif fit.family == "cyl_lying":
+        base, top = 2.0 * fit.params[4], 2.0 * fit.params[5]
+    else:
+        return CupObservation(False, obj.posture, reason="3D 원형이 원통이 아님")
+    if max(base, top) < CUP_UPRIGHT_MIN_WIDTH_CM and not fit.profile.startswith("cup_"):
+        return CupObservation(False, obj.posture, reason="3D 원형이 소형 용기임")
+    cfg = load_oblique_view_config()
+    taper = abs(base - top)
+    if fit.family == "cyl_up":
+        if fit.profile == "cup_inverted" and not fit.ambiguous:
+            return CupObservation(True, "inverted", bottom_xy_cm=center, bottom_width_cm=top,
+                                  taper_asym_cm=taper, reason="3D 윗면이 좁은 뒤집힌 컵")
+        trusted = fit.profile == "cup_upright" and not fit.ambiguous
+        return CupObservation(
+            True, "upright" if trusted else "unknown", mouth_xy_cm=center if trusted else None,
+            mouth_width_cm=top, bottom_width_cm=base, taper_asym_cm=taper,
+            mouth_facing_approach=trusted, mouth_confidence=fit.iou if trusted else 0.0,
+            occluded=not trusted, shape_untrusted=not trusted, reason="3D 원형 윗면·아랫면 비교",
+        )
+    _, _, yaw, length, _, _ = fit.params
+    red_sign = _red_bottom_axis_sign(center, float(yaw), float(length), red_marker_xy_cm)
+    # 빨간 원(바닥)이 축 끝 쪽에 보이면 방향은 그것으로 정한다(직접 증거, 2026-12-11 사용자 확인).
+    # 실기: 바닥이 팔 쪽인 누운 요플레에서 3D 맞춤 방향이 빨간 원과 반대로 나왔다.
+    dir_from_red = red_sign is not None
+    # 규격 재맞춤(곧은 몸통+입구 끝 사각 뚜껑 판)은 판이 있는 +yaw 끝이 입구다. 반대 방향보다 확실히 나을 때만 쓴다.
+    dir_from_flange = fit.profile == "cup_lying_known" and not fit.direction_ambiguous and not fit.ambiguous
+    if (not dir_from_red and fit.profile == "cup_lying_known" and not fit.ambiguous
+            and fit.direction_ambiguous):
+        # 2026-12-11 실기(23:20 요플레 2번째 자세): 규격 재맞춤 축은 IoU 0.72로 맞았지만 뚜껑 판 방향이 모호해 계획 전체가
+        # 막혔다. 규격 요플레 몸통은 곧은 원기둥(지름 4.5cm)이라 축에 수직으로 가운데를 감싸는 데 방향이 필요 없다.
+        ux, uy = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        return CupObservation(True, "lying", axis_xy=(ux, uy), mouth_width_cm=max(base, top),
+                              bottom_width_cm=min(base, top), taper_asym_cm=taper, occluded=True, axis_only=True,
+                              reason="규격 재맞춤 축 확인(입구 방향 모호) → 몸통 감싸기만 허용")
+    if not dir_from_red and not dir_from_flange and (
+        fit.ambiguous or fit.direction_ambiguous or taper < cfg.height_policy["min_taper_cm"]
+    ):
+        return CupObservation(True, "lying", taper_asym_cm=taper, occluded=True, shape_untrusted=True,
+                              reason="누운 3D 원형은 맞지만 림 방향 미확인")
+    if dir_from_red:
+        ang = math.radians(yaw + (0.0 if red_sign > 0 else 180.0))
+    elif dir_from_flange:
+        ang = math.radians(yaw)
+    else:
+        ang = math.radians(yaw + (180.0 if base > top else 0.0))
+    ux, uy = math.cos(ang), math.sin(ang)
+    bot = (round(center[0] - 0.5 * length * ux, 2), round(center[1] - 0.5 * length * uy, 2))
+    mouth = (round(center[0] + 0.5 * length * ux, 2), round(center[1] + 0.5 * length * uy, 2))
+    r = max(math.hypot(*center), 1e-6)
+    delta = math.degrees(math.acos(max(-1.0, min(1.0, -(center[0] * ux + center[1] * uy) / r))))
+    profile_loss = fit.scores[fit.family] - fit.iou
+    hidden_cap = cfg.height_policy["rim_max_hidden_frac"]
+    if dir_from_red:
+        hidden_cap = max(hidden_cap, cfg.height_policy.get("red_dir_max_hidden_frac", hidden_cap))
+    reliable = fit.occluded_frac <= hidden_cap and (
+        profile_loss <= cfg.height_policy["rim_max_profile_iou_loss"]
+        or (
+            fit.occluded_frac <= cfg.height_policy.get("rim_visible_max_hidden_frac", -1.0)
+            and profile_loss <= cfg.height_policy.get("rim_visible_max_profile_iou_loss", -1.0)
+        )
+    )
+    facing = reliable and delta <= 65.0  # 기존 컵 입구 접근 각도 계약을 유지한다.
+    # 하류의 mouth/bottom_xy는 20%/80% 단면, end 필드는 실제 끝점 계약이다.
+    mid_bot = (round(center[0] - 0.3 * length * ux, 2), round(center[1] - 0.3 * length * uy, 2))
+    mid_mouth = (round(center[0] + 0.3 * length * ux, 2), round(center[1] + 0.3 * length * uy, 2))
+    return CupObservation(
+        True, "lying", axis_xy=(ux, uy), mouth_xy_cm=mid_mouth, bottom_xy_cm=mid_bot,
+        mouth_width_cm=max(base, top), bottom_width_cm=min(base, top), taper_asym_cm=taper,
+        mouth_facing_approach=facing, approach_delta_deg=round(delta, 1),
+        mouth_confidence=fit.iou if reliable else 0.0, occluded=not facing, shape_untrusted=not reliable,
+        reason=(("빨간 원(바닥)으로 축 방향 결정" if dir_from_red else "3D 원형에서 양 끝의 반지름이 구별됨")
+                if reliable else "누운 자세는 맞지만 정밀 림 위치 미확인"),
+        bottom_end_xy_cm=bot, mouth_end_xy_cm=mouth,
+    )
+
+
 @dataclass(frozen=True)
 class DetectionBatch:
     """1프레임 검출 결과 + 픽셀 세그멘테이션/footprint/겹침 메타 + 크롭."""
@@ -756,6 +1516,12 @@ class DetectionBatch:
     sheet_overlap_cm2: Dict[int, float] = field(default_factory=dict)
     # 빈 색종이 필터(R0/R1/R2)가 버린 원시 검출과 그 근거(실기 기록 확인용).
     sheet_filter_notes: List[str] = field(default_factory=list)
+    # 깊이 기반 컵 림 최상위 피크 힌트 좌표(cm, open_world/MoGe-2 공용).
+    rim_hints_cm: Dict[int, List[float]] = field(default_factory=dict)
+    raw_material_evidence: Dict[int, Tuple[str, float]] = field(default_factory=dict)
+    oblique_fits: Dict[int, ShapeFit] = field(default_factory=dict)
+    arm_mask_reason: str | None = None
+    arm_occluded_ids: frozenset[int] = frozenset()
 
 
 def _poly_area_in_rect_cm2(
@@ -787,8 +1553,95 @@ def _poly_area_in_rect_cm2(
     return float(mask.sum()) * cell, float(mask[np.ix_(in_y, in_x)].sum()) * cell
 
 
+@dataclass(frozen=True, slots=True)
+class _PoseTrack:
+    """동일 물체가 처음 관측된 마스크와 연속 프레임에서 확정한 기하."""
+
+    kind: tuple[str | float, ...]
+    anchor_xy: tuple[float, float]
+    anchor_mask: np.ndarray
+    yaw_deg: float | None = None
+    shapes: tuple[ShapeFit, ...] = ()
+
+
+_CUP_BOTTLE_KINDS = frozenset({"cup", "bottle"})
+
+
+def _pose_mask_containment(a: np.ndarray, b: np.ndarray) -> float:
+    """작은 마스크가 큰 마스크 안에 든 비율(교집합 / 작은 쪽 면적)."""
+    pa, pb = np.rint(a).astype(np.int32), np.rint(b).astype(np.int32)
+    lo = np.minimum(pa.min(axis=0), pb.min(axis=0))
+    hi = np.maximum(pa.max(axis=0), pb.max(axis=0))
+    iw, ih = hi - lo + 1
+    mask_a = np.zeros((ih, iw), dtype=np.uint8)
+    mask_b = np.zeros_like(mask_a)
+    cv2.fillPoly(mask_a, [pa - lo], 1)
+    cv2.fillPoly(mask_b, [pb - lo], 1)
+    small = min(np.count_nonzero(mask_a), np.count_nonzero(mask_b))
+    return np.count_nonzero(mask_a & mask_b) / small if small else 0.0
+
+
+def _pose_mask_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """오목 다각형도 포함해 두 마스크가 차지하는 픽셀의 IoU를 구한다."""
+    pa, pb = np.rint(a).astype(np.int32), np.rint(b).astype(np.int32)
+    lo = np.minimum(pa.min(axis=0), pb.min(axis=0))
+    hi = np.maximum(pa.max(axis=0), pb.max(axis=0))
+    iw, ih = hi - lo + 1
+    mask_a = np.zeros((ih, iw), dtype=np.uint8)
+    mask_b = np.zeros_like(mask_a)
+    cv2.fillPoly(mask_a, [pa - lo], 1)
+    cv2.fillPoly(mask_b, [pb - lo], 1)
+    union = np.count_nonzero(mask_a | mask_b)
+    return np.count_nonzero(mask_a & mask_b) / union if union else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class _CartonTopFit:
+    """윗면 관측을 세운 직육면체 바닥으로 수직 이동한 결과."""
+
+    cx_cm: float
+    cy_cm: float
+    width_cm: float
+    length_cm: float
+    height_cm: float
+    yaw_deg: float
+    u_min: tuple[float, float]
+    u_maj: tuple[float, float]
+    iou: float
+
+
+def _fit_carton_top_at_known_height(
+    poly_px: np.ndarray, size_cm: Sequence[float], pixel_to_robot: Callable[..., np.ndarray],
+    robot_to_pixel: Callable[[np.ndarray], np.ndarray], *, min_iou: float, max_side_rel_error: float,
+) -> _CartonTopFit | None:
+    """측면이 마스크에 없으면 높이 h에서 윗면 크기를 검증하고 같은 XY를 바닥 접점에 쓴다."""
+    if len(poly_px) < 4 or len(size_cm) != 3:
+        return None
+    w_spec, l_spec, h_spec = sorted(map(float, size_cm))
+    if w_spec <= 0.0 or h_spec <= 0.0:
+        return None
+    top_cm = pixel_to_robot(poly_px, z_cm=h_spec)
+    if not np.isfinite(top_cm).all():
+        return None
+    cx, cy, width, length, u_maj, u_min, yaw = _rect_geometry(top_cm)
+    if max(abs(width / w_spec - 1.0), abs(length / l_spec - 1.0)) > max_side_rel_error:
+        return None
+    corners = (
+        np.array((cx, cy))
+        + np.outer(np.array((-0.5, 0.5, 0.5, -0.5)) * w_spec, u_min)
+        + np.outer(np.array((-0.5, -0.5, 0.5, 0.5)) * l_spec, u_maj)
+    )
+    fitted_px = robot_to_pixel(np.column_stack((corners, np.full(4, h_spec))))
+    if not np.isfinite(fitted_px).all():
+        return None
+    iou = _pose_mask_iou(poly_px, fitted_px)
+    if iou < min_iou:
+        return None
+    return _CartonTopFit(cx, cy, w_spec, l_spec, h_spec, yaw, u_min, u_maj, iou)
+
+
 class LiveRibbonDetector:
-    """YOLO v10 + 12-07 어안 PnP 보정 기반 리본 카메라 검출기."""
+    """YOLO 세그멘테이션과 어안 카메라 보정 기반 리본 검출기."""
 
     def __init__(
         self,
@@ -801,31 +1654,41 @@ class LiveRibbonDetector:
     ) -> None:
         """리본 카메라 어안 보정 파라미터, YOLO 가중치, 선택적 상태 판정기(Qwen)·잠재분류기를 초기화한다.
 
-        `latent_mode`: `off`(분류기 호출 안 함) | `shadow`(분류 결과를 `latent_results`·`latent_notes`에 기록만) |
-        `assist`(누운 컵 자세 보정, 저신뢰·other 재질 보정, 색종이 구역 안 R2 가림 구간의 배경 판정 보조만).
+        `latent_mode`: `off`(분류기 호출 안 함) | `shadow`(분류 결과를 `latent_results`·`latent_notes`에 기록만. 단
+        `configs/sheets_5cm.json` latent_flat_fusion.apply_in_shadow=1이면 종이·비닐 납작 봉지의 자세·높이만 낮춘다) |
+        `assist`(누운 컵 자세 보정, 저신뢰·other 재질 보정, 색종이 구역 안 R2 가림 구간의 배경 판정 보조, 납작 봉지 높이 융합).
         어떤 모드에서도 색종이 구역 밖 물체를 `is_bg_fp`·`is_ood`로 버리지 않는다.
         """
         if latent_mode not in LATENT_MODES:
             raise ValueError(f"latent_mode는 {LATENT_MODES} 중 하나여야 한다: {latent_mode!r}")
-        self.model_path = model_path or (PACKAGE_ROOT / "models" / "yolo" / "seg26m_v10_best.pt")
+        self.model_path = model_path or default_yolo_weights()
         self.conf_threshold = float(conf_threshold)
         self.state_judge = state_judge
         self.latent_classifier = latent_classifier
         self.latent_mode = latent_mode
         self._state_judge_failed = False
         self._model = None
+        self._yolo_device = _default_yolo_device()
+        vision = load_json_config("vision.json")
+        kindpose_cfg = vision.get("kindpose_geometry")
+        # vision.json kindpose_geometry.enabled=false면 자세는 YOLO 클래스가 최종(기하가 덮어쓰지 않음). 2026-12-12 사용자 결정.
+        self._kindpose_geometry = (
+            _KindposeGeometryPolicy.from_config(kindpose_cfg)
+            if kindpose_cfg is not None and kindpose_cfg.get("enabled", True) else None
+        )
+        self._kindpose_duplicate_mask_iou = vision.get("kindpose_duplicate_mask_iou")
+        self._cup_posture_policy = CupPosturePolicy.from_config(vision.get("cup_vertical_conflict"))
+        self._pouch_box_guard = _StandingBoxPouchGuard.from_config(vision.get("standing_box_pouch_guard"))
+        # Test2(yolo_clip) 팩토리가 True로 켠다: 형상이 맞지 않는 납작 봉지 검출을 종이로 바꾸지 않고 CLIP 판정(other)으로 넘긴다.
+        self.pouch_guard_defer_to_judge = False
 
         intr_path = PACKAGE_ROOT / "configs" / "calib" / "ribbon_1296x972_fisheye_kdu_20261116.json"
         intr = json.loads(intr_path.read_text(encoding="utf-8"))
         self.k_mat = np.array(intr["K"], dtype=float)
         self.d_vec = np.array(intr["dist"], dtype=float).reshape(-1, 1)
 
-        pose = load_ribbon_pose()
-        rob = pose["robot"]
-        self.r_mat = np.array(rob["R_robot_to_cam"], dtype=float)
-        self.r_vec = np.array(rob["rvec"], dtype=float).reshape(3, 1)
-        self.t_vec = np.array(rob["tvec_cm"], dtype=float).reshape(3, 1)
-        self.c_rob = (-self.r_mat.T @ self.t_vec).ravel()
+        self._pose_hist: dict[int, _PoseTrack] = {}
+        self.reload_pose(load_ribbon_pose())
 
         spec = load_task_spec()
         self.arc_center = (
@@ -833,6 +1696,28 @@ class LiveRibbonDetector:
             float(spec["workspace_arc"]["center_cm"][1]),
         )
         self.arc_radius_cm = float(spec["workspace_arc"]["radius_cm"])
+        self.task1_known_cfg: Dict[str, Any] = dict(spec.get("task1_known_objects") or {})
+        yakult_spec = spec["small_set_objects"]["plastic"]
+        diameter_w, diameter_l, _nominal_h = map(float, yakult_spec["approx_size_cm"])
+        measured_height = yakult_spec.get("measured_height_cm")
+        self._yakult_size_cm = (diameter_w, diameter_l, float(measured_height)) if measured_height is not None else None
+        cup_spec = spec.get("height_rules", {}).get("oblique_cup") or {}
+        known_cup_cfg = dict(cup_spec.get("known_lying_refit") or {})
+        self._known_lying_cup_cfg: Optional[Dict[str, Any]] = None
+        if known_cup_cfg.get("enabled", False):
+            flange = known_cup_cfg.get("flange_size_cm")
+            body_d = float(known_cup_cfg.get("body_diameter_cm", cup_spec["base_diameter_cm"]))
+            self._known_lying_cup_cfg = {
+                "length_cm": float(known_cup_cfg.get("length_cm", cup_spec["lying_axis_length_cm"])),
+                "r_bottom_cm": 0.5 * body_d,
+                "r_rim_cm": 0.5 * body_d,
+                "flange_wh_cm": (float(flange[0]), float(flange[1])) if flange else None,
+                "min_iou": float(known_cup_cfg.get("min_iou", 0.6)),
+                "direction_tie_iou": known_cup_cfg.get("direction_tie_iou"),
+            }
+        self._paper_ball_bias = dict(spec.get("height_rules", {}).get("paper_ball_center_bias") or {})
+        bottle_cap = spec.get("height_rules", {}).get("unknown_bottle_max_axis_cm")
+        self._unknown_bottle_max_axis_cm = float(bottle_cap) if bottle_cap is not None else None
         sheets_cfg = load_sheets_5cm()
         self.sheets = {k: dict(v) for k, v in sheets_cfg["bins"].items()}
         self.sheet_min_side_cm = float(sheets_cfg.get("detector_min_side_cm", 3.5))
@@ -845,6 +1730,10 @@ class LiveRibbonDetector:
         self.cup_mask_trust = {k: float(v) for k, v in sheets_cfg["cup_mask_trust"].items() if not k.startswith("_")}
         self.posture_history_cfg = {k: float(v) for k, v in sheets_cfg["posture_history"].items() if not k.startswith("_")}
         self.latent_assist_cfg = {k: float(v) for k, v in sheets_cfg["latent_assist"].items() if not k.startswith("_")}
+        # 납작 봉지 높이 융합(shadow·assist 공통, 라벨 불변). 블록이 없으면 끔(configs/sheets_5cm.json latent_flat_fusion)
+        self.latent_flat_cfg = {
+            k: float(v) for k, v in (sheets_cfg.get("latent_flat_fusion") or {}).items() if not k.startswith("_")
+        }
         # 같은 자리 물체 자세 이력: [{mat, x, y, posture, height, pending, pending_n, last_seen}]
         self._posture_hist: List[Dict[str, Any]] = []
         self._frame_idx = 0
@@ -887,6 +1776,38 @@ class LiveRibbonDetector:
             p = self.c_rob + s * d_rob
             out.append([float(p[0]), float(p[1])])
         return np.array(out, dtype=float)
+
+    def reload_pose(self, payload: Dict[str, Any]) -> None:
+        """유휴 경계에서 원본 어안 기하 캐시를 갱신한다."""
+        self._pose_hist.clear()
+        self._arm_masker: RobotArmMasker | None = None
+        self._arm_pose_payload = payload
+        rob = payload["robot"]
+        self.r_mat = np.array(rob["R_robot_to_cam"], dtype=float)
+        self.r_vec = np.array(rob["rvec"], dtype=float).reshape(3, 1)
+        self.t_vec = np.array(rob["tvec_cm"], dtype=float).reshape(3, 1)
+        self.c_rob = (-self.r_mat.T @ self.t_vec).ravel()
+        cfg = load_oblique_view_config()
+        self.oblique_fitter = ObliqueShapeFitter(self.c_rob, cfg) if oblique_mode_active(self.r_mat, cfg) else None
+
+    def _arm_silhouette_for_frame(
+        self, frame_bgr: np.ndarray, joints: Sequence[float | None] | None,
+    ) -> tuple[ArmSilhouette | None, str]:
+        """같은 보정과 신선한 실측 6축이 있을 때만 공식 원본 어안 실루엣을 쓴다."""
+        from .perception.arm_masker import RobotArmMasker
+        from .perception.nadir_geometry import VirtualNadirProjector
+
+        if joints is None:
+            return None, "missing_joint_sample"
+        actual = tuple(joints[:6])
+        if len(actual) != 6 or any(v is None or not math.isfinite(v) for v in actual):
+            return None, "invalid_joint_sample"
+        if self._arm_masker is None:
+            self._arm_masker = RobotArmMasker(VirtualNadirProjector(pose_payload=self._arm_pose_payload))
+        projector = self._arm_masker.projector
+        if frame_bgr.shape[:2] != (projector.img_h, projector.img_w):
+            return None, "fisheye_frame_size_mismatch"
+        return self._arm_masker.gripper_silhouette([v for v in actual if v is not None], fisheye=True), "fk_ready"
 
     def robot_to_pixel_3d(self, pts_3d_cm: np.ndarray) -> np.ndarray:
         proj, _ = cv2.fisheye.projectPoints(
@@ -1201,8 +2122,25 @@ class LiveRibbonDetector:
         return verdict == "drop"
 
     def reset_posture_history(self) -> None:
-        """같은 자리 물체 자세 이력을 지운다(판 시작·장면 교체 때)."""
+        """판 시작·장면 교체 시 자세와 yaw·치수 이력을 함께 지운다."""
         self._posture_hist = []
+        self._pose_hist.clear()
+
+    def _match_pose_track(self, pending: dict[int, _PoseTrack], observation: _PoseTrack) -> _PoseTrack:
+        """직전 프레임 트랙을 일대일로 이어 가고 이동·가림·재등장 시 새 이력을 만든다."""
+        radius = self.posture_history_cfg["pose_same_place_cm"]
+        min_iou = self.posture_history_cfg["pose_min_mask_iou"]
+        candidates = sorted(
+            (math.dist(track.anchor_xy, observation.anchor_xy), key)
+            for key, track in pending.items() if track.kind == observation.kind
+        )
+        for distance, key in candidates:
+            if distance > radius:
+                break
+            track = pending[key]
+            if _pose_mask_iou(track.anchor_mask, observation.anchor_mask) >= min_iou:
+                return pending.pop(key)
+        return observation
 
     def _stable_posture(
         self,
@@ -1270,6 +2208,48 @@ class LiveRibbonDetector:
             return None
         return cnt + np.array([float(offset_xy[0]), float(offset_xy[1])], dtype=float)
 
+    def _pouch_shape_mismatch(
+        self,
+        mat: str,
+        kindpose: ObjectClass | None,
+        frame_bgr: np.ndarray,
+        poly_arr: np.ndarray,
+        w0: float,
+        l0: float,
+        oblique: ObliqueShapeFitter | None,
+        outside: Callable[[np.ndarray], np.ndarray] | None,
+        others_z0: Sequence[np.ndarray],
+        pts_z0: np.ndarray,
+    ) -> Tuple[ObjectClass | None, ShapeFit | None] | None:
+        """YOLO 납작 봉지(종류 snack_bag, 종전 모델은 초코파이 색 규칙) 검출의 형상이 납작 봉지와 맞지 않으면 처리를 돌려준다.
+
+        반환 `(바꿀 클래스 또는 None, 세운 상자 맞춤 또는 None)`. 클래스가 None이면 Test2 판정 위임(재질 other, 종류·이름 없음)이다.
+        Task1은 비스듬 시점 3D 맞춤이 세운 상자를 확인할 때만 클래스를 돌려주고, 아니면 None(기존 판정 유지)이다.
+        묶은 비닐(vinyl_bundle)은 높게 뭉칠 수 있어 대상이 아니다.
+        """
+        guard = self._pouch_box_guard
+        if guard is None or mat != "vinyl":
+            return None
+        if kindpose is not None:
+            if kindpose.kind != "snack_bag":
+                return None
+        else:
+            known = task1_known_object_override(frame_bgr, poly_arr, mat, w0, l0, self.task1_known_cfg)
+            if known is None or known[1] != "flat_pouch":
+                return None
+        if not guard.footprint_allows(w0, l0):
+            return None
+        fit = None
+        if oblique is not None:
+            fit = oblique.fit(pts_z0, material="other", families=("box",), ignore_z0=others_z0, outside_fn=outside)
+            if not guard.standing_box(fit, oblique.cfg.max_hidden_frac):
+                fit = None
+        if self.pouch_guard_defer_to_judge and guard.test2_defer_to_material_judge:
+            return None, fit
+        if fit is None:
+            return None
+        return guard.target_class(), fit
+
     def detect_frame(
         self,
         frame_bgr: np.ndarray,
@@ -1279,11 +2259,19 @@ class LiveRibbonDetector:
         use_state_judge: bool = True,
         depth_details: Optional[Mapping[int, Mapping[str, Any]]] = None,
         mask_latent_crop: Optional[bool] = None,
+        arm_joints_deg: Sequence[float | None] | None = None,
     ) -> DetectionBatch:
-        """단일 BGR 프레임을 추론해 작업판 안 실제 물체만 `DetectedObject` 로 반환한다."""
+        """단일 BGR 프레임을 추론한다. 관절각이 있으면 호출자가 해당 프레임에 대응시켜야 한다."""
         model = self._ensure_model()
         thr = self.conf_threshold if conf is None else float(conf)
-        preds = model.predict(frame_bgr, conf=thr, verbose=False)
+        try:
+            preds = model.predict(frame_bgr, conf=thr, device=self._yolo_device, verbose=False)
+        except Exception as exc:
+            if self._yolo_device == "cpu":
+                raise
+            LOG.warning("YOLO device=%s 추론 실패(%s) → cpu 폴백", self._yolo_device, exc)
+            self._yolo_device = "cpu"
+            preds = model.predict(frame_bgr, conf=thr, device="cpu", verbose=False)
         objects: List[DetectedObject] = []
         boxes_px: Dict[int, Tuple[int, int, int, int]] = {}
         crops_bgr: Dict[int, np.ndarray] = {}
@@ -1293,22 +2281,37 @@ class LiveRibbonDetector:
         cup_observations: Dict[int, CupObservation] = {}
         grasp_center_shifts: Dict[int, Dict[str, Any]] = {}
         latent_results: Dict[int, Any] = {}
+        raw_material_evidence: Dict[int, Tuple[str, float]] = {}
         latent_notes: List[str] = []
         sheet_overlap_cm2: Dict[int, float] = {}
+        known_tids: Dict[int, Tuple[str, float]] = {}  # Task1 규격으로 확인한 신규 물체 번호 → (이름, 색 비율)
         sheet_filter_notes: List[str] = []
+        oblique_fits: Dict[int, ShapeFit] = {}
+        arm_occluded_ids: set[int] = set()
+        arm, arm_mask_reason = self._arm_silhouette_for_frame(frame_bgr, arm_joints_deg)
+        if arm_mask_reason != "fk_ready":
+            LOG.debug("어안 팔 마스크 차감 생략 (%s)", arm_mask_reason)
         self._frame_idx += 1
         max_age = int(self.posture_history_cfg["max_age_frames"])
         self._posture_hist = [e for e in self._posture_hist if self._frame_idx - int(e["last_seen"]) <= max_age]
+        previous_poses, self._pose_hist = self._pose_hist, {}
+        yaw_margin = self.posture_history_cfg.get("pose_yaw_switch_iou", 0.0)
+        height_window = int(self.posture_history_cfg.get("pose_height_window", 1))
         if not preds:
-            return DetectionBatch(objects, boxes_px, crops_bgr, masks_px, footprints_cm, grasp_axes_px, {}, cup_observations)
+            return DetectionBatch(objects, boxes_px, crops_bgr, masks_px, footprints_cm, grasp_axes_px, {}, cup_observations,
+                                  arm_mask_reason=arm_mask_reason)
 
         res = preds[0]
         if res.boxes is None or len(res.boxes) == 0:
-            return DetectionBatch(objects, boxes_px, crops_bgr, masks_px, footprints_cm, grasp_axes_px, {}, cup_observations)
+            return DetectionBatch(objects, boxes_px, crops_bgr, masks_px, footprints_cm, grasp_axes_px, {}, cup_observations,
+                                  arm_mask_reason=arm_mask_reason)
 
         names = res.names or {0: "paper", 1: "vinyl", 2: "plastic", 3: "other"}
+        kindpose_classes = resolve_kindpose_classes(names)
         masks_xy = list(res.masks.xy) if getattr(res, "masks", None) is not None else []
         h_img, w_img = frame_bgr.shape[:2]
+        oblique = self.oblique_fitter
+        outside = frame_outside(self.robot_to_pixel, frame_bgr.shape, oblique.cfg.border_px) if oblique else None
         hsv_full = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         sheet_visible = self.sheet_visible_ratios(hsv_full)  # 색종이별 가림 판정용(프레임당 1회)
         use_latent = self.latent_classifier is not None and self.latent_mode != "off"
@@ -1327,12 +2330,21 @@ class LiveRibbonDetector:
                 LOG.warning(note)
                 return None
 
-        tid = 1
+        pre_items: List[Dict[str, Any]] = []
+        pre_mode = str(getattr(self.latent_classifier, "preprocess_mode", "raw")) if self.latent_classifier is not None else "raw"
+        use_masked_crop = bool(mask_latent_crop) if mask_latent_crop is not None else (pre_mode != "raw")
+        dilate_px = int(self.latent_assist_cfg.get("mask_crop_dilate_px", 2))
         for idx, box in enumerate(res.boxes):
             cls_id = int(box.cls[0].item())
             score = float(box.conf[0].item())
             raw_cls = str(names.get(cls_id, "other")).lower().strip()
-            mat = raw_cls if raw_cls in ("paper", "vinyl", "plastic", "other") else "other"
+            if kindpose_classes and not 0 <= cls_id < len(kindpose_classes):
+                LOG.warning("종류·자세 모델의 범위 밖 클래스 id=%d 검출 제외", cls_id)
+                continue
+            kindpose = kindpose_classes[cls_id] if kindpose_classes else None
+            mat = kindpose.material if kindpose else (
+                raw_cls if raw_cls in ("paper", "vinyl", "plastic", "other") else "other"
+            )
 
             x1, y1, x2, y2 = [int(round(v)) for v in box.xyxy[0].tolist()]
             x1, y1 = max(0, x1), max(0, y1)
@@ -1345,18 +2357,28 @@ class LiveRibbonDetector:
                 if idx < len(masks_xy) and len(masks_xy[idx]) >= 3
                 else np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=float)
             )
+            arm_clipped = None
+            if arm is not None:
+                arm_clipped, insufficient = _clip_with_arm_silhouette(pts_src, arm)
+                if insufficient:
+                    LOG.debug("어안 팔 차감 뒤 검출 제외 (raw=%d, 남은 윤곽 부족)", idx)
+                    continue
+                if arm_clipped is not None:
+                    pts_src = arm_clipped.contour
+                    x1, y1, x2, y2 = arm_clipped.bounds
             pts_z0 = self.pixel_to_robot_plane(pts_src, z_cm=0.0)
             if not np.all(np.isfinite(pts_z0)):
                 continue
             hsv_crop = hsv_full[y1:y2, x1:x2]
-            mask_in_crop = np.zeros(hsv_crop.shape[:2], dtype=np.uint8)
-            cv2.fillPoly(mask_in_crop, [(pts_src - np.array([float(x1), float(y1)])).astype(np.int32).reshape(-1, 1, 2)], 1)
             crop_img = frame_bgr[y1:y2, x1:x2].copy()
-            pre_mode = str(getattr(self.latent_classifier, "preprocess_mode", "raw")) if self.latent_classifier is not None else "raw"
-            use_masked_crop = bool(mask_latent_crop) if mask_latent_crop is not None else (pre_mode != "raw")
+            if arm_clipped is None or arm is None:
+                mask_in_crop = np.zeros(hsv_crop.shape[:2], dtype=np.uint8)
+                cv2.fillPoly(mask_in_crop, [(pts_src - np.array([float(x1), float(y1)])).astype(np.int32).reshape(-1, 1, 2)], 1)
+            else:
+                mask_in_crop = arm_clipped.crop
+                crop_img[arm.padded[y1:y2, x1:x2]] = 114
             latent_crop = crop_img
             if use_masked_crop:
-                dilate_px = int(self.latent_assist_cfg.get("mask_crop_dilate_px", 2))
                 latent_crop = mask_crop_with_polygon(crop_img, mask_in_crop, dilate_px=dilate_px, pad_val=114)
                 if pre_mode == "masked_wb":
                     latent_crop = apply_gray_world_wb(latent_crop, mask_in_crop)
@@ -1370,9 +2392,102 @@ class LiveRibbonDetector:
                 mask_in_crop=mask_in_crop,
                 sheet_visible=sheet_visible,
             )
-            latent_res = None
+            if verdict == "drop":
+                sheet_filter_notes.append(f"raw{idx} {mat} {score:.2f} 버림: {why}")
+                continue
+            pre_items.append(
+                {
+                    "idx": idx,
+                    "mat": mat,
+                    "raw_cls": raw_cls,
+                    "kindpose": kindpose,
+                    "score": score,
+                    "x1": x1,
+                    "y1": y1,
+                    "x2": x2,
+                    "y2": y2,
+                    "pts_src": pts_src,
+                    "pts_z0": pts_z0,
+                    "hsv_crop": hsv_crop,
+                    "mask_in_crop": mask_in_crop,
+                    "arm_clipped": arm_clipped,
+                    "crop_img": crop_img,
+                    "latent_crop": latent_crop,
+                    "verdict": verdict,
+                    "why": why,
+                }
+            )
+
+        duplicate_iou = self._kindpose_duplicate_mask_iou
+        cup_policy = self._cup_posture_policy
+        if kindpose_classes and duplicate_iou is not None:
+            # 같은 종류의 서로 다른 자세 마스크로 한 물체가 두 장애물이 되는 것을 막는다.
+            kept: list[Dict[str, Any]] = []
+            duplicates: set[int] = set()
+            for item in sorted(pre_items, key=lambda value: value["score"], reverse=True):
+                idx, cls = item["idx"], item["kindpose"]
+                if idx < len(masks_xy) and len(masks_xy[idx]) >= 3:
+                    for prior in kept:
+                        j, prior_cls = prior["idx"], prior["kindpose"]
+                        # 2026-12-12 19:47 Test2 실기: 같은 뒤집힌 컵이 cup_standing(0.97)과 bottle_standing(0.58)으로 따로 잡혀
+                        # 병 쪽이 야쿠르트 규칙으로 4회 빈손, 컵 쪽은 '이웃(자기 자신) 충돌'로 계획 불가. 컵·병은 서로 다른 종류여도 겹치면 한 물체.
+                        cross = {cls.kind, prior_cls.kind} <= _CUP_BOTTLE_KINDS and cls.kind != prior_cls.kind
+                        if (cls.kind != prior_cls.kind and not cross) or cls.id == prior_cls.id or j >= len(masks_xy) or len(masks_xy[j]) < 3:
+                            continue
+                        overlap = _pose_mask_iou(item["pts_src"], prior["pts_src"])
+                        if cross:
+                            overlap = max(overlap, _pose_mask_containment(item["pts_src"], prior["pts_src"]))
+                        if overlap >= duplicate_iou:
+                            duplicates.add(idx)
+                            latent_notes.append(f"YOLO 중복 마스크 raw{idx} {cls.name} → raw{j} {prior_cls.name} 유지 (IoU={overlap:.3f})")
+                            if cup_policy is not None and cls.kind == "cup" and (
+                                cls.posture in VERTICAL_HYPOTHESES and prior_cls.posture in VERTICAL_HYPOTHESES
+                            ):
+                                prior["cup_vertical_conflict"] = True
+                            break
+                if idx not in duplicates:
+                    kept.append(item)
+            pre_items = [item for item in pre_items if item["idx"] not in duplicates]
+
+        pre_latent: Dict[int, Any] = {}
+        if use_latent and pre_items and callable(getattr(self.latent_classifier, "classify_batch", None)):
+            batch_pairs = [
+                (i, it["latent_crop"])
+                for i, it in enumerate(pre_items)
+                if (it["verdict"] == "occluded" and assist) or it["verdict"] != "drop"
+            ]
+            if batch_pairs:
+                try:
+                    batch_out = self.latent_classifier.classify_batch([c for _, c in batch_pairs])
+                    if len(batch_out) == len(batch_pairs):
+                        for (i, _), lr in zip(batch_pairs, batch_out):
+                            pre_latent[i] = lr
+                except Exception as exc:
+                    note = f"latent_classifier 배치 오류(단건 폴백): {exc}"
+                    latent_notes.append(note)
+                    LOG.warning(note)
+
+        tid = 1
+        for item_idx, item in enumerate(pre_items):
+            idx = item["idx"]
+            mat = item["mat"]
+            raw_cls = item["raw_cls"]
+            kindpose: ObjectClass | None = item["kindpose"]
+            score = item["score"]
+            x1, y1, x2, y2 = item["x1"], item["y1"], item["x2"], item["y2"]
+            pts_src = item["pts_src"]
+            pts_z0 = item["pts_z0"]
+            hsv_crop = item["hsv_crop"]
+            mask_in_crop = item["mask_in_crop"]
+            arm_clipped = item["arm_clipped"]
+            crop_img = item["crop_img"]
+            latent_crop = item["latent_crop"]
+            verdict, why = item["verdict"], item["why"]
+
+            latent_res = pre_latent.get(item_idx)
             if verdict == "occluded" and assist:
-                latent_res = _classify(latent_crop, f"raw{idx} {mat}")
+                if latent_res is None:
+                    latent_res = _classify(latent_crop, f"raw{idx} {mat}")
                 if latent_res is not None and bool(getattr(latent_res, "is_bg_fp", False)):
                     verdict, why = "drop", f"{why} + latent is_bg_fp"
             if verdict == "drop":
@@ -1389,7 +2504,8 @@ class LiveRibbonDetector:
                 )
                 # assist ②: YOLO 저신뢰이거나 other일 때만, other를 뺀 3재질 최댓값이 높으면 재질 채택
                 if (
-                    assist
+                    kindpose is None
+                    and assist
                     and not bool(getattr(latent_res, "is_ood", False))
                     and (score < self.latent_assist_cfg["material_yolo_conf_max"] or mat == "other")
                 ):
@@ -1409,6 +2525,38 @@ class LiveRibbonDetector:
             if not np.all(np.isfinite(rob_init)):
                 continue
             cx0, cy0, w0, l0, u_maj0, _, _ = _rect_geometry(rob_init)
+            mismatch = self._pouch_shape_mismatch(
+                mat, kindpose, frame_bgr, poly_arr, w0, l0, oblique, outside,
+                tuple(it["pts_z0"] for i, it in enumerate(pre_items) if i != item_idx), pts_z0,
+            )
+            box_fit = mismatch[1] if mismatch is not None else None
+            pouch_deferred = mismatch is not None and mismatch[0] is None
+            if mismatch is not None:
+                target = mismatch[0]
+                box_note = (
+                    f"3D 상자 h={box_fit.height_cm:.1f}cm 후보={box_fit.height_range_cm} IoU={box_fit.iou:.3f}"
+                    if box_fit is not None else "세운 상자 미확인"
+                )
+                src_name = kindpose.name if kindpose else mat
+                if target is None:
+                    # 재질은 YOLO 값을 임시로 두고(yolo_clip 주 검출 목록에 남아야 CLIP 판정을 받는다) 종류·규격 이름만 비운다.
+                    latent_notes.append(
+                        f"#{tid} 납작 봉지 형상 불일치 → Task1 물체 아님, 종류·이름 비우고 CLIP 판정 위임: {src_name}({score:.2f}) "
+                        f"(투영 {w0:.1f}x{l0:.1f}cm, {box_note})"
+                    )
+                    kindpose = None
+                else:
+                    latent_notes.append(
+                        f"#{tid} 세운 직육면체라 납작 봉지 아님: {src_name}({score:.2f}) → "
+                        f"{target.name}/{target.material} (투영 {w0:.1f}x{l0:.1f}cm, {box_note})"
+                    )
+                    mat = target.material
+                    kindpose = target if kindpose is not None else None
+                init_z = _PLANE_Z_CM.get(mat, 2.0)
+                rob_init = self.pixel_to_robot_plane(poly_arr, z_cm=init_z)
+                if not np.all(np.isfinite(rob_init)):
+                    continue
+                cx0, cy0, w0, l0, u_maj0, _, _ = _rect_geometry(rob_init)
             posture, height_cm = estimate_height_and_posture(
                 mat, cx0, cy0, w0, l0, u_maj0, self.c_rob
             )
@@ -1436,6 +2584,13 @@ class LiveRibbonDetector:
             # 요플레 바닥 빨간 원 마커 검출: 등방성 컵이면 inverted 확정, 누운 컵이면 중간 높이(h*0.5)로 바닥 좌표 확정
             red_ratio_val = 0.0
             red_xy_cm: Optional[Tuple[float, float]] = None
+            latent_cup_inv = bool(
+                assist
+                and latent_res is not None
+                and getattr(latent_res, "posture", None) == "cup_upright_inv"
+                and float((getattr(latent_res, "probs_pos", {}) or {}).get("cup_upright_inv", 0.0)) >= 0.55
+            )
+            inv_red_thr = CUP_RED_INVERTED_MIN_RATIO
             if mat == "plastic":
                 local_poly = poly_arr - np.array([float(x1), float(y1)], dtype=float)
                 red_ratio_val, _, red_px_c = _detect_red_bottom_marker(crop_img, (x1, y1, x2, y2), local_poly)
@@ -1445,7 +2600,17 @@ class LiveRibbonDetector:
                     if on_sheet_hint == "plastic"
                     else CUP_RED_INVERTED_MIN_RATIO
                 )
-                if red_ratio_val >= inv_red_thr and aspect0 <= 1.32:
+                taper0_inv_ok = False
+                if red_ratio_val >= inv_red_thr and 1.32 < aspect0 <= 1.50:
+                    taper0_check = _analyze_footprint_taper(pts_z0)
+                    taper0_inv_ok = (
+                        red_ratio_val >= max(0.04, inv_red_thr)
+                        and (
+                            latent_cup_inv
+                            or (taper0_check is not None and taper0_check[4] < 0.55)
+                        )
+                    )
+                if red_ratio_val >= inv_red_thr and (aspect0 <= 1.32 or taper0_inv_ok):
                     posture, height_cm = "inverted", CUP_UPRIGHT_HEIGHT_CM
                 elif (
                     posture == "lying"
@@ -1474,7 +2639,32 @@ class LiveRibbonDetector:
                     if np.all(np.isfinite(rz)):
                         red_xy_cm = (round(float(rz[0]), 2), round(float(rz[1]), 2))
 
-            # assist ①: 누운 컵 자세 보정(cup_lying 확률 문턱 이상일 때만, 역방향 누움→세움은 하지 않음)
+            # assist ⓪: 세운 컵 되돌리기(2026-12-10 요플레 오판). latent cup_upright_inv 고확률 + 규칙 lying의 비대칭이 작고
+            # 적색 마커가 없으면 lying을 standing(정립 컵 높이)으로 되돌린다. 문턱: sheets_5cm.json cup_mask_trust.latent_upright_revert_*.
+            latent_upright_strong = bool(
+                assist
+                and latent_res is not None
+                and getattr(latent_res, "posture", None) == "cup_upright_inv"
+                and float((getattr(latent_res, "probs_pos", {}) or {}).get("cup_upright_inv", 0.0))
+                >= self.cup_mask_trust.get("latent_upright_revert_min_prob", 2.0)
+            )
+            if (
+                latent_upright_strong
+                and mat == "plastic"
+                and posture == "lying"
+                and red_ratio_val < inv_red_thr
+                and w0 >= CUP_UPRIGHT_MIN_WIDTH_CM
+                and l0 / max(w0, 0.1) <= self.cup_mask_trust.get("latent_upright_revert_max_aspect", 1.35)
+            ):
+                taper_rv = _analyze_footprint_taper(pts_z0)
+                asym_rv = taper_rv[4] if taper_rv is not None else 0.0
+                if asym_rv < self.cup_mask_trust.get("latent_upright_revert_max_asym_cm", 0.0):
+                    posture, height_cm = "standing", CUP_UPRIGHT_HEIGHT_CM
+                    latent_notes.append(
+                        f"latent 자세 되돌림 #{tid}: plastic lying→standing(cup_upright_inv 고확률, 비대칭 {asym_rv:.2f}cm)"
+                    )
+
+            # assist ①: 누운 컵 자세 보정(cup_lying 확률 문턱 이상일 때만)
             latent_cup_lying = bool(
                 assist
                 and latent_res is not None
@@ -1511,6 +2701,17 @@ class LiveRibbonDetector:
                     f"latent 자세 보정 #{tid}: plastic→lying(lying_cyl p={lying_cyl_prob:.2f}, h={height_cm}cm)"
                 )
 
+            # assist ③(apply_in_shadow=1이면 shadow도): 종이·비닐이 latent 근거로 납작 봉지면 규칙 높이(paper mound 최대 4.8cm)를 낮춘다.
+            # 재질 라벨은 바꾸지 않는다(라벨 변경은 VLM 재검증 몫, 2026-12-09 초코파이 봉지 paper 4.8cm 고정 대응).
+            flat_on = assist or bool(self.latent_flat_cfg.get("apply_in_shadow", 0.0))
+            flat_fused = (
+                fuse_latent_flat_height(mat, posture, height_cm, w0, latent_res, self.latent_flat_cfg) if flat_on else None
+            )
+            pre_flat = (posture, height_cm)
+            if flat_fused is not None:
+                posture, height_cm, flat_note = flat_fused
+                latent_notes.append(f"#{tid} {flat_note}")
+
             # depth_details 사전 융합(MoGe-2 + DINOv2 로그-오즈): plane_z 재투영 전에 자세·높이를 확정한다.
             ddet = dict((depth_details or {}).get(tid) or {})
             ddet_valid = bool(ddet.get("valid_depth", ddet.get("height_cm") is not None))
@@ -1537,15 +2738,82 @@ class LiveRibbonDetector:
                         height_cm = YAKULT_STANDING_HEIGHT_CM if w0 <= YAKULT_MAX_WIDTH_CM else CUP_UPRIGHT_HEIGHT_CM
                     elif d_h is not None:
                         height_cm = fuse_height_cm(height_cm, d_h, material=mat, posture=posture, mask_area_px=m_px)
+                elif mat == "paper" and d_h is not None and flat_fused is not None:
+                    # 납작 봉지 융합된 종이: 깊이가 납작 상한 이하면 융합 높이에서 더 내리기만 하고(하한 flat_height_min_cm),
+                    # 깊이가 납작 상한보다 높으면 융합을 취소하고 기존 종이 깊이 분기(높은 쪽)로 되돌린다.
+                    flat_hi = float(self.latent_flat_cfg.get("flat_height_max_cm", 2.6))
+                    flat_lo = float(self.latent_flat_cfg.get("flat_height_min_cm", 1.0))
+                    if float(d_h) <= flat_hi:
+                        height_cm = round(min(float(height_cm), max(flat_lo, float(d_h))), 2)
+                    else:
+                        posture, height_cm = pre_flat
+                        height_cm = round(min(16.0, max(float(d_h), 0.85 * float(height_cm), 0.8)), 2)
+                        latent_notes.append(f"#{tid} 납작 봉지 융합 취소: 깊이 높이 {float(d_h):.2f}cm > {flat_hi:.1f}cm")
                 elif mat == "paper" and d_h is not None:
                     height_cm = round(min(16.0, max(float(d_h), 0.85 * float(height_cm), 0.8)), 2)
                 elif mat == "other" and d_h is not None:
                     height_cm = round(min(16.0, max(0.8, float(d_h))), 2)
 
             # 같은 자리 물체 자세 깜빡임 방지: 새 자세는 연속 확인 뒤에만 바꾼다(첫 관측은 그대로)
+            # Task1 신규 물체(보라 종이팩·초코파이): 빠른 경로는 깊이가 없어 재질 규칙 높이가 틀리므로 규격으로 덮어쓴다.
+            known_box_standing = False
+            k_name = None
+            cuboid_res = None
+            carton_top = None
+            known = (
+                task1_known_object_override(frame_bgr, poly_arr, mat, w0, l0, self.task1_known_cfg)
+                if self.task1_known_cfg and mat in ("paper", "vinyl") and not pouch_deferred
+                else None
+            )
+            if known is not None:
+                k_name, posture, height_cm, k_frac = known
+                spec_k = self.task1_known_cfg.get(k_name) or {}
+                if "standing_max_aspect" in spec_k and "size_cm" in spec_k:
+                    hue_rng = spec_k.get("hue_range")
+                    cuboid_res = fit_cuboid_postures_3d(
+                        poly_arr,
+                        spec_k["size_cm"],
+                        self.pixel_to_robot_plane,
+                        self.robot_to_pixel_3d,
+                        frame_bgr=frame_bgr,
+                        hue_range=(int(hue_rng[0]), int(hue_rng[1])) if hue_rng else None,
+                        cam_pos_cm=self.c_rob,
+                        arm_clipped=arm_clipped,
+                    )
+                    if cuboid_res is not None:
+                        posture, height_cm = cuboid_res[0], cuboid_res[1]
+                        latent_notes.append(
+                            f"#{tid} Task1 3D직육면체({k_name}): {posture} {cuboid_res[4]:.1f}x{cuboid_res[5]:.1f}x{height_cm:.1f}cm yaw={cuboid_res[6]:.1f}° iou={cuboid_res[9]:.2f} {cuboid_res[10]}"
+                        )
+                    top_cfg = spec_k.get("standing_top_mask_fit")
+                    if (
+                        top_cfg is not None and k_name == "paper_pack" and oblique is not None
+                        and kindpose is not None and kindpose.kind == "carton" and kindpose.posture == "standing"
+                        and (cuboid_res is None or cuboid_res[0] != "standing")
+                        and x1 > 0 and y1 > 0 and x2 < w_img and y2 < h_img
+                    ):
+                        candidate = _fit_carton_top_at_known_height(
+                            poly_arr, spec_k["size_cm"], self.pixel_to_robot_plane, self.robot_to_pixel_3d,
+                            min_iou=top_cfg["min_iou"], max_side_rel_error=top_cfg["max_side_rel_error"],
+                        )
+                        if (
+                            candidate is not None and self._in_workspace(candidate.cx_cm, candidate.cy_cm)
+                            and (cuboid_res is None or candidate.iou >= cuboid_res[9] + top_cfg["min_lying_iou_gain"])
+                        ):
+                            carton_top = candidate
+                            posture, height_cm = "standing", carton_top.height_cm
+                            latent_notes.append(
+                                f"#{tid} Task1 세운 팩 윗면만 관측: h={height_cm:.1f}cm, "
+                                f"바닥 중심 ({carton_top.cx_cm:.2f}, {carton_top.cy_cm:.2f})cm, IoU={carton_top.iou:.3f}"
+                            )
+                latent_notes.append(f"#{tid} Task1 규격 {k_name}: {posture} {height_cm:.1f}cm (색 {k_frac:.2f}, 투영 {w0:.1f}x{l0:.1f}cm)")
+                known_tids[tid] = (k_name, float(k_frac))
             posture, height_cm, hist_note = self._stable_posture(mat, cx0, cy0, posture, height_cm, hist_used)
             if hist_note is not None:
                 latent_notes.append(f"#{tid} {hist_note}")
+            if carton_top is not None:
+                posture, height_cm = "standing", carton_top.height_cm
+            known_box_standing = known is not None and posture == "standing"
 
             # 2차: 추정 높이 평면에 시차 일치 재투영 (뒤집힌 컵 상단 4.8cm, 정립 컵 플랜지 0.85*h, 그 외 0.5*h)
             if mat == "plastic" and posture == "inverted":
@@ -1558,19 +2826,256 @@ class LiveRibbonDetector:
             if not np.all(np.isfinite(rob_pts)):
                 continue
             cx, cy, width_cm, length_cm, u_maj, u_min, grasp_yaw = _rect_geometry(rob_pts)
-            if ddet_valid and (mat == "paper" or (mat == "other" and float(height_cm) >= 3.5)):
+            cuboid_fit_applied = False
+            pose_track = None
+            cuboid_height_cm = height_cm
+            if carton_top is not None:
+                cx, cy = carton_top.cx_cm, carton_top.cy_cm
+                width_cm, length_cm, grasp_yaw = carton_top.width_cm, carton_top.length_cm, carton_top.yaw_deg
+                u_min, u_maj, fit_iou = carton_top.u_min, carton_top.u_maj, carton_top.iou
+                cuboid_fit_applied = True
+            elif cuboid_res is not None and cuboid_res[0] == posture:
+                _, cuboid_height_cm, cx, cy, width_cm, length_cm, grasp_yaw, u_min, u_maj, fit_iou, _ = cuboid_res
+                cuboid_fit_applied = True
+            elif known_box_standing and k_name and k_name in self.task1_known_cfg:
+                spec_dims = self.task1_known_cfg[k_name].get("size_cm")
+                fit_standing = (
+                    fit_standing_cuboid_3d(poly_arr, spec_dims, (cx, cy), self.robot_to_pixel_3d, arm_clipped=arm_clipped)
+                    if spec_dims
+                    else None
+                )
+                if fit_standing is not None:
+                    cx, cy, width_cm, length_cm, grasp_yaw, u_min, u_maj, fit_iou = fit_standing
+                    cuboid_height_cm = max(float(v) for v in spec_dims[:3])
+                    cuboid_fit_applied = True
+                else:
+                    cx, cy, width_cm, length_cm = correct_box_sidewall_geometry(
+                        cx, cy, width_cm, length_cm, u_min, u_maj, height_cm, self.c_rob
+                    )
+                    (cx, cy), center_shift = _choose_grasp_center(mat, rob_pts, (cx, cy))
+            elif ddet_valid and (mat == "paper" or (mat == "other" and float(height_cm) >= 3.5)):
                 cx, cy, width_cm, length_cm = correct_box_sidewall_geometry(
                     cx, cy, width_cm, length_cm, u_min, u_maj, height_cm, self.c_rob
                 )
-            # 비닐·종이 오목/꼬리 마스크: 사각형 중심이 마스크 밖·얇은 곳이면 최대 내접원 중심으로 옮긴다(폭·길이·yaw는 사각형 값 유지).
-            # 작업 영역 검사와 집게 축(p_a/p_b)은 실제로 팔이 가는 옮긴 중심 기준이다.
-            (cx, cy), center_shift = _choose_grasp_center(mat, rob_pts, (cx, cy))
+                (cx, cy), center_shift = _choose_grasp_center(mat, rob_pts, (cx, cy))
+            else:
+                # 비닐·종이 오목/꼬리 마스크: 사각형 중심이 마스크 밖·얇은 곳이면 최대 내접원 중심으로 옮긴다(폭·길이·yaw는 사각형 값 유지).
+                # 작업 영역 검사와 집게 축(p_a/p_b)은 실제로 팔이 가는 옮긴 중심 기준이다.
+                (cx, cy), center_shift = _choose_grasp_center(mat, rob_pts, (cx, cy))
 
+            if cuboid_fit_applied:
+                if yaw_margin > 0.0 and carton_top is None:
+                    xy = cv2.minAreaRect(pts_z0.astype(np.float32))[0]
+                    pose_track = self._match_pose_track(previous_poses, _PoseTrack(
+                        ("cuboid", mat, k_name or "", posture, width_cm, length_cm, cuboid_height_cm), xy, poly_arr,
+                    ))
+                    prior = pose_track.yaw_deg
+                    # 각 축의 180° 반전만 동치다. 90°는 짧은 면과 긴 면을 교환한다.
+                    if prior is not None and (grasp_yaw - prior) % 180.0 != 0.0:
+                        prep = _prepare_cuboid_obs_grid(poly_arr, arm_clipped=arm_clipped)
+                        if prep is not None:
+                            _, obs_bool, obs_area, x0, y0, sx, sy = prep
+                            hold_iou, hx, hy, _ = _fit_box_3d_pose(
+                                obs_bool, obs_area, x0, y0, sx, sy, width_cm, length_cm, cuboid_height_cm,
+                                (cx, cy), self.robot_to_pixel_3d, fixed_yaw_deg=prior,
+                            )
+                            hold_xy = (round(hx, 2), round(hy, 2))
+                            if (hold_iou >= 0.65 and fit_iou - hold_iou < yaw_margin
+                                    and self._in_workspace(*hold_xy)):
+                                latent_notes.append(
+                                    f"#{tid} 3D yaw 이력 {grasp_yaw:.0f}°→{prior:.0f}° "
+                                    f"IoU {fit_iou:.4f}→{hold_iou:.4f}"
+                                )
+                                (cx, cy), grasp_yaw = hold_xy, prior
+                                c, s = math.cos(math.radians(prior)), math.sin(math.radians(prior))
+                                u_min, u_maj = (round(c, 6), round(s, 6)), (round(-s, 6), round(c, 6))
+                    pose_track = replace(pose_track, yaw_deg=grasp_yaw)
+                hw_f, hl_f = 0.5 * width_cm, 0.5 * length_cm
+                rob_pts = np.array(
+                    [
+                        [cx - hw_f * u_min[0] - hl_f * u_maj[0], cy - hw_f * u_min[1] - hl_f * u_maj[1]],
+                        [cx + hw_f * u_min[0] - hl_f * u_maj[0], cy + hw_f * u_min[1] - hl_f * u_maj[1]],
+                        [cx + hw_f * u_min[0] + hl_f * u_maj[0], cy + hw_f * u_min[1] + hl_f * u_maj[1]],
+                        [cx - hw_f * u_min[0] + hl_f * u_maj[0], cy - hw_f * u_min[1] + hl_f * u_maj[1]],
+                    ],
+                    dtype=float,
+                )
+                center_shift = None
+
+            shape_fit = None
+            if oblique is not None and not cuboid_fit_applied:
+                fitting = FitContext(mat, posture, height_cm,
+                                     yolo_posture=kindpose.posture if kindpose is not None and kindpose.kind == "cup" else "",
+                                     yolo_kind=kindpose.kind if kindpose is not None else "")
+                visibility = ShapeVisibility(
+                    tuple(it["pts_z0"] for i, it in enumerate(pre_items) if i != item_idx), outside,
+                )
+                # 납작 봉지 형상 불일치로 세운 상자를 확인한 물체는 그 자유 직육면체 맞춤을 그대로 쓴다(재질별 원형이 종이공으로 되돌리지 않게).
+                shape_fit = (
+                    box_fit if box_fit is not None else fit_mask_geometry(oblique, pts_z0, (fitting, visibility))
+                )
+                known_cup = getattr(self, "_known_lying_cup_cfg", None)
+                if (
+                    known_cup is not None and mat == "plastic" and not self.pouch_guard_defer_to_judge
+                    and kindpose is not None and kindpose.kind == "cup" and kindpose.posture == "lying"
+                ):
+                    # Task1 요플레(YOLO 누운 컵)는 규격 원뿔대+뚜껑 판으로 위치·축만 다시 맞춘다. Test2(CLIP 위임)는 처음 보는 컵이라 제외.
+                    known_fit = oblique.fit_known_lying_cup(
+                        pts_z0, known_cup["length_cm"], known_cup["r_bottom_cm"], known_cup["r_rim_cm"],
+                        flange_wh_cm=known_cup["flange_wh_cm"],
+                        ignore_z0=visibility.other_silhouettes, outside_fn=visibility.outside,
+                        direction_tie_iou=known_cup.get("direction_tie_iou"),
+                    )
+                    if known_fit is not None and known_fit.iou >= known_cup["min_iou"]:
+                        latent_notes.append(
+                            f"#{tid} 요플레 규격 재맞춤 축 {known_fit.params[2]:.1f}° IoU={known_fit.iou:.3f} "
+                            f"(반대 {known_fit.scores.get('known_lying_cup_reverse', 0.0):.3f}, 일반 "
+                            f"{(shape_fit.iou if shape_fit is not None else 0.0):.3f}) 방향모호={known_fit.direction_ambiguous}"
+                        )
+                        shape_fit = known_fit
+                    else:
+                        latent_notes.append(f"#{tid} 요플레 규격 재맞춤 보류: IoU {getattr(known_fit, 'iou', None)}")
+                if shape_fit is not None and shape_fit.occluded_frac >= oblique.cfg.max_hidden_frac:
+                    shape_fit = None
+                if shape_fit is not None and shape_fit.family == "mound" and center_shift is not None:
+                    # 볼록 둔덕이 오목부를 채운 뒤 몸통 내접원을 지우면 꼬리/빈 곳을 집게 된다.
+                    # 실제 마스크에서 기존 검사를 통과한 파지점과 윤곽을 함께 유지한다.
+                    shape_fit = None
+                    latent_notes.append(f"#{tid} 사선3D 둔덕 보류: 관측 마스크의 몸통 파지점 유지")
+                if shape_fit is not None:
+                    if shape_fit.family == "cyl_up" and height_window > 1:
+                        xy = cv2.minAreaRect(pts_z0.astype(np.float32))[0]
+                        pose_track = self._match_pose_track(previous_poses, _PoseTrack(
+                            ("oblique", mat, k_name or "", shape_fit.family, shape_fit.profile, shape_fit.posture),
+                            xy, poly_arr,
+                        ))
+                        raw_fit = shape_fit
+                        recent = (*pose_track.shapes, raw_fit)[-height_window:]
+                        pose_track = replace(pose_track, shapes=recent)
+                        shape_fit = stabilize_upright_dimensions(raw_fit, recent, oblique.cfg)
+                        if shape_fit is not raw_fit:
+                            latent_notes.append(f"#{tid} 사선3D 높이 이력 {raw_fit.height_cm:.2f}→{shape_fit.height_cm:.2f}cm")
+                    cx, cy = shape_fit.cx_cm, shape_fit.cy_cm
+                    ball_bias = getattr(self, "_paper_ball_bias", {}) or {}
+                    if (mat == "paper" and ball_bias.get("enabled", False)
+                            and getattr(shape_fit, "profile", "") == "paper_ball" and math.hypot(cx, cy) > 1e-6):
+                        # 색종이 실측 일정 치우침(종이공 중심이 로봇에서 먼 쪽으로 0.5~0.9cm)을 뺀다. 설정 height_rules.paper_ball_center_bias.
+                        rr = math.hypot(cx, cy)
+                        ur = (cx / rr, cy / rr)
+                        b_rad = float(ball_bias.get("bias_radial_cm", 0.0))
+                        b_tan = float(ball_bias.get("bias_tangent_cm", 0.0))
+                        nx = cx - (b_rad * ur[0] - b_tan * ur[1])
+                        ny = cy - (b_rad * ur[1] + b_tan * ur[0])
+                        latent_notes.append(f"#{tid} 종이공 중심 보정 ({cx:.2f},{cy:.2f})→({nx:.2f},{ny:.2f})")
+                        cx, cy = round(nx, 2), round(ny, 2)
+                    width_cm, length_cm, grasp_yaw, u_min = (
+                        shape_fit.width_cm, shape_fit.length_cm, shape_fit.yaw_deg, shape_fit.u_min,
+                    )
+                    posture, height_cm = detected_height_posture(
+                        shape_fit,
+                        FitContext("other", posture, height_cm) if shape_fit is box_fit else fitting,
+                        oblique.cfg,
+                    )
+                    rob_pts = np.asarray(shape_fit.footprint_cm, dtype=float)
+                    center_shift = None
+                    plane_z = round(height_cm * 0.5, 2)
+                    latent_notes.append(
+                        f"#{tid} 사선3D {shape_fit.profile or shape_fit.family} IoU={shape_fit.iou:.3f} "
+                        f"높이후보={shape_fit.height_range_cm}cm 가림={shape_fit.occluded_frac:.1%} "
+                        f"모호={shape_fit.ambiguous} {shape_fit.elapsed_ms:.2f}ms"
+                    )
+                else:
+                    latent_notes.append(f"#{tid} 사선3D 근거 부족: 기존 높이·자세·기하 사용")
             if not self._in_workspace(cx, cy):
                 continue
+            if pose_track is not None:
+                self._pose_hist[tid] = pose_track
 
-            p_a = [cx - 0.5 * width_cm * u_min[0], cy - 0.5 * width_cm * u_min[1], plane_z]
-            p_b = [cx + 0.5 * width_cm * u_min[0], cy + 0.5 * width_cm * u_min[1], plane_z]
+            observed_posture = posture
+            cup_decision = None
+            if kindpose is not None:
+                corrected = None
+                policy = self._kindpose_geometry
+                if cup_policy is not None and kindpose.kind == "cup" and item.get("cup_vertical_conflict"):
+                    cup_decision = cup_policy.decide(
+                        shape_fit, crop_img, mask_in_crop, (x1, y1), self.robot_to_pixel_3d,
+                        arm_occluded=arm_clipped is not None and arm_clipped.occluded,
+                    )
+                    # 모호하면 보류(집기 포기)하지 않고 기존처럼 YOLO 자세로 집는다(사용자 원칙: 못 집는 물체 없음).
+                    # 확정한 경우에만 YOLO를 덮어쓴다. 두 가설은 cup_obs.posture_hypotheses로 남겨 재시도 전환에 쓴다.
+                    corrected = cup_decision.posture if cup_decision.posture != "unknown" else None
+                    latent_notes.append(f"#{tid} 컵 세움·뒤집힘 마스크 충돌 → {corrected or 'YOLO ' + kindpose.posture}: "
+                                        f"{cup_decision.reason}")
+                elif policy is not None and kindpose.kind == "carton" and carton_top is None and cuboid_fit_applied and cuboid_res is not None:
+                    scores = cuboid_res[10]
+                    opposite = (max(scores.get("lying_wide", 0.0), scores.get("lying_narrow", 0.0))
+                                if observed_posture == "standing" else scores.get("standing", 0.0))
+                    if (observed_posture != kindpose.posture and x1 > 0 and y1 > 0 and x2 < w_img and y2 < h_img
+                            and policy.agrees(
+                                geometry_posture=observed_posture, iou=fit_iou, hidden=0.0,
+                                pose_margin=fit_iou - opposite, min_margin=policy.min_cuboid_iou_margin,
+                                height_range=(cuboid_height_cm, cuboid_height_cm), length=length_cm, carton=True,
+                            )):
+                        corrected = observed_posture
+                elif policy is not None and shape_fit is not None:
+                    corrected = policy.from_oblique_fit(kindpose, shape_fit)
+                posture = corrected or kindpose.posture
+                latent_notes.append(f"#{tid} YOLO 종류·자세 {kindpose.name} → {mat}/{kindpose.kind}/{posture}")
+                if observed_posture != kindpose.posture or corrected is not None:
+                    note = (
+                        f"#{tid} 종류·자세 이견 {kindpose.name}: YOLO={kindpose.posture}, 기하={observed_posture}, "
+                        f"높이={height_cm:.2f}cm, 발자국={width_cm:.2f}×{length_cm:.2f}cm → {posture} "
+                        f"({'컵 충돌 판정' if cup_decision is not None else '기하 채택' if corrected is not None else 'YOLO 유지'})"
+                    )
+                    latent_notes.append(note)
+                    LOG.info("%s", note)
+
+            if kindpose is not None and kindpose.kind == "bottle":
+                raw_bottle = _BottleGeometry(width_cm, length_cm, height_cm, rob_pts)
+                yakult = self.task1_known_cfg.get("yakult")
+                hue_frac = _mask_hue_fraction(frame_bgr, poly_arr, *yakult["hue_range"]) if yakult else 0.0
+                if yakult and self._yakult_size_cm is not None and hue_frac >= float(yakult["min_hue_frac"]):
+                    k_name = "yakult"
+                    refit_cfg = dict(yakult.get("known_upright_refit") or {})
+                    if posture == "standing" and oblique is not None and refit_cfg.get("enabled", False):
+                        # 종류를 확인한 세운 야쿠르트는 규격 원기둥(지름·높이 고정)으로 바닥 중심만 다시 맞춘다.
+                        refit = oblique.fit_known_upright(
+                            pts_z0, 0.25 * (self._yakult_size_cm[0] + self._yakult_size_cm[1]), self._yakult_size_cm[2],
+                            ignore_z0=tuple(it["pts_z0"] for i, it in enumerate(pre_items) if i != item_idx),
+                            outside_fn=outside,
+                        )
+                        if refit is not None and refit[2] >= float(refit_cfg.get("min_iou", 0.8)):
+                            rx, ry = refit[0], refit[1]
+                            rr = math.hypot(rx, ry)
+                            if rr > 1e-6:
+                                # 색종이 실측 일정 치우침(방사: 로봇에서 멀어지는 쪽 +, 접선: 반시계 +)을 뺀다.
+                                ur = (rx / rr, ry / rr)
+                                b_rad = float(refit_cfg.get("bias_radial_cm", 0.0))
+                                b_tan = float(refit_cfg.get("bias_tangent_cm", 0.0))
+                                rx -= b_rad * ur[0] - b_tan * ur[1]
+                                ry -= b_rad * ur[1] + b_tan * ur[0]
+                            latent_notes.append(
+                                f"#{tid} 야쿠르트 규격 원기둥 재맞춤 ({cx:.2f},{cy:.2f})→({rx:.2f},{ry:.2f}) IoU={refit[2]:.3f}"
+                            )
+                            cx, cy = round(rx, 2), round(ry, 2)
+                        else:
+                            latent_notes.append(f"#{tid} 야쿠르트 규격 원기둥 재맞춤 보류: {refit}")
+                    bottle = raw_bottle.use_yakult_spec(posture, (cx, cy), grasp_yaw, self._yakult_size_cm)
+                    latent_notes.append(f"#{tid} Task1 규격 야쿠르트 {posture}: {hue_frac:.1%} 라벨 색, 병 축 {self._yakult_size_cm[2]:.2f}cm")
+                elif self._unknown_bottle_max_axis_cm is not None:
+                    bottle = raw_bottle.cap_axis(posture, (cx, cy), grasp_yaw, self._unknown_bottle_max_axis_cm)
+                    if bottle is not raw_bottle:
+                        observed_axis = length_cm if posture == "lying" else height_cm
+                        latent_notes.append(f"#{tid} 미확인 병 축 상한 {posture}: {observed_axis:.2f}→{self._unknown_bottle_max_axis_cm:.2f}cm")
+                else:
+                    bottle = raw_bottle
+                if bottle is not raw_bottle:
+                    width_cm, length_cm, height_cm, rob_pts = bottle.width_cm, bottle.length_cm, bottle.height_cm, bottle.footprint
+                    plane_z = round(height_cm * 0.5, 2)
+
+            axis_z = round(max(plane_z, height_cm - 0.9), 2) if (cuboid_fit_applied and observed_posture == "standing") else plane_z
+            p_a = [cx - 0.5 * width_cm * u_min[0], cy - 0.5 * width_cm * u_min[1], axis_z]
+            p_b = [cx + 0.5 * width_cm * u_min[0], cy + 0.5 * width_cm * u_min[1], axis_z]
             axis_px = self.robot_to_pixel_3d(np.array([p_a, p_b], dtype=float))
 
             obj_det = DetectedObject(
@@ -1585,31 +3090,87 @@ class LiveRibbonDetector:
                 source="yolo_v10",
                 posture=posture,
                 grasp_yaw_deg=grasp_yaw,
+                known_object=k_name or "",
+                kind=kindpose.kind if kindpose else "",
             )
             fp_cm = [[round(float(x), 2), round(float(y), 2)] for x, y in rob_pts]
             objects.append(obj_det)
+            if arm_clipped is not None and arm_clipped.occluded:
+                arm_occluded_ids.add(tid)
             boxes_px[tid] = (x1, y1, x2, y2)
             crops_bgr[tid] = crop_img
             masks_px[tid] = poly_px
             footprints_cm[tid] = fp_cm
+            if shape_fit is not None:
+                oblique_fits[tid] = shape_fit
             grasp_axes_px[tid] = [[round(float(x), 1), round(float(y), 1)] for x, y in axis_px]
             overlap_mat, overlap_cm2 = self._sheet_overlap(pts_z0)
             sheet_overlap_cm2[tid] = overlap_cm2
+            latent_posture_hint = (
+                "cup_lying"
+                if latent_cup_lying
+                else ("cup_upright_inv" if latent_cup_inv else None)
+            )
             cup_kwargs: Dict[str, Any] = dict(
                 crop_bgr=crop_img,
                 red_marker_xy_cm=red_xy_cm,
                 red_ratio=red_ratio_val,
-                latent_posture="cup_lying" if latent_cup_lying else None,
+                latent_posture=latent_posture_hint,
+                min_red_ratio=inv_red_thr,
+                latent_upright_revert_max_asym_cm=(
+                    self.cup_mask_trust.get("latent_upright_revert_max_asym_cm") if latent_upright_strong else None
+                ),
             )
-            cup_obs = analyze_cup_observation(obj_det, fp_cm, **cup_kwargs)
+            cup_obs = (
+                CupObservation(False, posture, reason="YOLO 종류가 컵이 아님")
+                if kindpose is not None and kindpose.kind != "cup"
+                else analyze_cup_observation(obj_det, fp_cm, oblique_fit=shape_fit, **cup_kwargs)
+            )
+            if oblique is not None and shape_fit is None and cup_obs.is_cup_like:
+                cup_obs = replace(
+                    cup_obs, posture="unknown" if cup_obs.posture == "inverted" else cup_obs.posture,
+                    shape_untrusted=True, mouth_facing_approach=False, mouth_confidence=0.0,
+                )
+            # 2026-12-11 실기: 비닐 색종이에 10.7cm² 걸친 누운 요플레가 z=0 테이퍼 때문에 정밀 전략이 모두 꺼져 밀기만 반복했다.
+            # 사선 3D 원형 맞춤이 믿을 만한 누운 컵(shape_untrusted=False)이면 z=0 테이퍼로 덮어쓰지 않는다(test_lift가 최종 확인).
+            keep_3d_lying = (
+                shape_fit is not None and cup_obs.is_cup_like and cup_obs.posture == "lying"
+                and not cup_obs.shape_untrusted
+            )
+            if keep_3d_lying and overlap_mat is not None:
+                latent_notes.append(f"#{tid} 사선3D 누운 컵 형상 신뢰 유지: {overlap_mat} 색종이 {overlap_cm2:.1f}cm² 겹침")
+            if (
+                oblique is not None and mat == "plastic" and overlap_mat is not None
+                and not keep_3d_lying
+                and (kindpose is None or kindpose.kind == "cup")
+                and overlap_cm2 >= self.cup_mask_trust["sheet_overlap_min_cm2"]
+            ):
+                taper = _analyze_footprint_taper(pts_z0)
+                if taper is not None:
+                    _, _, mouth_w, bot_w, asym, _ = taper
+                    if mouth_w >= CUP_UPRIGHT_MIN_WIDTH_CM and (
+                        bot_w < self.cup_mask_trust["min_bottom_width_cm"]
+                        or asym > self.cup_mask_trust["max_taper_asym_cm"]
+                    ):
+                        # z=0 테이퍼는 자세·림 추정에 쓰지 않고, 위험한 겹침을 배제하는 데에만 쓴다.
+                        cup_obs = CupObservation(
+                            is_cup_like=True, posture="lying" if posture == "lying" else "unknown",
+                            mouth_width_cm=mouth_w, bottom_width_cm=bot_w, taper_asym_cm=asym,
+                            shape_untrusted=True, occluded=True,
+                            reason=f"{overlap_mat} 색종이 {overlap_cm2:.1f}cm² 겹침과 비물리 테이퍼",
+                        )
+                        latent_notes.append(f"#{tid} 사선3D 컵 정밀 파지 차단: {cup_obs.reason}")
             raw_cup_posture = cup_obs.posture
             # 색종이에 걸친 컵: 노출 색종이 조각이 마스크에 붙으면 테이퍼(입구·바닥)가 뒤집힌다(fable 1.4절).
             # 엄격한 색종이 색 화소를 뺀 마스크로 다시 분석하고, 그래도 형상이 물리적으로 맞지 않으면 불신 표시한다.
+            # 단, 적색 바닥 마커가 max(0.04, inv_red_thr) 이상이고 이미 inverted로 확정된 컵은 색종이 테두리 정리로 뒤집지 않는다.
             if (
-                mat == "plastic"
+                oblique is None
+                and mat == "plastic"
                 and overlap_mat is not None
                 and overlap_cm2 >= self.cup_mask_trust["sheet_overlap_min_cm2"]
                 and cup_obs.is_cup_like
+                and not (raw_cup_posture == "inverted" and red_ratio_val >= max(0.04, inv_red_thr))
             ):
                 clean_px = self._clean_cup_mask_px(hsv_crop, mask_in_crop, overlap_mat, (x1, y1))
                 clean_note = "정리 실패(원래 마스크 사용)"
@@ -1638,11 +3199,15 @@ class LiveRibbonDetector:
                         )
                         cup_obs = analyze_cup_observation(obj_clean, fp_clean, **cup_kwargs)
                         clean_note = f"엄격 색 제거 마스크 {len(fp_clean)}점"
+                # 색종이 겹침으로 정리한 마스크는 색종이 쪽이 잘려 작은 테이퍼 비대칭이 생긴다(2026-12-10 요플레 0.56cm):
+                # 정리 후 lying은 비대칭이 sheet_overlap_lying_min_asym_cm 이상일 때만 자세 근거로 인정한다.
                 bad_shape = (cup_obs.posture != raw_cup_posture) or (
                     cup_obs.posture == "lying"
                     and (
                         float(cup_obs.bottom_width_cm) < self.cup_mask_trust["min_bottom_width_cm"]
                         or float(cup_obs.taper_asym_cm) > self.cup_mask_trust["max_taper_asym_cm"]
+                        or float(cup_obs.taper_asym_cm)
+                        < self.cup_mask_trust.get("sheet_overlap_lying_min_asym_cm", 0.0)
                     )
                 )
                 if bad_shape:
@@ -1654,8 +3219,14 @@ class LiveRibbonDetector:
                             f"바닥 폭 {cup_obs.bottom_width_cm:.2f}cm 비대칭 {cup_obs.taper_asym_cm:.2f}cm"
                         ),
                     )
-                elif obj_clean is not None and fp_clean is not None and simp_clean_px is not None:
-                    # 정리한 형상이 타당하면 물체 중심·폭·yaw·마스크·발자국·파지축을 모두 새 마스크와 일치시킨다.
+                elif (
+                    obj_clean is not None
+                    and fp_clean is not None
+                    and simp_clean_px is not None
+                    and self.cup_mask_trust.get("clean_mask_moves_center", 0.0) >= 0.5
+                ):
+                    # (설정 clean_mask_moves_center=1일 때만) 정리한 형상으로 물체 중심·폭·yaw·마스크·발자국·파지축을 옮긴다.
+                    # 기본 0: raw(검출)·clean(자세 분석)·occupancy(충돌 외피) 3분리 — 잘린 정리 마스크로 중심을 옮기지 않는다.
                     objects[-1] = obj_clean
                     footprints_cm[tid] = fp_clean
                     masks_px[tid] = simp_clean_px
@@ -1666,15 +3237,52 @@ class LiveRibbonDetector:
                     f"#{tid} 색종이 겹침 컵 {overlap_mat} {overlap_cm2:.1f}cm²: {clean_note} → {cup_obs.posture} "
                     f"바닥 {cup_obs.bottom_xy_cm} 입구 {cup_obs.mouth_xy_cm} 불신={cup_obs.shape_untrusted}"
                 )
+            if kindpose is not None and kindpose.kind == "cup":
+                expected_cup_posture = "upright" if posture == "standing" else posture
+                if cup_obs.posture != expected_cup_posture and expected_cup_posture == "upright":
+                    # 2026-12-12 Task1 실기(real_t1c): 서 있는 요플레를 기하가 lying으로 맞춰 '형상 불신' → 파지 후보 없음.
+                    # 컵은 지름·높이가 비슷해 기하로 자세를 못 가른다(vision.json kindpose_geometry.yolo_final_kinds).
+                    # 세운 컵 입구 집기는 발자국 직선 변만 쓰므로 YOLO 세움을 믿는다.
+                    cup_obs = CupObservation(
+                        is_cup_like=True, posture="upright",
+                        reason=f"YOLO 세움 채택(컵 기하 {cup_obs.posture}는 자세 구분 불가)",
+                    )
+                elif cup_obs.posture != expected_cup_posture and expected_cup_posture == "inverted":
+                    # 2026-12-12 20:12 대시보드(사용자 지적, 카메라 쪽 가까운 뒤집힌 요플레 판정 흔들림): YOLO 뒤집힘 99%인데
+                    # 발자국 컵 기하가 unknown → '형상 불신' → 뒤집힌 몸통 파지 후보 없음 → 계획 불가. 뒤집힌 몸통 감싸기는
+                    # 림·끝점 없이 물체 중심과 윗몸통 폭만 쓰므로 세운 컵과 같이 YOLO 뒤집힘을 믿는다.
+                    cup_obs = CupObservation(
+                        is_cup_like=True, posture="inverted",
+                        reason=f"YOLO 뒤집힘 채택(컵 기하 {cup_obs.posture}는 자세 구분 불가)",
+                    )
+                elif cup_obs.posture != expected_cup_posture:
+                    cup_obs = CupObservation(
+                        is_cup_like=True, posture="unknown", shape_untrusted=True,
+                        reason=f"종류·자세 {posture}와 컵 기하 {cup_obs.posture} 불일치: 림/끝점 미확인",
+                    )
+                if cup_decision is not None:
+                    cup_obs = replace(cup_obs, posture_hypotheses=VERTICAL_HYPOTHESES)
             cup_observations[tid] = cup_obs
             if center_shift is not None:
                 grasp_center_shifts[tid] = center_shift
                 LOG.info("파지 중심 최대 내접원 보정 #%d %s: %s", tid, mat, center_shift)
+            raw_material_evidence[tid] = (kindpose.material if kindpose else raw_cls, score)
             if latent_res is not None:
                 latent_results[tid] = latent_res
             tid += 1
 
         overlaps = _compute_footprint_overlaps(footprints_cm)
+        # 같은 초코파이 봉지가 두 조각(빨강 몸통·투명 창)으로 따로 검출되면, 색으로 확인한 쪽만 남긴다.
+        drop = _known_object_duplicates(objects, footprints_cm, overlaps, known_tids, self.task1_known_cfg)
+        if drop:
+            for d_tid, d_note in drop.items():
+                latent_notes.append(d_note)
+                for store in (boxes_px, crops_bgr, masks_px, footprints_cm, grasp_axes_px, cup_observations,
+                              grasp_center_shifts, latent_results, raw_material_evidence, sheet_overlap_cm2, oblique_fits,
+                              self._pose_hist):
+                    store.pop(d_tid, None)
+            objects = [o for o in objects if o.track_id not in drop]
+            overlaps = _compute_footprint_overlaps(footprints_cm)
         return DetectionBatch(
             objects,
             boxes_px,
@@ -1686,9 +3294,13 @@ class LiveRibbonDetector:
             cup_observations,
             grasp_center_shifts=grasp_center_shifts,
             latent_results=latent_results,
+            raw_material_evidence=raw_material_evidence,
             latent_notes=latent_notes,
             sheet_overlap_cm2=sheet_overlap_cm2,
             sheet_filter_notes=sheet_filter_notes,
+            oblique_fits=oblique_fits,
+            arm_mask_reason=arm_mask_reason,
+            arm_occluded_ids=frozenset(arm_occluded_ids),
         )
 
     def save_debug_overlay(
@@ -1727,7 +3339,7 @@ class LiveRibbonDetector:
         for obj in batch.objects:
             col = sheet_cols.get(obj.material, (200, 200, 200))
             poly = batch.masks_px.get(obj.track_id)
-            if poly and len(poly) >= 3:
+            if poly is not None and len(poly) >= 3:
                 cv2.fillPoly(overlay, [np.asarray(poly, dtype=np.int32)], col)
         cv2.addWeighted(overlay, 0.25, vis, 0.75, 0.0, vis)
 
@@ -1735,7 +3347,7 @@ class LiveRibbonDetector:
             x1, y1, x2, y2 = batch.boxes_px[obj.track_id]
             col = sheet_cols.get(obj.material, (200, 200, 200))
             poly = batch.masks_px.get(obj.track_id)
-            if poly and len(poly) >= 3:
+            if poly is not None and len(poly) >= 3:
                 cv2.polylines(vis, [np.asarray(poly, dtype=np.int32)], True, col, 2, cv2.LINE_AA)
             else:
                 cv2.rectangle(vis, (x1, y1), (x2, y2), col, 2)

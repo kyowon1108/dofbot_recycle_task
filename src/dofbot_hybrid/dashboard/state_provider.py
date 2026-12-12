@@ -22,7 +22,8 @@ from urllib.request import ProxyHandler, build_opener
 
 _NO_PROXY_OPENER = build_opener(ProxyHandler({}))
 
-from ..config import PACKAGE_ROOT, get_arm_profile, load_sheets_5cm, load_task_spec
+from ..config import PACKAGE_ROOT, default_yolo_weights, get_arm_profile, load_sheets_5cm, load_task_spec
+from ..hw_client import TORQUE_ON_STOP_REASON
 from ..kinematics import arm_points, servo_to_real, shoulder_load, tip_state
 
 _KNOWN_DOFBOT_SESSIONS = frozenset(
@@ -30,6 +31,13 @@ _KNOWN_DOFBOT_SESSIONS = frozenset(
 )
 _STATIC_TTL_S: float = 15.0  # 정적/준정적 상태 항목(Tailscale IP·모듈·실험·자산) 디스크/프로세스 캐시 TTL(s)
 _TTL_CACHE: Dict[str, tuple[float, Any]] = {}
+# 상태 프로토콜 기준을 로컬 요청에도 적용한다. Pi는 200ms가 지난 실측을 비운다(pi/LKW_robot_server.py의 state).
+_JOINT_FRAME_WINDOW_S = 0.2
+
+
+def joint_sample_matches_frame(requested_at: float, frame_received_at: float) -> bool:
+    """맥의 단조 시계만 사용해 상태 요청과 프레임 수신 사이의 지연을 제한한다."""
+    return 0.0 <= frame_received_at - requested_at <= _JOINT_FRAME_WINDOW_S
 
 
 def _cached(key: str, loader: Any) -> Any:
@@ -90,6 +98,30 @@ def fetch_cameras_meta(cam_base_url: str, timeout_s: float = 1.5) -> Dict[str, A
         return {"online": False, "url": url, "cameras": {}, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def joint_limit_check(actual: Any, limits: Any) -> Optional[List[Dict[str, Any]]]:
+    """관절별 명령 한계 안/밖(2026-12-10 검토 지적 10). limits 는 Pi /state limits_deg(서버 LIMITS, 힘 넣기 검사와 같은 값).
+    status: in | below(서보각을 need_deg 이상 키워야 함) | above(need_deg 이상 줄여야 함) | unread. 형식이 다르면 None."""
+    if not isinstance(actual, list) or not isinstance(limits, list) or len(actual) < 6 or len(limits) < 6:
+        return None
+    rows: List[Dict[str, Any]] = []
+    for i, (value, bounds) in enumerate(zip(actual[:6], limits[:6])):
+        try:
+            lo, hi = float(bounds[0]), float(bounds[1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        row: Dict[str, Any] = {"joint": f"J{i + 1}", "deg": value, "lo": lo, "hi": hi}
+        if not isinstance(value, (int, float)):
+            row.update(status="unread", need_deg=None)
+        elif value < lo:
+            row.update(status="below", need_deg=round(lo - float(value), 1))
+        elif value > hi:
+            row.update(status="above", need_deg=round(float(value) - hi, 1))
+        else:
+            row.update(status="in", need_deg=0.0)
+        rows.append(row)
+    return rows
+
+
 def fetch_robot_state(robot_base_url: str, timeout_s: float = 0.8) -> Dict[str, Any]:
     """로봇 제어 서버(/state)의 현재 자세·상태를 읽고 FK·어깨 부하를 계산한다."""
     url = f"{robot_base_url.rstrip('/')}/state"
@@ -113,15 +145,33 @@ def fetch_robot_state(robot_base_url: str, timeout_s: float = 0.8) -> Dict[str, 
                 "tilt_from_vertical_deg": round(tilt, 1),
                 "shoulder_load": round(load, 2),
             }
+        # 힘 빠짐 여부(2026-12-10 Pi 서버 /state 추가). 옛 서버는 필드가 없어 None = 알 수 없음(대시보드는 토글을 끈다).
+        torque = raw.get("torque_released")
+        torque_released = torque if isinstance(torque, bool) else None
+        # 힘 상태 "on"|"off"|"unknown"(쓰기 실패·힘 넣은 뒤 움직임)과 I2C 쓰기 실패 잠금(12-10 검토 지적 3)
+        torque_state = raw.get("torque_state") if raw.get("torque_state") in ("on", "off", "unknown") else None
+        i2c_fault = raw.get("i2c_fault") if isinstance(raw.get("i2c_fault"), bool) else None
         return {
             "online": True,
             "url": url,
             "actual_deg": actual,
+            "dry_run": raw.get("dry_run") is True,
             "busy": bool(raw.get("busy", False)),
             "stop_reason": raw.get("stop_reason"),
             "held_deg": raw.get("held_deg"),
+            "hold_watch": raw.get("hold_watch"),
             "supervised": raw.get("supervised"),
             "safety_cam_source": raw.get("safety_cam_source"),
+            "torque_released": torque_released,
+            "torque_state": torque_state,
+            "hand_teaching": torque_released is True or torque_state == "off",
+            "i2c_fault": i2c_fault,
+            # 힘을 넣은 뒤 정지 상태(대시보드 '이동 재개' 버튼 활성 조건). 힘 상태가 확실히 on 일 때만
+            "resume_needed": torque_released is False
+            and torque_state == "on"
+            and raw.get("stop_reason") == TORQUE_ON_STOP_REASON,
+            # 관절별 명령 한계 안/밖(Pi /state limits_deg 기준). 힘이 빠진 동안 어느 관절을 옮겨야 하는지 보여 준다
+            "joint_limits": joint_limit_check(actual, raw.get("limits_deg")),
             "fk": fk_info,
             "error": None,
         }
@@ -133,6 +183,13 @@ def fetch_robot_state(robot_base_url: str, timeout_s: float = 0.8) -> Dict[str, 
             "busy": False,
             "stop_reason": None,
             "held_deg": None,
+            "hold_watch": None,
+            "torque_released": None,
+            "torque_state": None,
+            "hand_teaching": False,
+            "i2c_fault": None,
+            "resume_needed": False,
+            "joint_limits": None,
             "fk": {},
             "error": f"미연결 ({type(exc).__name__})",
         }
@@ -288,7 +345,7 @@ def scan_assets() -> Dict[str, Any]:
     models_root = PACKAGE_ROOT / "models"
     datasets_root = PACKAGE_ROOT / "datasets"
 
-    yolo_path = models_root / "yolo" / "seg26m_v10_best.pt"
+    yolo_path = default_yolo_weights()  # configs/vision.json yolo_weights(실기 기본 가중치)
     smolvla_weights = models_root / "smolvla_base" / "model.safetensors"
     ckpt_dir = models_root / "checkpoints"
     ckpts = [d.name for d in sorted(ckpt_dir.iterdir()) if d.is_dir() and not d.name.startswith("._")] if ckpt_dir.is_dir() else []
@@ -304,6 +361,7 @@ def scan_assets() -> Dict[str, Any]:
     )
 
     return {
+        "yolo_weights": yolo_path.name,
         "yolo_v10_ready": yolo_path.is_file(),
         "yolo_v10_mb": round(yolo_path.stat().st_size / (1024 ** 2), 1) if yolo_path.is_file() else 0.0,
         "smolvla_base_ready": smolvla_weights.is_file(),

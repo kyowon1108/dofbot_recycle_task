@@ -33,7 +33,8 @@ class TestCosolveAndStandingYakult(OrchestratorTestBase):
             self.settings,
             allow_rim_pinch=True,
         )
-        self.assertEqual(plan.profile, "conservative")
+        # 2026-12-12 플라스틱 제자리 닫기 뒤 이 장면은 실기 검증 프로필(extended_verified)로 풀린다(보상 닫기 시절 conservative).
+        self.assertIn(plan.profile, ("conservative", "extended_verified"))
         self.assertEqual(plan.strategy_primitive, "center_enclose")
         self.assertAlmostEqual(plan.grasp.real_deg[4], 90.0, delta=0.5)
         self.assertIsNotNone(plan.spec)

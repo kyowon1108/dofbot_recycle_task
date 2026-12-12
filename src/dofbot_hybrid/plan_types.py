@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence, Tuple
 
@@ -38,6 +39,10 @@ __all__ = [
 
 class PlanError(RuntimeError):
     """대상 하나를 계획할 수 없음(다음 후보로 넘어감)."""
+
+
+class DropInfeasible(PlanError):
+    """놓기 자리가 집기 후보와 무관하게 막힘: 같은 장면에서 집기 후보를 더 바꿔 풀어도 소용없다."""
 
 
 class RepositionRequired(PlanError):
@@ -88,9 +93,46 @@ def _check(
     pad_floor_cm: Optional[float] = None,
     steps: int = 31,
 ) -> None:
-    rep = check_segment(a, b, neighbors=neighbors, steps=steps, profile=profile, pad_floor_cm=pad_floor_cm)
+    rep = _check_segment_memo(a, b, neighbors, steps, profile, pad_floor_cm)
     if not rep.ok:
         raise PlanError(f"{label}: {rep.reason}")
+
+
+# 구간 안전 검사 결과 기억: 계획 탐색은 같은 열린 자세를 닫힘 상대만 바꿔 가며 반복 검사한다.
+# 2026-12-12 녹화 장면 재현(누운 요플레 + 이웃 비닐): check_segment 18,062회 중 고유 입력 1,684개(중복 91%).
+# 입력(관절값 원값·이웃 원기둥·표본 수·프로필·바닥 하한·검사 함수)이 같으면 결과도 같으므로 판단은 바뀌지 않는다.
+_SEG_MEMO: "OrderedDict[tuple, Any]" = OrderedDict()
+_SEG_MEMO_MAX = 40000
+
+
+def _check_segment_memo(a, b, neighbors, steps, profile, pad_floor_cm):
+    try:
+        key = (
+            id(check_segment),
+            tuple(float(v) for v in a),
+            tuple(float(v) for v in b),
+            tuple(neighbors),
+            int(steps),
+            str(profile),
+            None if pad_floor_cm is None else float(pad_floor_cm),
+        )
+        hash(key)
+    except TypeError:
+        return check_segment(a, b, neighbors=neighbors, steps=steps, profile=profile, pad_floor_cm=pad_floor_cm)
+    rep = _SEG_MEMO.get(key)
+    if rep is not None:
+        _SEG_MEMO.move_to_end(key)
+        return rep
+    rep = check_segment(a, b, neighbors=neighbors, steps=steps, profile=profile, pad_floor_cm=pad_floor_cm)
+    _SEG_MEMO[key] = rep
+    if len(_SEG_MEMO) > _SEG_MEMO_MAX:
+        _SEG_MEMO.popitem(last=False)
+    return rep
+
+
+def clear_segment_memo() -> None:
+    """구간 검사 기억을 비운다(테스트·프로필 설정 재적재용)."""
+    _SEG_MEMO.clear()
 
 
 def _droop_j34_for_load(settings: OrchestratorSettings, shoulder_load: float) -> Tuple[float, float]:

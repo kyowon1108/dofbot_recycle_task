@@ -83,6 +83,28 @@ class TestDashboard(unittest.TestCase):
                 self.assertIn('lang="ko"', html)
                 self.assertIn("skip-link", html)
 
+            with _NO_PROXY.open(f"http://127.0.0.1:{port}/api/twin/vision_mode", timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                vm = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(vm["vision_mode"], "task1_yolo")
+            # 기본 CLIP 모델은 configs/vision.json siglip2_judge.model을 따른다(2026-12-10 openai_clip으로 변경).
+            self.assertEqual(vm["clip_model"], "openai_clip")
+
+            from urllib.request import Request
+
+            req = Request(
+                f"http://127.0.0.1:{port}/api/twin/vision_mode",
+                data=json.dumps({"vision_mode": "task2_yolo_clip", "clip_model": "openai_clip"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _NO_PROXY.open(req, timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+                vm2 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(vm2["vision_mode"], "task2_yolo_clip")
+            self.assertEqual(vm2["proposal_backend"], "yolo_clip")
+            self.assertEqual(vm2["clip_model"], "openai_clip")
+
             with _NO_PROXY.open(f"http://127.0.0.1:{port}/favicon.ico", timeout=3.0) as resp:
                 self.assertEqual(resp.status, 204)
         finally:
@@ -122,6 +144,93 @@ class TestDashboard(unittest.TestCase):
         self.assertIsNone(read_experiment_markdown(".."))
         self.assertIsNone(read_experiment_markdown("."))
         self.assertIsNone(read_experiment_markdown("../configs"))
+
+    def test_dashboard_projector_and_parity_rules(self) -> None:
+        import numpy as np
+        from dofbot_hybrid.dashboard.server import PRIMITIVE_KO_LABELS
+        from dofbot_hybrid.dashboard.vision_projector import DashboardVisionProjector
+        from dofbot_hybrid.kinematics import solve_continuous_pitch
+        from dofbot_hybrid.vision_bridge import DetectedObject
+
+        self.assertIn("lying_bottom_enclose", PRIMITIVE_KO_LABELS)
+        self.assertIn("side_enclose", PRIMITIVE_KO_LABELS)
+
+        # CLIP 재라벨 시 장축(grasp_yaw_deg + 90°) 기준으로 세운 야쿠르트가 standing(8.4cm) 유지
+        other_yakult = DetectedObject(
+            track_id=4,
+            material="other",
+            confidence=0.80,
+            x_cm=0.0,
+            y_cm=18.0,
+            width_cm=4.0,
+            length_cm=7.0,
+            height_cm=3.0,
+            source="yolo",
+            posture="lying",
+            grasp_yaw_deg=0.0,  # short axis along x -> long axis 90° (radial from 0,0)
+        )
+        relabeled = DashboardVisionProjector.relabel_detected_object(other_yakult, "plastic")
+        self.assertEqual(relabeled.material, "plastic")
+        self.assertEqual(relabeled.posture, "standing")
+        self.assertGreater(relabeled.height_cm, 6.0)
+
+        # 3D FK 손가락 끝 투영은 경사 접근 시 단순 수평 proj_z 투영과 구분되는 3D 좌표를 생성
+        sol = solve_continuous_pitch(0.0, 22.0, 2.0, profile="conservative", j5_deg=110.0, gripper_deg=40.0)
+        self.assertIsNotNone(sol)
+        jaw_3d = DashboardVisionProjector.jaw_axis_world_cm(
+            sol, (0.0, 22.0, DashboardVisionProjector.jaw_yaw_deg(0.0, 22.0, sol.real_deg[4]), 2.0)
+        )
+        self.assertEqual(jaw_3d.shape, (2, 3))
+        self.assertGreater(float(np.linalg.norm(jaw_3d[1] - jaw_3d[0])), 2.5)
+
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="conservative" selected>', html)
+
+    def test_background_ik_worker_nonblocking_and_jitter_tolerant(self) -> None:
+        import time
+        from types import SimpleNamespace
+        from dofbot_hybrid.dashboard.ik_worker import BackgroundIKWorker
+        from dofbot_hybrid.grasp_strategy import GraspTargetSpec
+        from dofbot_hybrid.kinematics import solve_continuous_pitch
+        from dofbot_hybrid.orchestrator import load_orchestrator_settings
+        from dofbot_hybrid.vision_bridge import DetectedObject
+
+        settings = load_orchestrator_settings()
+        sol = solve_continuous_pitch(0.0, 18.0, 2.0, profile="conservative", j5_deg=90.0, gripper_deg=40.0)
+        self.assertIsNotNone(sol)
+        calls: list[int] = []
+
+        def fake_planner(obj, scene, start_q, orch_settings, **_kw):
+            calls.append(obj.track_id)
+            return SimpleNamespace(
+                grasp=sol,
+                strategy_primitive="center_enclose",
+                grasp_tip_cm=(obj.x_cm, obj.y_cm, float(sol.tip_cm[2])),
+                grasp_pad_z_cm=2.0,
+                profile="conservative",
+            )
+
+        worker = BackgroundIKWorker(auto_start=True, planner_fn=fake_planner)
+        try:
+            obj = DetectedObject(1, "plastic", 0.95, 0.0, 18.0, 4.0, 4.5, 8.4, "yolo", posture="standing", grasp_yaw_deg=90.0)
+            spec = GraspTargetSpec("center_enclose", (0.0, 18.0), 6.8, 3.0, 90.0, (90.0,), 90.0, "test")
+            worker.submit([{"obj": obj, "spec": spec, "cup_obs": None}], [obj], settings.park_pose_deg, settings)
+            deadline = time.monotonic() + 2.0
+            hit = None
+            while time.monotonic() < deadline and hit is None:
+                hit = worker.lookup(obj, None)
+                time.sleep(0.02)
+            self.assertIsNotNone(hit)
+            assert hit is not None
+            self.assertTrue(hit["ik_ok"])
+            self.assertEqual(len(calls), 1)
+            # 0.3cm·4° 미세 지터는 동일 캐시 키/스팟으로 즉시 히트해야 한다
+            jitter_obj = DetectedObject(2, "plastic", 0.94, 0.25, 18.2, 4.1, 4.4, 8.4, "yolo", posture="standing", grasp_yaw_deg=94.0)
+            self.assertIsNotNone(worker.lookup(jitter_obj, None))
+            worker.clear()
+            self.assertIsNone(worker.lookup(obj, None))
+        finally:
+            worker.stop()
 
 
 if __name__ == "__main__":

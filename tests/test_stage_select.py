@@ -82,6 +82,15 @@ class TestSelectCandidates(OrchestratorTestBase):
             [o.track_id for o in ordered].index(2),
         )
 
+    def test_select_candidates_defers_object_whose_own_sheet_is_occupied(self) -> None:
+        """2026-12-11 실기: 종이팩이 파랑을 차지한 상태에서 종이공을 먼저 고르면 색종이 밖 인접 놓기(시험 실패)."""
+        bx, by = self.settings.sheet_centers_cm["paper"]
+        pack_on_blue = DetectedObject(9, "paper", 0.95, bx, by, 3.5, 5.0, 12.0, "yolo_v10", "standing", 0.0)
+        ball = DetectedObject(1, "paper", 0.99, 5.3, 10.7, 4.7, 4.9, 4.5, "yolo_v10", "mound", 0.0)
+        cup = DetectedObject(2, "plastic", 0.80, -6.0, 15.0, 4.2, 4.2, 8.5, "yolo_v10", "standing", 0.0)
+        ordered = [o.track_id for o in select_candidates([pack_on_blue, ball, cup], self.settings)]
+        self.assertEqual(ordered, [2, 1])  # 신뢰도는 종이공이 높지만 파랑이 차 있어 뒤로
+
     def test_select_candidates_vlm_relabel_excludes_already_on_own_sheet(self) -> None:
         gx, gy = self.settings.sheet_centers_cm["vinyl"]
         misread_vinyl = DetectedObject(7, "paper", 0.45, gx, gy, 5.5, 8.0, 2.2, "yolo_v10", "flat", 0.0)

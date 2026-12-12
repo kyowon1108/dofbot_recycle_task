@@ -147,3 +147,44 @@ class TestOpenWorldEngine(unittest.TestCase):
         good_mask[148:222, 338:412] = True
         ok_good, _ = refiner.validate_candidate(good_mask, init_mask, proj.work_mask, proj.sheet_union_mask)
         self.assertTrue(ok_good)
+
+    def test_detect_batch_satisfies_detection_batch_contract_and_demotes_ood_conf(self) -> None:
+        from types import SimpleNamespace
+        from dofbot_hybrid.live_detector import DetectionBatch
+
+        proj = _geom.VirtualNadirProjector()
+        base_nadir = np.full((_geom.NADIR_H, _geom.NADIR_W, 3), 45, dtype=np.uint8)
+        import cv2
+        cv2.circle(base_nadir, (260, 165), 32, (230, 235, 240), -1)
+
+        class _StubOodLatent:
+            def classify(self, _crop):
+                return SimpleNamespace(
+                    material="paper",
+                    posture="mound_flat",
+                    probs_mat={"paper": 0.45, "vinyl": 0.15, "plastic": 0.10, "other": 0.30},
+                    probs_pos={"mound_flat": 1.0},
+                    is_ood=True,
+                )
+
+        with (
+            patch.object(_eng, "load_dinov2_vits14_patch_extractor", return_value=(_StubViT(), torch.device("cpu"))),
+            patch.object(_eng, "infer_nadir_surface", return_value=None),
+            patch.object(proj, "warp_to_nadir", return_value=base_nadir),
+        ):
+            backend = _eng.OpenWorldTabletopBackend(
+                None,
+                projector=proj,
+                use_yoloe=False,
+                use_sam_refine=False,
+                use_self_cal_anomaly=True,
+            )
+            batch = backend.detect_batch(np.zeros((972, 1296, 3), dtype=np.uint8), latent_classifier=_StubOodLatent(), fast_only=True)
+            self.assertIsInstance(batch, DetectionBatch)
+            self.assertGreaterEqual(len(batch.objects), 1)
+            obj = batch.objects[0]
+            self.assertEqual(obj.material, "other")
+            self.assertLessEqual(obj.confidence, 0.35)
+            self.assertIn(obj.track_id, batch.crops_bgr)
+            self.assertIn(obj.track_id, batch.footprints_cm)
+            self.assertIn(obj.track_id, batch.masks_px)

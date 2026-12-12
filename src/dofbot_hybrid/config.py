@@ -49,6 +49,19 @@ def load_server_speed_config() -> Dict[str, Any]:
     return load_json_config("server_speed.json")
 
 
+FALLBACK_YOLO_WEIGHTS = "models/yolo/seg26m_v10_best.pt"
+
+
+def default_yolo_weights() -> Path:
+    """`configs/vision.json`의 `yolo_weights`(워크스페이스 상대경로)를 돌려준다.
+
+    키가 없거나 파일이 없으면 기존 v10(`FALLBACK_YOLO_WEIGHTS`)으로 되돌린다.
+    """
+    rel = load_json_config("vision.json").get("yolo_weights") or FALLBACK_YOLO_WEIGHTS
+    path = Path(rel) if Path(rel).is_absolute() else PACKAGE_ROOT / rel
+    return path if path.is_file() else PACKAGE_ROOT / FALLBACK_YOLO_WEIGHTS
+
+
 def load_ribbon_pose() -> Dict[str, Any]:
     return load_json_config("calib/ribbon_pose_current.json")
 

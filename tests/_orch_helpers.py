@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -90,7 +91,11 @@ class OrchestratorTestBase(unittest.TestCase):
         self.addCleanup(p2.stop)
         self.tmp = Path(tempfile.mkdtemp(prefix="orch_"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.settings = replace(load_orchestrator_settings(), settle_s=0.0, record_fps=50, record_join_timeout_s=0.3)
+        base = load_orchestrator_settings()
+        # 실행기 공용 시험은 6축 보상 닫기(/joints·중간 닫기·패드 고정) 규약을 검사한다. 2026-12-12 재질 단위 제자리 닫기
+        # (플라스틱·비닐·종이)는 test_plastic_close_in_place·오프라인 재계획으로 따로 검증하므로 여기서는 재질 규칙을 뺀다.
+        cip = {k: v for k, v in dict(base.close_in_place).items() if k != "materials"}
+        self.settings = replace(base, settle_s=0.0, record_fps=50, record_join_timeout_s=0.3, close_in_place=cip)
 
     def make(self, recorder_cls=EpisodeRecorder, *, fail_at=None, world=None, recorder=True, faults=None,
              time_scale=TIME_SCALE):
@@ -103,3 +108,19 @@ class OrchestratorTestBase(unittest.TestCase):
 
 FAST_SCALE = 0.01  # 이동 실패 처리 시험은 모의 이동 시간을 1/100로 줄인다
 FLOOR_400 = "경로 10/200에서 바닥 여유 위반(몸체 2.8cm, 손끝 0.1cm)"  # 12-08 실기 서버 400 본문(meta.json note)
+
+
+@contextmanager
+def patch_round_loop(until_deadline: bool):
+    """`grasp_tamp_overhaul.round_loop.until_deadline` 값만 시험 동안 덮어쓴다."""
+    from dofbot_hybrid.grasp_policies import OverhaulConfig
+
+    orig_section = OverhaulConfig.section
+
+    def _section(name: str):
+        if name == "round_loop":
+            return {"until_deadline": bool(until_deadline)}
+        return orig_section(name)
+
+    with mock.patch.object(OverhaulConfig, "section", side_effect=_section):
+        yield

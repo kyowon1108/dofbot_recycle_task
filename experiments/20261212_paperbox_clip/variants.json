@@ -1,0 +1,42 @@
+{
+ "_note": "2026-12-12 종이 과자상자 오판정(비닐) 대응 후보. 운영 설정 대비 버킷 단위 덮어쓰기",
+ "base": {},
+ "cb_s1": {
+  "cardboard": [
+   "discarded cardboard or folding paper box",
+   "corrugated cardboard box or brown paper box",
+   "folded paperboard packaging box",
+   "a printed paperboard snack or cookie box with straight edges and sharp corners"
+  ]
+ },
+ "cb_s1s2": {
+  "cardboard": [
+   "discarded cardboard or folding paper box",
+   "corrugated cardboard box or brown paper box",
+   "folded paperboard packaging box",
+   "a printed paperboard snack or cookie box with straight edges and sharp corners",
+   "a long rectangular folding carton box of biscuits with printed food pictures"
+  ]
+ },
+ "cb_s1s2s3": {
+  "cardboard": [
+   "discarded cardboard or folding paper box",
+   "corrugated cardboard box or brown paper box",
+   "folded paperboard packaging box",
+   "a printed paperboard snack or cookie box with straight edges and sharp corners",
+   "a long rectangular folding carton box of biscuits with printed food pictures",
+   "a rigid flat-sided printed paper box of chocolate snacks"
+  ]
+ },
+ "pc_s1": {
+  "paper_carton": [
+   "a small empty rectangular paper juice box",
+   "a small empty paper milk carton or beverage carton",
+   "an empty tetra pak drink carton lying flat on its broad printed side",
+   "a small empty brick-shaped paperboard drink box with straight edges",
+   "a printed cardboard beverage carton with folded corners and straw hole",
+   "a small empty laminated paper drink box standing upright or lying sideways",
+   "a printed paperboard snack or cookie box with straight edges and sharp corners"
+  ]
+ }
+}

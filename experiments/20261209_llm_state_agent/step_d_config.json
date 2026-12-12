@@ -1,0 +1,5 @@
+{
+  "som_display_radius_cm": 23.5,
+  "hook_end_radius_limit_cm": 19.5,
+  "_basis": "Step D 지시서 D.1의 표시 반경과 D.4의 후크 종점 상한. 표시 반경은 계획기의 작업 호나 관절 한계를 바꾸지 않는다. 실제 끌기 목표는 configs/orchestrator.json에서 읽는다."
+}

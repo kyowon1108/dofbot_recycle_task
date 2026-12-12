@@ -100,9 +100,25 @@ class OrchestratorSettings:
     j2_gravity_droop_deg: float = J2_GRAVITY_DROOP_DEG  # 열린 집기 자세 J2 처짐(닫기 경로 검사 시작점)
     gravity_droop_j234_deg: Tuple[float, float, float] = (-0.94, -0.64, -0.66)  # 고부하(load>=gravity_droop_j234_min_load) J2~J4 복합 처짐 벡터(deg)
     gravity_droop_j234_min_load: float = 64.0  # J3·J4 복합 처짐을 적용할 최소 어깨 부하(실측 load_65 기준)
+    task1_drop_above_cm: Optional[float] = None
     profile_fallbacks: Tuple[str, ...] = ()  # 기본 프로필 계획이 IK 해 없음 계열로 실패했을 때 순서대로 다시 계획할 프로필
     profile_fallback_on_reasons: Tuple[str, ...] = ()  # 폴백을 허용하는 실패 사유 문구(부분 일치)
+    # 거짓이면 선택 단계(stage_select)가 재질을 다시 묻지 않고 검출기 판정을 최종으로 쓴다(Test2 yolo_clip: 검출기 안에서 CLIP 판정 끝).
+    select_material_rejudge: bool = True
+    test2_carton_grasp: bool = False  # 치수가 알려지지 않은 Test2 종이팩 파지 보정
+    profile_fallback_any_reason: bool = False  # 참이면 사유와 상관없이 폴백(판 교착 시 라운드 실행기가 켠다)
+    profile_fallback_any_reason_after_resets: int = 0  # 제외 기억 초기화가 이 횟수 이상이면 사유 무관 폴백(0 = 안 함)
     profile_fallback_server_check_profile: Optional[str] = None  # 폴백 계획의 실행 구간을 다시 검사할 서버 등가 프로필(None = 안 함)
+    lying_body_enclose_min_tilt: Mapping[str, Any] = field(default_factory=dict)
+    drop_fail_fast: Mapping[str, Any] = field(default_factory=dict)  # 놓기 자리 막힘 조기 포기
+    close_in_place: Mapping[str, Any] = field(default_factory=dict)  # 팔 고정·집게만 닫기(닫기 보상 생략) 대상 전략
+    neighbor_contact_ok: Mapping[str, Any] = field(default_factory=dict)  # 굴러가지 않는 이웃은 약간 닿아도 허용
+    sheet_block_chain: Mapping[str, Any] = field(default_factory=dict)  # 목적지 색종이 막힘 사슬·서로 막기 해소
+    tall_neighbor_obstacle: Mapping[str, Any] = field(default_factory=dict)  # 세운 키 큰 이웃 외접 원기둥 장애물
+    approach_via_lift: Mapping[str, Any] = field(default_factory=dict)  # 대기→위 대기가 이웃을 쓸면 들기 자세 경유
+    tall_first: Mapping[str, Any] = field(default_factory=dict)  # 세운 키 큰 물체 먼저 집기
+    lying_release: Mapping[str, Any] = field(default_factory=dict)  # 누운 물체 놓기: 판 바로 위·활짝 열기  # 누운 컵 몸통 감싸기 최소 기울기 우선 탐색
+    lying_body_enclose_pad_raise_cm: Tuple[float, ...] = ()  # 누운 컵 몸통 감싸기가 접근 검사에 걸릴 때 패드를 올려 다시 볼 값(cm)
     regrasp_max_attempts: int = 0  # 빈손 닫힘 뒤 제자리 재파지 횟수(물체당)
     regrasp_variants: Tuple[Mapping[str, Any], ...] = ()  # 재파지 변형(순서대로 계획을 시도, 처음 통과한 것 1개)
     regrasp_object_time_budget_s: Optional[float] = None  # 물체당 시간 예산: 경과+추정이 넘으면 재파지 생략(None = 안 봄)
@@ -121,10 +137,36 @@ class OrchestratorSettings:
         default_factory=lambda: dict(_ORCH_CFG.get("near_field_paddle_nudge") or {})
     )
     on_sheet_exit_margin_cm: float = float(_ORCH_CFG.get("on_sheet_exit_margin_cm", 2.2))
+    # 같은 물체(반경 매칭) 재배치·끌어오기 상한(configs/orchestrator.json reposition_same_object, 2026-12-09 hook_pull 4연속 대응)
+    reposition_same_object: Mapping[str, Any] = field(
+        default_factory=lambda: dict(_ORCH_CFG.get("reposition_same_object") or {})
+    )
+    # 넓은 납작 봉지 모서리 집기(configs/orchestrator.json flat_pouch_edge_pinch)
+    flat_pouch_edge_pinch: Mapping[str, Any] = field(
+        default_factory=lambda: dict(_ORCH_CFG.get("flat_pouch_edge_pinch") or {})
+    )
+    # YOLO 고신뢰여도 latent 이견(OOD·재질 불일치)이면 VLM 재판정(configs/vision.json latent_vlm_escalation). 빈 dict = 끔
+    latent_vlm_escalation: Mapping[str, Any] = field(default_factory=dict)
 
 
-def load_orchestrator_settings(profile: str = "conservative") -> OrchestratorSettings:
-    """`orchestrator.json` + `arm_limits.json` + `sheets_5cm.json` + `task_spec.json` + `vision.json`."""
+def task_n_objects(task: Mapping[str, Any], n_objects: Optional[int] = None) -> int:
+    """판의 물체 수. 지정이 없으면 `task_spec.json`의 `default_n_objects`(small set 3개)."""
+    n = int(task["default_n_objects"]) if n_objects is None else int(n_objects)
+    if n < 1:
+        raise ValueError(f"물체 수는 1 이상이어야 합니다: {n}")
+    return n
+
+
+def round_time_limit_s(task: Mapping[str, Any], n_objects: Optional[int] = None) -> float:
+    """판 시간 한도 = 물체당 시간(`time_limit_per_object_s`, 공지상 60s) × 물체 수."""
+    return float(task["time_limit_per_object_s"]) * task_n_objects(task, n_objects)
+
+
+def load_orchestrator_settings(profile: str = "conservative", n_objects: Optional[int] = None) -> OrchestratorSettings:
+    """`orchestrator.json` + `arm_limits.json` + `sheets_5cm.json` + `task_spec.json` + `vision.json`.
+
+    `n_objects`가 판 시간 한도(물체 수 × 60s)와 기본 성공 목표 수(`max_picks`)를 정한다. None이면 small set 3개.
+    """
     orch = load_json_config("orchestrator.json")
     regrasp = dict(orch.get("regrasp") or {})
     arm = get_arm_profile(profile)
@@ -156,16 +198,27 @@ def load_orchestrator_settings(profile: str = "conservative") -> OrchestratorSet
         materials=dict(orch["materials"]),
         sheet_centers_cm={m: (float(b["center_cm"][0]), float(b["center_cm"][1])) for m, b in bins.items()},
         sheet_half_cm={m: (float(b["size_cm"][0]) / 2.0, float(b["size_cm"][1]) / 2.0) for m, b in bins.items()},
-        time_limit_s=float(task["time_limit_s"]),
+        time_limit_s=round_time_limit_s(task, n_objects),
         vlm_conf_threshold=float(vision["vlm_yolo_conf_threshold"]),
-        max_picks=len(task["materials"]),
+        max_picks=task_n_objects(task, n_objects),
         j2_gravity_droop_deg=float(orch["j2_gravity_droop_deg"]),
         gravity_droop_j234_deg=tuple(
             float(v) for v in orch.get("gravity_droop_j234_deg", (orch["j2_gravity_droop_deg"], -0.64, -0.66))
         ),  # type: ignore[arg-type]
         gravity_droop_j234_min_load=float(orch.get("gravity_droop_j234_min_load", 64.0)),
+        lying_body_enclose_min_tilt=dict(orch.get("lying_body_enclose_min_tilt") or {}),
+        drop_fail_fast=dict(orch.get("drop_fail_fast") or {}),
+        close_in_place=dict(orch.get("close_in_place") or {}),
+        neighbor_contact_ok=dict(orch.get("neighbor_contact_ok") or {}),
+        sheet_block_chain=dict(orch.get("sheet_block_chain") or {}),
+        tall_neighbor_obstacle=dict(orch.get("tall_neighbor_obstacle") or {}),
+        approach_via_lift=dict(orch.get("approach_via_lift") or {}),
+        tall_first=dict(orch.get("tall_first") or {}),
+        lying_release=dict(orch.get("lying_release") or {}),
+        lying_body_enclose_pad_raise_cm=tuple(float(v) for v in orch.get("lying_body_enclose_pad_raise_cm") or ()),
         profile_fallbacks=tuple(str(p) for p in orch.get("profile_fallbacks") or ()),
         profile_fallback_on_reasons=tuple(str(r) for r in orch.get("profile_fallback_on_reasons") or ()),
+        profile_fallback_any_reason_after_resets=int(orch.get("profile_fallback_any_reason_after_resets") or 0),
         profile_fallback_server_check_profile=(
             str(orch["profile_fallback_server_check_profile"])
             if orch.get("profile_fallback_server_check_profile")
@@ -183,6 +236,9 @@ def load_orchestrator_settings(profile: str = "conservative") -> OrchestratorSet
         vinyl_aligned_asym_z=dict(orch.get("vinyl_aligned_asym_z") or {}),
         near_field_paddle_nudge=dict(orch.get("near_field_paddle_nudge") or {}),
         on_sheet_exit_margin_cm=float(orch.get("on_sheet_exit_margin_cm", 2.2)),
+        reposition_same_object=dict(orch.get("reposition_same_object") or {}),
+        flat_pouch_edge_pinch=dict(orch.get("flat_pouch_edge_pinch") or {}),
+        latent_vlm_escalation=dict(vision.get("latent_vlm_escalation") or {}),
     )
 
 

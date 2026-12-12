@@ -14,7 +14,7 @@ import numpy as np
 from dofbot_hybrid.depth_height import find_rim_point_from_height_map, fuse_height_cm
 from dofbot_hybrid.grasp_strategy import aligned_j5_candidates, load_external_strategies, select_grasp_strategy
 from dofbot_hybrid.hw_client import HardwareClient
-from dofbot_hybrid.kinematics import fk_frames, servo_to_real, solve_continuous_pitch
+from dofbot_hybrid.kinematics import OFFSETS_DEG, fk_frames, servo_to_real, solve_continuous_pitch
 from dofbot_hybrid.live_detector import analyze_cup_observation
 from dofbot_hybrid.orchestrator import PlanError, finger_gap_cm, load_orchestrator_settings, plan_pick, select_candidates
 from dofbot_hybrid.vision_bridge import DetectedObject
@@ -140,7 +140,20 @@ class TestGraspStrategy(unittest.TestCase):
         # 정렬 J5 후보(aligned 구간)를 dz 상향 뒤에도 끝까지 유지하고 drop/lift에도 -4° 점프 없이 동일 유지
         self.assertIn(round(plan.grasp.real_deg[4], 2), spec.j5_candidates[: spec.n_aligned_j5])
         self.assertAlmostEqual(plan.grasp.servo_deg[4], plan.drop.waypoints_servo[0][4], places=2)
-        self.assertAlmostEqual(plan.grasp.servo_deg[4], plan.drop.waypoints_servo[2][4], places=2)
+        # 2026-12-09 놓기 방위 최적화(drop_orientation): 놓기·후퇴 J5는 '선택된 놓기 J5'와 정확히 일치해야 하며(-4° 같은 잔떨림 금지),
+        # 집기 J5와 다르면 그 이유(집기 J5 유지 시 놓인 OBB 경계 침범 등)가 기록돼야 한다.
+        drop_j5_servo = round(float(plan.drop.drop_j5_real_deg) - float(OFFSETS_DEG[4]), 2)
+        self.assertAlmostEqual(plan.drop.waypoints_servo[2][4], drop_j5_servo, places=2)
+        self.assertAlmostEqual(plan.drop.waypoints_servo[3][4], drop_j5_servo, places=2)
+        if abs(plan.grasp.servo_deg[4] - drop_j5_servo) > 0.01:
+            from dofbot_hybrid.drop_orientation import DropOrientationOptimizer, HeldObjectFootprint
+
+            held = HeldObjectFootprint.from_detected(obj, grasp_servo_deg=plan.grasp.servo_deg)
+            opt = DropOrientationOptimizer(settings.profile)
+            keep = opt.evaluate(held, plan.drop.target_xy_cm, held.grasp_j5_real_deg)
+            chosen = opt.evaluate(held, plan.drop.target_xy_cm, float(plan.drop.drop_j5_real_deg))
+            self.assertTrue(chosen.inside)
+            self.assertFalse(keep.inside and keep.clearance_cm >= chosen.clearance_cm and keep.align_err_deg <= chosen.align_err_deg)
 
     def test_near_base_outward_lift_and_multi_plastic_adjacent_drop(self) -> None:
         settings = load_orchestrator_settings("conservative")
@@ -159,7 +172,11 @@ class TestGraspStrategy(unittest.TestCase):
             3, "plastic", 0.95, p_cup.drop.target_xy_cm[0], p_cup.drop.target_xy_cm[1],
             5.78, 6.64, 5.38, "yolo", "lying", -167.0,
         )
-        cands_after = select_candidates((placed_plastic, placed_second, near_paper), settings)
+        cands_after = select_candidates(
+            (placed_plastic, placed_second, near_paper),
+            settings,
+            placed_adjacent_spots=[("plastic", p_cup.drop.target_xy_cm[0], p_cup.drop.target_xy_cm[1])],
+        )
         self.assertEqual([c.track_id for c in cands_after], [4])
 
         p_paper = plan_pick(near_paper, (placed_plastic, placed_second, near_paper), settings.park_pose_deg, settings)
@@ -279,7 +296,9 @@ class TestGraspStrategy(unittest.TestCase):
         approach_step = next(s for s in plan_y.steps if s.label == "집기 하강")
         from dofbot_hybrid.kinematics import tip_state
         tip_open_m, _, _ = tip_state(servo_to_real(approach_step.servo_deg))
-        self.assertLessEqual(float(tip_open_m[2]) * 100.0, 2.5)
+        # 2026-12-12 플라스틱 제자리 닫기: 팔을 고정하고 집게만 닫으므로 열린 손끝은 닫힐 때보다 높다. 병 윗면(3.95cm)보다
+        # 아래로 내려가 옆을 감싸면 된다(종전 보상 닫기 기준 2.5cm).
+        self.assertLess(float(tip_open_m[2]) * 100.0, float(yakult.height_cm))
 
         # 2) 짧은 변(5.3cm <= 5.47cm)인 누운 컵도 allow_rim_pinch 시 center_enclose가 가로채지 않고 컵 전략을 선택해야 함
         narrow_lying_cup = DetectedObject(2, "plastic", 0.94, -6.0, 18.0, 5.3, 6.9, 5.6, "yolo", "lying", 130.0)

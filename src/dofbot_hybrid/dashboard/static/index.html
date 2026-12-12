@@ -49,7 +49,7 @@
           <span class="badge badge-warn" id="badge-ribbon">확인 중</span>
         </div>
         <div class="layer-toggles" role="group" aria-label="리본 오버레이 레이어">
-          <label class="toggle-chip"><input type="checkbox" id="ov-objects" checked /><span>물체(YOLO)</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="ov-objects" checked /><span>물체(YOLO/CLIP)</span></label>
           <label class="toggle-chip"><input type="checkbox" id="ov-sheets" checked /><span>5cm 색종이</span></label>
           <label class="toggle-chip"><input type="checkbox" id="ov-arc" checked /><span>23cm 호</span></label>
           <label class="toggle-chip"><input type="checkbox" id="ov-markers" checked /><span>마커</span></label>
@@ -59,6 +59,7 @@
         <div class="ribbon-wrap">
           <img id="img-ribbon" alt="리본 위 카메라 실시간 영상" src="/api/cam/ribbon/stream.mjpg" />
           <svg id="ribbon-overlay" class="ribbon-overlay" viewBox="0 0 1296 972" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+          <span class="badge badge-warn map-frozen-badge" data-map-frozen-badge role="status" hidden></span>
         </div>
       </div>
       <div class="panel-foot">
@@ -83,10 +84,26 @@
         </div>
         <div id="viewport" class="viewport-stage" aria-label="DOFBOT 3D 디지털 트윈">
           <div id="model-note" class="model-note" role="status">3D 모델 준비 중</div>
+          <span class="badge badge-warn map-frozen-badge" data-map-frozen-badge aria-hidden="true" hidden></span>
         </div>
         <div class="twin-telemetry">
           <p class="panel-meta num" id="robot-summary">손끝·어깨 부하 계산 중</p>
           <div class="joint-strip num" id="joint-grid"></div>
+        </div>
+        <div class="teach-bar" role="group" aria-labelledby="teach-title">
+          <div class="teach-row">
+            <span class="teach-title" id="teach-title">손 교시</span>
+            <span class="badge badge-info" id="badge-torque">힘 상태 확인 중</span>
+            <button type="button" class="btn btn-sm" id="btn-torque" aria-pressed="false" disabled>힘 빼기</button>
+            <button type="button" class="btn btn-sm" id="btn-resume" disabled>이동 재개</button>
+          </div>
+          <ul class="teach-limits" id="teach-limits" aria-label="관절 명령 한계 확인" hidden></ul>
+          <form class="teach-row" id="pose-label-form">
+            <label class="sr-only" for="pose-label-note">정답 자세 메모</label>
+            <input id="pose-label-note" class="teach-note" type="text" maxlength="500" autocomplete="off" placeholder="메모 (예: 누운 종이팩 긴 변 집기)" />
+            <button type="submit" class="btn btn-sm btn-primary" id="btn-pose-label" disabled>정답 자세 저장</button>
+          </form>
+          <p class="teach-msg num" id="teach-msg" role="status" aria-live="polite"></p>
         </div>
       </section>
 
@@ -113,14 +130,33 @@
       <div class="tab-body">
         <div id="panel-decide" role="tabpanel" aria-labelledby="tab-decide" class="tab-panel">
           <div class="sub-head">
-            <h3 class="sub-title">실시간 YOLO · 모델 판단</h3>
+            <h3 class="sub-title">실시간 비전 · 모델 판단</h3>
             <div class="head-actions">
               <span class="badge badge-warn" id="badge-vision">대기</span>
               <button type="button" class="btn btn-sm" id="btn-vision-refresh">스캔</button>
             </div>
           </div>
 
-          <div id="live-decision-box" class="vision-decision num" role="status">리본 카메라 YOLO 검출 대기 중...</div>
+          <div class="vision-mode-bar" role="group" aria-label="비전 파이프라인 모드 선택">
+            <div class="mode-seg">
+              <button type="button" class="mode-btn" id="btn-mode-task1" aria-pressed="true">Task 1 · YOLO v12</button>
+              <button type="button" class="mode-btn" id="btn-mode-task2" aria-pressed="false">Task 2 · yolo_clip</button>
+            </div>
+            <label class="clip-field" for="clip-model-select">
+              <span class="sr-only">CLIP 모델</span>
+              <select id="clip-model-select" class="clip-select" aria-label="Task 2 CLIP 모델">
+                <option value="siglip2">SigLIP2</option>
+                <option value="openai_clip">OpenAI CLIP</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="live-decision-box" class="vision-decision num" role="status">리본 카메라 YOLO v12 검출 대기 중...</div>
+          <div class="teach-row pick-bar" id="pick-bar" hidden>
+            <span class="teach-title" id="pick-bar-text">집기 실행 중</span>
+            <button type="button" class="btn btn-sm" id="btn-pick-stop">집기 정지</button>
+          </div>
+          <p class="teach-msg num" id="pick-msg" role="status" aria-live="polite"></p>
           <ul class="vision-list" id="live-objects-list" aria-label="검출된 물체 목록"></ul>
 
           <div class="sub-head">
@@ -144,8 +180,8 @@
             <div class="ik-selects">
               <label class="field"><span>프로필</span>
                 <select id="ik-profile">
-                  <option value="extended_verified" selected>extended_verified</option>
-                  <option value="conservative">conservative</option>
+                  <option value="extended_verified">extended_verified</option>
+                  <option value="conservative" selected>conservative</option>
                 </select>
               </label>
               <label class="field"><span>모드</span>
@@ -211,6 +247,21 @@
       <p class="panel-meta num" id="calib-dialog-meta">보정 정보 불러오는 중</p>
       <img id="calib-overlay-img" class="dialog-img" alt="리본 카메라 마커 재투영 및 5cm 색종이 오버레이" />
     </div>
+  </dialog>
+
+  <dialog id="teach-dialog" class="exp-dialog teach-dialog" aria-labelledby="teach-dialog-title" aria-describedby="teach-dialog-text">
+    <form method="dialog">
+      <div class="dialog-head">
+        <h2 class="panel-title" id="teach-dialog-title">힘 빼기</h2>
+      </div>
+      <div class="dialog-body">
+        <p class="teach-dialog-text" id="teach-dialog-text"></p>
+      </div>
+      <div class="dialog-actions">
+        <button type="submit" class="btn" value="cancel" id="btn-teach-cancel">취소</button>
+        <button type="submit" class="btn btn-primary" value="confirm" id="btn-teach-confirm">힘 빼기</button>
+      </div>
+    </form>
   </dialog>
 
   <script type="module" src="/static/twin3d.js"></script>

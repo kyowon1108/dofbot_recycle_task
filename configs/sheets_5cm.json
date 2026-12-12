@@ -22,7 +22,13 @@
     "_basis": "fable 1.4절: 색종이에 걸친 컵은 YOLO 마스크에 노출 색종이 조각이 붙어 테이퍼가 뒤집힌다(현재 장면 요플레 bottom_width 2.11cm, asym 4.85cm). 재생 자료 실제 누운 컵 비대칭 최댓값 2.85cm(detector_replay README 2.3절), 실측 요플레 바닥 폭 5.07cm. 겹침 2cm² 이상 플라스틱 컵만 엄격 색으로 마스크를 정리하고, 그래도 바닥 폭<3.5 또는 비대칭>3.0이면 형상 불신.",
     "sheet_overlap_min_cm2": 2.0,
     "min_bottom_width_cm": 3.5,
-    "max_taper_asym_cm": 3.0
+    "max_taper_asym_cm": 3.0,
+    "sheet_overlap_lying_min_asym_cm": 1.2,
+    "latent_upright_revert_min_prob": 0.9,
+    "latent_upright_revert_max_asym_cm": 1.2,
+    "latent_upright_revert_max_aspect": 1.35,
+    "clean_mask_moves_center": 0,
+    "_basis_2026_12_10": "22:54 요플레 1물체 판(logs/round_decisions/05f77f61…, experiments/20261210_claude_yoplait/after_raw.jpg): 세운 요플레가 주황 색종이와 7.86cm² 겹쳐 원 마스크 asym 0.60cm·정리 마스크 asym 0.56cm로 lying 오판(누움 문턱 0.25). latent cup_upright_inv p=0.979. 재생 자료 실제 누운 컵(비스듬 입구 노출) cup_obs 비대칭 2.01~2.41cm(detector_replay README 2.2절) → 색종이 겹침 정리 후 lying은 비대칭 1.2cm 이상만 근거로 인정(sheet_overlap_lying_min_asym_cm, 미만이면 형상 불신). latent cup_upright_inv 확률 0.9 이상 + 비대칭 1.2cm 미만 + 적색 마커 없음 + 세장비 1.35 이하(외곽 어안 늘어남 1.32 근거)면 규칙 lying을 upright로 되돌림(latent_upright_revert_*). clean_mask_moves_center=0: 색종이 쪽이 잘린 정리 마스크로 중심·발자국을 옮기지 않고(raw/clean/occupancy 3분리, 사용자 지시) 자세 분석에만 쓴다."
   },
   "posture_history": {
     "_basis": "세운 컵이 세장비 1.164↔1.183 지터로 lying과 오가는 깜빡임(agy 보고) 방지. 같은 자리(재질 동일, 2.5cm 안 — 격자 경계 지터를 피하려고 셀 대신 반경으로 맞춤) 물체의 자세는 새 값이 2프레임 연속일 때만 바꾼다. 첫 관측은 그대로. 이력은 detect_frame 호출 10회 동안 안 보이면 지운다(팔 가림으로 몇 번 안 보여도 유지, 추정값).",
@@ -30,7 +36,12 @@
     "confirm_frames": 2,
     "max_age_frames": 10,
     "decision_frames": 3,
-    "_decision_frames_basis": "실기 결정용 live_vision은 매번 이력을 지우고 3프레임 연속 판정한다(2026-12-08 Claude). 첫 프레임 자세는 뒤 2장이 모두 반박할 때만 바뀌어 1프레임 깜빡임을 걸러 낸다. 추가 비용은 프레임 2장 획득+YOLO(추정 약 0.3~0.5초/결정). 팔 동작 직후 이전 자세가 남는 문제(1프레임 지연)도 초기화로 없앤다."
+    "_decision_frames_basis": "실기 결정용 live_vision은 매번 이력을 지우고 3프레임 연속 판정한다(2026-12-08 Claude). 첫 프레임 자세는 뒤 2장이 모두 반박할 때만 바뀌어 1프레임 깜빡임을 걸러 낸다. 추가 비용은 프레임 2장 획득+YOLO(추정 약 0.3~0.5초/결정). 팔 동작 직후 이전 자세가 남는 문제(1프레임 지연)도 초기화로 없앤다.",
+    "pose_yaw_switch_iou": 0.03,
+    "pose_same_place_cm": 0.35,
+    "pose_min_mask_iou": 0.85,
+    "pose_height_window": 5,
+    "_pose_jitter_basis": "2026-12-11 v13 저장 장면 12+3장, experiments/20261211_pose_jitter. 종이팩 yaw가 바뀐 정지 프레임에서 132도 고정 재평가의 최대 IoU 손실 0.0261 → 0.03. 첫 마스크 대비 바닥 투영 중심 최대 이동 0.103cm, 최소 마스크 IoU 0.9615 → 0.35cm와 0.85를 정지 여유를 둔 추정 문턱으로 사용. 모호한 정립 원통은 3장 결정에도 동작하고 연속 정지 12장 내 최근성을 유지하도록 최대 5장 높이·반지름 중앙값 사용. 다른 실물·동적 장면의 일반화는 미확인."
   },
   "latent_assist": {
     "_basis": "latent_mode=assist 전용(fable 2.3절 + Round 7 (-15.42, 16.15) 누운 야쿠르트 보정). 누운 컵/원통 보정은 cup_lying/lying_cyl 확률 0.70 이상(Round 7에서 dinov2 5/5 lying_cyl 일치; 단 r<11cm 정립 근거리 방어). 재질 보정은 YOLO 신뢰도 0.55 미만이거나 other일 때 3재질 최댓값 0.80 이상만 채택.",
@@ -41,6 +52,16 @@
     "mask_crop_dilate_px": 2,
     "material_yolo_conf_max": 0.55,
     "material_min_prob": 0.8
+  },
+  "latent_flat_fusion": {
+    "_basis": "2026-12-09 초코파이 봉지 paper mound 4.8cm 고정(estimate_height_and_posture paper 규칙 clamp(w*0.75,2.4,4.8)) 대응. assist와(apply_in_shadow=1이면) shadow에서 latent가 paper/vinyl 물체를 납작 봉지로 볼 때 높이·자세만 낮춘다(shadow의 '검출 결과 불변' 예외, 0이면 shadow에서 끔)(재질 라벨은 불변, 규칙 높이보다 높이지 않음). v3: flat_pouch 확률 ≥ flat_pouch_min_prob 또는 높이 헤드 ≤ flat_height_max_cm. v2(높이 헤드 없음): YOLO paper인데 latent vinyl 확률 ≥ vinyl_min_prob이면 vinyl 규칙 높이. latent OOD면 latent 재질 vinyl·flat_pouch 확률 ≥ ood_flat_pouch_min_prob(짬뽕 초코파이 0.80)일 때만 융합(짬뽕 요플레 컵 일부 paper 검출이 OOD인데 2.15cm로 내려간 사례 차단). 상한 2.6cm는 vinyl 규칙 상한과 같다.",
+    "enabled": 1.0,
+    "apply_in_shadow": 1.0,
+    "flat_pouch_min_prob": 0.5,
+    "flat_height_max_cm": 2.6,
+    "flat_height_min_cm": 1.0,
+    "ood_flat_pouch_min_prob": 0.7,
+    "vinyl_min_prob": 0.6
   },
   "_mode_basis": "5x5cm 색종이에서는 어떤 물체도 전체 발자국이 들어가지 않음(LKW_test_place 4건 실패). 과제 규정 '맞는 색종이로 옮겨 그리퍼를 놓으면 성공'에 맞춰 전 재질 중심 판정으로 통일.",
   "bin_colors": {
@@ -143,10 +164,18 @@
     12.0,
     10.0
   ],
+  "stack_on_same_material": {
+    "materials": ["vinyl", "paper"],
+    "extra_clear_cm": 0.5, "max_occupant_height_cm": 6.0, "max_occupant_height_basis": "2026-12-11 실기: 파랑 위 세운 종이팩(12cm) 꼭대기 3.5×5cm 면에 종이공을 얹는 경로가 열려 있었음. 6cm 이하(누운 팩 5cm·비닐 4.5cm·종이공 4.5cm)만 얹기 허용(추정값)",
+    "_basis": "2026-12-11 실기: 비닐 색종이에 걸친 투명 비닐 때문에 초코파이 놓기 반복 실패. 같은 재질이 색종이를 점유해 중심·인접 놓기가 모두 막힐 때만 그 위에 얹는다(말랑한 비닐·종이만, 플라스틱 병은 굴러 떨어질 수 있어 제외). 여유 0.5cm는 추정값"
+  },
   "drop_above_grasp_tip_cm": 0.5,
   "edge_margin_cm": 0.3,
   "obstacle_margin_cm": 0.5,
   "min_drop_joint_margin_deg": 2.0,
   "settle_s": 0.6,
-  "arrival_deg": 1.0
+  "arrival_deg": 1.0,
+  "tall_hold_lock_j5": {"enabled": true, "min_height_ratio": 1.5, "min_tilt_deg": 20.0, "_basis": "2026-12-11 실기 20261211_184506_paper: 서 있는 종이팩(12cm)을 기울기 53°로 쥐고 놓기에서 J5를 16° 돌리자 팩이 기울어 색종이 중심에서 3.5cm 벗어나 섰다(프레임 50에서 열기 전부터 어긋남). 높이≥1.5×발자국 장변이고 집기 기울기≥20°면 놓기 J5를 집기 J5로 고정. 문턱은 추정값"},
+  "success_on_sheet_margin_cm": 0.5,
+  "success_on_sheet_basis": "2026-12-11 Codex 6종 검토 공통 P0: 기존 놓기 성공 판정은 놓기 목표점(인접 놓기면 색종이 밖) 반경 5.2cm 안이면 성공이라 색종이 밖 6.8cm 인접 놓기도 성공으로 셌다. 놓은 뒤 카메라 물체 중심이 자기 색종이 5cm 사각형(색종이 좌표계) 반변+0.5cm 안일 때만 성공. 0.5cm는 카메라 중심 오차 여유(추정). 같은 날 실기: 요플레 1.0·비닐 2.0cm=성공, 세운 종이팩 3.5cm=실패"
 }

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -458,6 +459,32 @@ def _preferred_tilt_for_mode(radius_cm: float, preferred_mode: str) -> Tuple[flo
     return PREF_TILT_FAR_DEG, (0.0, 82.0)
 
 
+# J1~J4 IK 결과 기억: 같은 목표(x·y·z·기울기·팔꿈치)를 손목 J5만 바꿔 다시 푸는 일이 많다(J5는 IK에 쓰이지 않음).
+# 2026-12-12 녹화 장면 재현: solve_continuous_pitch_candidates 17,320회. 입력이 같으면 결과도 같아 판단은 바뀌지 않는다.
+_IK_MEMO: "OrderedDict[tuple, Tuple[Optional[Tuple[float, ...]], ...]]" = OrderedDict()
+_IK_MEMO_MAX = 20000
+
+
+def _ik_grasp_many_memo(
+    targets: Sequence[Tuple[float, float, float, float, bool]], min_bend_deg: float
+) -> List[Optional[List[float]]]:
+    key = (tuple(targets), float(min_bend_deg))
+    hit = _IK_MEMO.get(key)
+    if hit is None:
+        hit = tuple(None if s4 is None else tuple(float(v) for v in s4) for s4 in _ik_grasp_many(targets, min_bend_deg))
+        _IK_MEMO[key] = hit
+        if len(_IK_MEMO) > _IK_MEMO_MAX:
+            _IK_MEMO.popitem(last=False)
+    else:
+        _IK_MEMO.move_to_end(key)
+    return [None if s4 is None else list(s4) for s4 in hit]
+
+
+def clear_ik_memo() -> None:
+    """IK 결과 기억을 비운다(테스트·프로필 재적재용)."""
+    _IK_MEMO.clear()
+
+
 def solve_continuous_pitch_candidates(
     x_cm: float,
     y_cm: float,
@@ -528,7 +555,7 @@ def solve_continuous_pitch_candidates(
         for up in (True, False):
             targets.append((tx_m * scale, ty_m * scale, tz_m - delta_m * math.cos(rad), tilt, up))
     feasible: List[Tuple[float, bool, List[float], List[float]]] = []
-    for (_, _, _, tilt, up), s4 in zip(targets, _ik_grasp_many(targets, min_bend_deg)):
+    for (_, _, _, tilt, up), s4 in zip(targets, _ik_grasp_many_memo(targets, min_bend_deg)):
         if s4 is None:
             continue
         real = list(s4) + [float(j5_deg), float(gripper_deg)]
@@ -589,6 +616,47 @@ def solve_continuous_pitch_candidates(
         scored.append((cost, cand))
     scored.sort(key=lambda item: item[0])
     return scored
+
+
+def solution_with_gripper(sol: IKSolution, gripper_deg: float, *, min_pad_low_cm: float = 0.0) -> Optional[IKSolution]:
+    """팔(J1~J5)은 그대로 두고 집게(J6)만 바꾼 자세의 IKSolution. 바닥·어깨 부하 한계를 넘으면 None.
+
+    제자리 닫기(orchestrator.json close_in_place)용: 닫으며 손끝이 앞으로 나오는 만큼 팔을 뒤로 빼는 닫기 보상을 하지 않는다.
+    """
+    prof = get_arm_profile(sol.profile)
+    limits = prof["limits"]
+    load_limit = float(prof["max_shoulder_load"]) * float(prof["ik_load_ratio"])
+    safety_cfg = load_safety_config()
+    plan_body_cm = float(safety_cfg["body_floor_cm"]) + float(safety_cfg["planning_body_margin_cm"])
+    eff_pad_floor = max(float(safety_cfg["pad_floor_cm"]) + float(safety_cfg["planning_pad_margin_cm"]), float(min_pad_low_cm))
+    real = list(sol.real_deg[:5]) + [float(gripper_deg)]
+    servo = real_to_servo(real)
+    if not all(lo <= a <= hi for a, (lo, hi) in zip(servo, limits)):
+        return None
+    real_arr = np.array([real], dtype=float)
+    arm_pts, arm_dir, t_j5 = arm_geometry_batch(real_arr)
+    _, _, body_arr, pad_arr = gripper_low_points_cm_batch(real_arr, t_j5)
+    body_low, pad_low = float(body_arr[0]), float(pad_arr[0])
+    load = float(shoulder_load_batch(arm_pts)[0])
+    if body_low < plan_body_cm or pad_low < eff_pad_floor or load > load_limit:
+        return None
+    tip_m = arm_pts[0, -1]
+    d = arm_dir[0]
+    actual_tilt = math.degrees(math.atan2(math.hypot(float(d[0]), float(d[1])), -float(d[2])))
+    return IKSolution(
+        servo_deg=tuple(round(v, 3) for v in servo),
+        real_deg=tuple(round(v, 3) for v in real),
+        tilt_from_vertical_deg=round(actual_tilt, 2),
+        below_horizontal_deg=round(90.0 - actual_tilt, 2),
+        approach_class=classify_approach(actual_tilt),
+        shoulder_load=round(load, 2),
+        body_low_cm=round(body_low, 3),
+        pad_low_cm=round(pad_low, 3),
+        tip_cm=(round(float(tip_m[0]) * 100.0, 2), round(float(tip_m[1]) * 100.0, 2), round(float(tip_m[2]) * 100.0, 2)),
+        elbow_up=sol.elbow_up,
+        profile=sol.profile,
+        signed_tilt_deg=sol.signed_tilt_deg,
+    )
 
 
 def solve_continuous_pitch(

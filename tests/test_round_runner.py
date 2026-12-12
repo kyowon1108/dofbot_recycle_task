@@ -22,11 +22,13 @@ if str(_TESTS) not in sys.path:  # pytest --import-mode=importlib처럼 tests �
 from _orch_helpers import (  # noqa: E402  (src 경로도 여기서 추가)
     FAST_SCALE,
     FLOOR_400,
-    HangingRecorder,
     OrchestratorTestBase,
     RaisingRecorder,
+    SCENE,
     SimWorld,
     TIME_SCALE,
+    HangingRecorder,
+    patch_round_loop,
 )
 
 from dofbot_hybrid.collector import load_episode  # noqa: E402
@@ -164,10 +166,12 @@ class TestRepositionRound(OrchestratorTestBase):
 
         orch.execute = wrapped_exec  # type: ignore[method-assign]
         res = orch.run_round(max_picks=3)
-        self.assertEqual([p.plan.strategy_primitive for p in res.picks], ["reposition", "taper_body_enclose"])
+        # 2026-12-11 사용자 규칙(lying_cup_orientation): 재배치 뒤 입구가 팔 쪽이면 림 잡기부터 시도한다.
+        self.assertEqual([p.plan.strategy_primitive for p in res.picks], ["reposition", "rim_pinch"])
         self.assertEqual(res.n_success, 1)
 
         # 개선되지 않으면 같은 방향 반복 밀기 금지 (딱 1회만 실행 후 종료)
+        # 1) until_deadline=False(옛 조기 종료) 계약 유지
         arm2 = SimulatedArm(self.settings.park_pose_deg, time_scale=TIME_SCALE)
         orch2 = OracleOrchestrator(
             arm2,
@@ -177,9 +181,26 @@ class TestRepositionRound(OrchestratorTestBase):
             allow_reposition=True,
             footprint_fn=lambda _o: fp_bad,
         )
-        res2 = orch2.run_round(max_picks=3)
+        with patch_round_loop(False):
+            res2 = orch2.run_round(max_picks=3)
         self.assertEqual([p.plan.strategy_primitive for p in res2.picks], ["reposition"])
         self.assertEqual(res2.stop_reason, "계획 가능한 대상 없음")
+
+        # 2) until_deadline=True(기본값) + 고정 시계에서도 무한 반복 없이 1회만 실행 후 종료
+        arm3 = SimulatedArm(self.settings.park_pose_deg, time_scale=TIME_SCALE)
+        orch3 = OracleOrchestrator(
+            arm3,
+            lambda: [cup_bad],
+            settings=self.settings,
+            allow_rim_pinch=True,
+            allow_reposition=True,
+            footprint_fn=lambda _o: fp_bad,
+            clock=lambda: 0.0,
+        )
+        res3 = orch3.run_round(max_picks=3)
+        self.assertEqual([p.plan.strategy_primitive for p in res3.picks], ["reposition"])
+        self.assertEqual(res3.stop_reason, "계획 가능한 대상 없음")
+        self.assertTrue(any("제외 기억 초기화 1회째" in line for line in res3.log), res3.log)
 
 
 class TestRoundMoveFaultRecovery(OrchestratorTestBase):
@@ -276,7 +297,7 @@ class TestRoundWiring(OrchestratorTestBase):
         self.assertTrue(res.picks[3].success, res.picks[3].reason)
         self.assertEqual(res.n_success, 3)
 
-        # 2회 연속 motion_ok=True & success=False 실패 시 MAX_OBJECT_ATTEMPTS(2)에 도달해 missed_spots 블랙리스트
+        # until_deadline=False일 때: 2회 연속 motion_ok=True & success=False 실패 시 MAX_OBJECT_ATTEMPTS(2)에 도달해 블랙리스트 종료
         world2 = SimWorld()
         arm2 = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
 
@@ -286,7 +307,8 @@ class TestRoundWiring(OrchestratorTestBase):
             return world2.on_success(plan)
 
         orch2 = OracleOrchestrator(arm2, world2.vision, settings=self.settings, success_fn=fail_paper_always)
-        res2 = orch2.run_round(max_picks=5)
+        with patch_round_loop(False):
+            res2 = orch2.run_round(max_picks=5)
         self.assertEqual([p.material for p in res2.picks], ["paper", "vinyl", "plastic", "paper"], res2.log)
         self.assertEqual(res2.stop_reason, "남은 대상 없음")
         self.assertEqual(res2.n_success, 2)
@@ -315,13 +337,14 @@ class TestRoundWiring(OrchestratorTestBase):
         self.assertEqual(res.stop_reason, "목표 3개 성공 완료")
 
     def test_total_attempt_cap_counts_failures(self):
-        # 계속 실패하면 성공이 없어도 총 시도 상한(max_picks × MAX_OBJECT_ATTEMPTS)에서 끝난다(물체가 남아 있어도)
+        # until_deadline=False(옛 총 시도 상한): 계속 실패하면 성공이 없어도 max_picks × MAX_OBJECT_ATTEMPTS에서 끝난다
         from dofbot_hybrid.orch_settings import MAX_OBJECT_ATTEMPTS
 
         world = SimWorld()
         arm = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
         orch = OracleOrchestrator(arm, world.vision, settings=self.settings, success_fn=lambda _p: False)
-        res = orch.run_round(max_picks=1)
+        with patch_round_loop(False):
+            res = orch.run_round(max_picks=1)
         self.assertEqual(len(res.picks), 1 * MAX_OBJECT_ATTEMPTS, res.log)
         self.assertEqual(res.n_success, 0)
         self.assertEqual(res.stop_reason, f"실패 포함 총 시도 {MAX_OBJECT_ATTEMPTS}회 도달(성공 0개)")
@@ -461,6 +484,122 @@ class TestRoundWiring(OrchestratorTestBase):
         cache.store(dummy_frame, v_batch, {"paper"})
         darm.move_stream([(0.0,) * 6], [500])
         self.assertIsNone(cache.frame)
+
+
+class TestRoundLoopUntilDeadline(OrchestratorTestBase):
+    """`round_loop.until_deadline=True` 새 규칙: 시간 초과·대상 없음 전 무한 루프, 제외 초기화, 고정 시계 안전."""
+
+    def test_until_deadline_ignores_total_attempt_cap_and_stops_on_deadline(self):
+        from dofbot_hybrid.orch_settings import MAX_OBJECT_ATTEMPTS
+
+        world = SimWorld(SCENE[:1])
+        arm = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
+        settings = replace(self.settings, time_limit_s=180.0)
+        now = {"t": 0.0}
+
+        def fail_and_advance(_plan):
+            now["t"] += 40.0
+            return False
+
+        orch = OracleOrchestrator(
+            arm, world.vision, settings=settings, success_fn=fail_and_advance, clock=lambda: now["t"]
+        )
+        res = orch.run_round(max_picks=1)
+        self.assertGreater(len(res.picks), 1 * MAX_OBJECT_ATTEMPTS, res.log)
+        self.assertEqual(res.n_success, 0)
+        self.assertNotIn("실패 포함 총 시도", res.stop_reason)
+        self.assertTrue("시간 제한" in res.stop_reason or "엔드게임 보호" in res.stop_reason, res.stop_reason)
+
+    def test_until_deadline_resets_exclusions_and_retries_after_all_excluded(self):
+        world = SimWorld(SCENE[:1])
+        arm = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
+        now = {"t": 0.0}
+        attempts = {"n": 0}
+
+        def fail_twice_then_ok(plan):
+            attempts["n"] += 1
+            now["t"] += 1.0
+            if attempts["n"] <= 2:
+                return False
+            return world.on_success(plan)
+
+        orch = OracleOrchestrator(
+            arm, world.vision, settings=self.settings, success_fn=fail_twice_then_ok, clock=lambda: now["t"]
+        )
+        res = orch.run_round(max_picks=1)
+        self.assertEqual(res.n_success, 1, res.log)
+        self.assertEqual(res.stop_reason, "목표 1개 성공 완료")
+        self.assertEqual(len(res.picks), 3)
+        self.assertTrue(any("제외 기억 초기화 1회째(남은 물체가 모두 제외됨)" in line for line in res.log), res.log)
+
+    def test_until_deadline_fixed_clock_stops_without_infinite_loop_and_isolated_across_rounds(self):
+        # (a) 모두 제외됨 + 고정 시계: 1회 초기화 후 같은 시계값에서 2번째 초기화를 막아 종료, 재실행에도 격리 유지
+        world = SimWorld(SCENE[:1])
+        arm = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
+        orch = OracleOrchestrator(
+            arm, world.vision, settings=self.settings, success_fn=lambda _p: False, clock=lambda: 0.0
+        )
+        res1 = orch.run_round(max_picks=1)
+        self.assertEqual(res1.stop_reason, "남은 대상 없음")
+        self.assertEqual(sum("제외 기억 초기화" in line for line in res1.log), 1, res1.log)
+
+        # 같은 인스턴스로 2판째 실행 시 이전 판의 last_reset_clock이 누수되지 않아야 한다
+        res2 = orch.run_round(max_picks=1)
+        self.assertEqual(res2.stop_reason, "남은 대상 없음")
+        res2_only_log = res2.log[len(res1.log):]
+        self.assertEqual(sum("제외 기억 초기화" in line for line in res2_only_log), 1, res2_only_log)
+
+        # (b) 모두 계획 불가 + 고정 시계: 1회 초기화 후 무한 반복 없이 종료
+        wide = replace(SCENE[0], width_cm=8.0, length_cm=8.0)
+        arm_wide = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
+        orch_wide = OracleOrchestrator(arm_wide, lambda: [wide], settings=self.settings, clock=lambda: 0.0)
+        res_wide = orch_wide.run_round(max_picks=1)
+        self.assertEqual(res_wide.stop_reason, "계획 가능한 대상 없음")
+        self.assertEqual(sum("제외 기억 초기화" in line for line in res_wide.log), 1, res_wide.log)
+
+    def test_successful_placement_releases_only_plan_missed_spots(self):
+        from dofbot_hybrid.round_runner import PickResult, _RoundMemory
+        from dofbot_hybrid.stage_plan import plan_pick
+
+        orch, _, _, _ = self.make(recorder=False, time_scale=FAST_SCALE)
+        plan = plan_pick(SCENE[0], SCENE, self.settings.park_pose_deg, self.settings)
+        mem = _RoundMemory()
+        spot_plan = ("vinyl", 1, 2)
+        spot_exec = ("plastic", 3, 4)
+        mem.plan_missed_spots.add(spot_plan)
+        mem.plan_failures[spot_plan] = 2
+        mem.missed_spots.update((spot_plan, spot_exec))
+
+        res = PickResult(
+            success=True,
+            track_id=SCENE[0].track_id,
+            material=SCENE[0].material,
+            reason="완료",
+            moves_done=1,
+            moves_total=1,
+            motion_ok=True,
+        )
+        stop_reason = orch._record_outcome(plan, res, mem)
+        self.assertEqual(stop_reason, "")
+        self.assertNotIn(spot_plan, mem.missed_spots)
+        self.assertNotIn(spot_plan, mem.plan_missed_spots)
+        self.assertEqual(mem.plan_failures, {})
+        self.assertIn(spot_exec, mem.missed_spots)
+
+    def test_until_deadline_stops_immediately_when_no_visible_candidates(self):
+        arm_empty = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
+        orch_empty = OracleOrchestrator(arm_empty, lambda: [], settings=self.settings)
+        res_empty = orch_empty.run_round(max_picks=1)
+        self.assertEqual(res_empty.stop_reason, "남은 대상 없음")
+        self.assertFalse(any("제외 기억 초기화" in line for line in res_empty.log), res_empty.log)
+
+        sx, sy = self.settings.sheet_centers_cm["paper"]
+        on_sheet = replace(SCENE[0], x_cm=sx, y_cm=sy)
+        arm_sheet = SimulatedArm(self.settings.park_pose_deg, time_scale=FAST_SCALE)
+        orch_sheet = OracleOrchestrator(arm_sheet, lambda: [on_sheet], settings=self.settings)
+        res_sheet = orch_sheet.run_round(max_picks=1)
+        self.assertEqual(res_sheet.stop_reason, "남은 대상 없음")
+        self.assertFalse(any("제외 기억 초기화" in line for line in res_sheet.log), res_sheet.log)
 
 
 if __name__ == "__main__":

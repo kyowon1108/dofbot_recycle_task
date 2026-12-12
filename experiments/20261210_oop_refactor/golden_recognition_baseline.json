@@ -1,0 +1,581 @@
+{
+  "backend": "yolo",
+  "frames": [
+    {
+      "episode": "20261207_184314_paper",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.965,
+          "grasp_yaw_deg": -142.3,
+          "height_cm": 6.36,
+          "known_object": "",
+          "length_cm": 7.46,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 6.75,
+          "x_cm": -12.34,
+          "y_cm": 17.89
+        },
+        {
+          "confidence": 0.964,
+          "grasp_yaw_deg": -59.33,
+          "height_cm": 4.5,
+          "known_object": "",
+          "length_cm": 14.19,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 6.53,
+          "x_cm": 9.73,
+          "y_cm": 10.91
+        },
+        {
+          "confidence": 0.962,
+          "grasp_yaw_deg": -152.93,
+          "height_cm": 3.95,
+          "known_object": "",
+          "length_cm": 9.03,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 4.32,
+          "x_cm": 7.03,
+          "y_cm": 19.03
+        },
+        {
+          "confidence": 0.946,
+          "grasp_yaw_deg": -136.79,
+          "height_cm": 3.44,
+          "known_object": "",
+          "length_cm": 5.23,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 4,
+          "width_cm": 4.62,
+          "x_cm": 2.89,
+          "y_cm": 13.63
+        }
+      ],
+      "sha256": "dfcb9dffd3ef3caef0ed9c083a49f230c70f65d8843e7b74c171068beee16abd"
+    },
+    {
+      "episode": "20261207_193236_vinyl",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.962,
+          "grasp_yaw_deg": -160.64,
+          "height_cm": 4.5,
+          "known_object": "",
+          "length_cm": 14.13,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 7.16,
+          "x_cm": 9.13,
+          "y_cm": 20.76
+        },
+        {
+          "confidence": 0.946,
+          "grasp_yaw_deg": -87.66,
+          "height_cm": 5.3,
+          "known_object": "",
+          "length_cm": 5.98,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 5.7,
+          "x_cm": -6.95,
+          "y_cm": 20.23
+        },
+        {
+          "confidence": 0.94,
+          "grasp_yaw_deg": -1.51,
+          "height_cm": 3.56,
+          "known_object": "",
+          "length_cm": 5.17,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 4.77,
+          "x_cm": -6.03,
+          "y_cm": 10.6
+        },
+        {
+          "confidence": 0.937,
+          "grasp_yaw_deg": -91.36,
+          "height_cm": 3.77,
+          "known_object": "",
+          "length_cm": 8.95,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 4,
+          "width_cm": 4.13,
+          "x_cm": 2.72,
+          "y_cm": 14.2
+        }
+      ],
+      "sha256": "8c2fd85b1ffc71c4f40212e52417a831004cc88cc54fd27506873909af19a45d"
+    },
+    {
+      "episode": "20261207_193307_plastic",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.953,
+          "grasp_yaw_deg": -14.59,
+          "height_cm": 4.5,
+          "known_object": "",
+          "length_cm": 13.96,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 7.03,
+          "x_cm": 10.59,
+          "y_cm": 11.4
+        },
+        {
+          "confidence": 0.949,
+          "grasp_yaw_deg": -86.99,
+          "height_cm": 5.24,
+          "known_object": "",
+          "length_cm": 5.95,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 5.64,
+          "x_cm": -6.87,
+          "y_cm": 20.22
+        },
+        {
+          "confidence": 0.941,
+          "grasp_yaw_deg": -91.36,
+          "height_cm": 3.77,
+          "known_object": "",
+          "length_cm": 8.96,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 4.13,
+          "x_cm": 2.72,
+          "y_cm": 14.2
+        },
+        {
+          "confidence": 0.94,
+          "grasp_yaw_deg": -1.51,
+          "height_cm": 3.56,
+          "known_object": "",
+          "length_cm": 5.25,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 4,
+          "width_cm": 4.77,
+          "x_cm": -6.03,
+          "y_cm": 10.56
+        }
+      ],
+      "sha256": "aabc14f40a5d4bc6f659c0e1e85c5cc2e01dafe3b41f271209309fad4cca37e9"
+    },
+    {
+      "episode": "20261208_145802_paper",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.968,
+          "grasp_yaw_deg": -41.47,
+          "height_cm": 4.28,
+          "known_object": "",
+          "length_cm": 8.58,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 5.68,
+          "x_cm": -11.0,
+          "y_cm": 17.34
+        },
+        {
+          "confidence": 0.946,
+          "grasp_yaw_deg": -130.44,
+          "height_cm": 3.61,
+          "known_object": "",
+          "length_cm": 5.23,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 4.84,
+          "x_cm": 4.69,
+          "y_cm": 10.04
+        }
+      ],
+      "sha256": "6064d87963927d0fffc5e85b260fa44d2e385809f01bc0d3f010a0dcbbaf9b72"
+    },
+    {
+      "episode": "20261208_145340_vinyl",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.97,
+          "grasp_yaw_deg": -59.39,
+          "height_cm": 6.2,
+          "known_object": "",
+          "length_cm": 6.87,
+          "material": "plastic",
+          "posture": "standing",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 6.49,
+          "x_cm": 7.45,
+          "y_cm": 17.83
+        },
+        {
+          "confidence": 0.969,
+          "grasp_yaw_deg": -51.21,
+          "height_cm": 4.37,
+          "known_object": "",
+          "length_cm": 8.54,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 5.8,
+          "x_cm": -10.88,
+          "y_cm": 19.95
+        },
+        {
+          "confidence": 0.963,
+          "grasp_yaw_deg": -112.42,
+          "height_cm": 4.5,
+          "known_object": "",
+          "length_cm": 13.39,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 6.75,
+          "x_cm": -5.69,
+          "y_cm": 9.98
+        },
+        {
+          "confidence": 0.957,
+          "grasp_yaw_deg": -67.18,
+          "height_cm": 3.84,
+          "known_object": "",
+          "length_cm": 8.95,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 4,
+          "width_cm": 4.21,
+          "x_cm": -1.2,
+          "y_cm": 17.34
+        },
+        {
+          "confidence": 0.944,
+          "grasp_yaw_deg": -91.51,
+          "height_cm": 3.59,
+          "known_object": "",
+          "length_cm": 5.26,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 5,
+          "width_cm": 4.82,
+          "x_cm": 4.6,
+          "y_cm": 10.02
+        }
+      ],
+      "sha256": "d78d974f207f1db8e8167e8858f6bce3e7e652c2c13c44af7a41c2aa2ae417df"
+    },
+    {
+      "episode": "20261208_145510_plastic",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.971,
+          "grasp_yaw_deg": -59.39,
+          "height_cm": 6.2,
+          "known_object": "",
+          "length_cm": 6.8,
+          "material": "plastic",
+          "posture": "standing",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 6.45,
+          "x_cm": 7.41,
+          "y_cm": 17.82
+        },
+        {
+          "confidence": 0.968,
+          "grasp_yaw_deg": -41.72,
+          "height_cm": 4.24,
+          "known_object": "",
+          "length_cm": 8.58,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 5.64,
+          "x_cm": -11.0,
+          "y_cm": 17.35
+        },
+        {
+          "confidence": 0.96,
+          "grasp_yaw_deg": -66.36,
+          "height_cm": 3.87,
+          "known_object": "",
+          "length_cm": 8.99,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 4.24,
+          "x_cm": -1.16,
+          "y_cm": 17.32
+        },
+        {
+          "confidence": 0.946,
+          "grasp_yaw_deg": -95.07,
+          "height_cm": 3.49,
+          "known_object": "",
+          "length_cm": 5.42,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 4,
+          "width_cm": 4.69,
+          "x_cm": 4.65,
+          "y_cm": 9.99
+        }
+      ],
+      "sha256": "20b32f182da5270a07f33e0b8304172b4c8bb85da12c294087547956c2cc8149"
+    },
+    {
+      "episode": "20261209_010546_paper",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.968,
+          "grasp_yaw_deg": -134.0,
+          "height_cm": 4.5,
+          "known_object": "",
+          "length_cm": 12.96,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 6.9,
+          "x_cm": -3.42,
+          "y_cm": 15.42
+        },
+        {
+          "confidence": 0.964,
+          "grasp_yaw_deg": -148.23,
+          "height_cm": 3.77,
+          "known_object": "",
+          "length_cm": 9.7,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 4.13,
+          "x_cm": -16.24,
+          "y_cm": 16.67
+        },
+        {
+          "confidence": 0.933,
+          "grasp_yaw_deg": -2.39,
+          "height_cm": 3.54,
+          "known_object": "",
+          "length_cm": 4.93,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 4.74,
+          "x_cm": 0.71,
+          "y_cm": 21.73
+        }
+      ],
+      "sha256": "26fa826e796368fe553b811154f1e7cbc03657d50200297fb43cc7cd3d4be11b"
+    },
+    {
+      "episode": "20261209_010506_vinyl",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.964,
+          "grasp_yaw_deg": -147.61,
+          "height_cm": 3.75,
+          "known_object": "",
+          "length_cm": 9.55,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 4.12,
+          "x_cm": -16.24,
+          "y_cm": 16.68
+        },
+        {
+          "confidence": 0.96,
+          "grasp_yaw_deg": -25.78,
+          "height_cm": 4.5,
+          "known_object": "",
+          "length_cm": 12.79,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 7.39,
+          "x_cm": 9.88,
+          "y_cm": 10.15
+        },
+        {
+          "confidence": 0.94,
+          "grasp_yaw_deg": -1.49,
+          "height_cm": 3.6,
+          "known_object": "",
+          "length_cm": 5.0,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 4.82,
+          "x_cm": 0.73,
+          "y_cm": 21.66
+        }
+      ],
+      "sha256": "28a7c99ef3f11a609b002ac53a23681ad41acc78e3ecd1c0cc7de59b38b7f7fc"
+    },
+    {
+      "episode": "20261209_010726_plastic",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.963,
+          "grasp_yaw_deg": -148.62,
+          "height_cm": 3.88,
+          "known_object": "",
+          "length_cm": 9.7,
+          "material": "plastic",
+          "posture": "lying",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 4.25,
+          "x_cm": -16.27,
+          "y_cm": 16.62
+        },
+        {
+          "confidence": 0.953,
+          "grasp_yaw_deg": -179.66,
+          "height_cm": 4.5,
+          "known_object": "",
+          "length_cm": 13.31,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 7.17,
+          "x_cm": 9.65,
+          "y_cm": 10.21
+        },
+        {
+          "confidence": 0.935,
+          "grasp_yaw_deg": -3.22,
+          "height_cm": 3.57,
+          "known_object": "",
+          "length_cm": 5.07,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 4.78,
+          "x_cm": 6.0,
+          "y_cm": 16.62
+        }
+      ],
+      "sha256": "d7d22e08d2d16400e4f4cf3e1f0517bec737052ff29d8be6e01c79b979393d15"
+    },
+    {
+      "episode": "20261209_161703_plastic",
+      "index": 0,
+      "objects": [
+        {
+          "confidence": 0.965,
+          "grasp_yaw_deg": -135.56,
+          "height_cm": 6.2,
+          "known_object": "",
+          "length_cm": 6.94,
+          "material": "plastic",
+          "posture": "inverted",
+          "source": "yolo_v10",
+          "track_id": 1,
+          "width_cm": 6.21,
+          "x_cm": -14.07,
+          "y_cm": 15.69
+        },
+        {
+          "confidence": 0.953,
+          "grasp_yaw_deg": -51.55,
+          "height_cm": 8.4,
+          "known_object": "",
+          "length_cm": 5.54,
+          "material": "plastic",
+          "posture": "standing",
+          "source": "yolo_v10",
+          "track_id": 2,
+          "width_cm": 4.09,
+          "x_cm": 5.19,
+          "y_cm": 13.67
+        },
+        {
+          "confidence": 0.952,
+          "grasp_yaw_deg": -20.23,
+          "height_cm": 2.55,
+          "known_object": "",
+          "length_cm": 14.51,
+          "material": "vinyl",
+          "posture": "flat",
+          "source": "yolo_v10",
+          "track_id": 3,
+          "width_cm": 6.98,
+          "x_cm": -3.11,
+          "y_cm": 12.46
+        },
+        {
+          "confidence": 0.938,
+          "grasp_yaw_deg": -4.66,
+          "height_cm": 3.72,
+          "known_object": "",
+          "length_cm": 5.32,
+          "material": "paper",
+          "posture": "mound",
+          "source": "yolo_v10",
+          "track_id": 4,
+          "width_cm": 4.98,
+          "x_cm": 7.21,
+          "y_cm": 22.92
+        }
+      ],
+      "sha256": "464fea83ccb2f3e35f612e3152b1cf1315dbbd46ab7df6cffd070503ee41f7af"
+    }
+  ],
+  "latent_mode": "assist",
+  "schema": 1
+}

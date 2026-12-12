@@ -55,6 +55,11 @@ _BOX_SUPPORT = (
 
 _RIBBON_C_CM = tuple(float(v) for v in load_ribbon_pose()["robot"]["C_cm"])
 
+
+def ribbon_camera_center_cm() -> tuple[float, ...]:
+    """보정 교체 후 무효화되는 설정 캐시에서 현재 충돌 검사 기준점을 읽는다."""
+    return tuple(float(v) for v in load_ribbon_pose()["robot"]["C_cm"])
+
 # `_cylinder_clearance`가 호출마다 새로 만들던 방향 배열과 같은 값의 상수(방위 17칸 x 고도 19칸 = 323칸)
 _CYL_TH = np.radians(np.arange(-80, 81, 10))
 _CYL_COS_TH, _CYL_SIN_TH = np.cos(_CYL_TH), np.sin(_CYL_TH)
@@ -364,7 +369,7 @@ def check_segment(
     fail_top = pts_cm[:, :, 2].max(axis=1) > TOP_CM
     seg_start = pts_cm[:, :-1]
     seg_pts = seg_start[:, :, None, :] + (pts_cm[:, 1:] - seg_start)[:, :, None, :] * _SEG_FRACS[:, None]
-    cam_d = np.concatenate((seg_pts.reshape(n_samples, -1, 3), pts_cm[:, -1:]), axis=1) - _CAM_PT
+    cam_d = np.concatenate((seg_pts.reshape(n_samples, -1, 3), pts_cm[:, -1:]), axis=1) - ribbon_camera_center_cm()
     cam_gap = np.sqrt((cam_d[:, :, 0] * cam_d[:, :, 0] + cam_d[:, :, 1] * cam_d[:, :, 1]) + cam_d[:, :, 2] * cam_d[:, :, 2]).min(axis=1)
     fail_cam = cam_gap < CAM_CLEAR_CM
 
@@ -495,6 +500,7 @@ def check_rim_insertion_path(
     cup_height_cm: float,
     profile: str = "conservative",
     neighbors: Sequence[Obstacle] = (),
+    cup_ends_cm: Optional[Tuple[Tuple[float, float], Tuple[float, float], float, float]] = None,
 ) -> SafetyReport:
     """개구부 림 삽입 경로(pre_insert → open → closed)를 컵의 막힌 바닥 금지 영역과 함께 검증한다."""
     ax_x = float(mouth_xy_cm[0]) - float(bottom_xy_cm[0])
@@ -507,10 +513,19 @@ def check_rim_insertion_path(
         vx, vy = float(p1[0] - p0[0]) * 100.0, float(p1[1] - p0[1]) * 100.0
         if vx * ux + vy * uy > 0.15:
             return SafetyReport(False, "림 삽입 방향이 개구부 안쪽(-axis)과 반대임", 1, 0.0, 0.0, 0.0, 0.0, 0.0, profile)
+        if cup_ends_cm is not None:
+            bot_end, _mouth_end, bot_r, _mouth_r = cup_ends_cm
+            shell_x = float(bot_end[0]) + 0.8 * ux
+            shell_y = float(bot_end[1]) + 0.8 * uy
+            shell_r = round(min(1.8, max(1.0, float(bot_r) * 0.72)), 2)
+        else:
+            shell_x = float(bottom_xy_cm[0]) - 0.8 * ux
+            shell_y = float(bottom_xy_cm[1]) - 0.8 * uy
+            shell_r = 1.6
         bottom_shell = Obstacle(
-            x_cm=float(bottom_xy_cm[0]) - 0.8 * ux,
-            y_cm=float(bottom_xy_cm[1]) - 0.8 * uy,
-            radius_cm=1.6,
+            x_cm=shell_x,
+            y_cm=shell_y,
+            radius_cm=shell_r,
             height_cm=float(cup_height_cm),
             name="cup_closed_bottom",
         )
@@ -566,7 +581,7 @@ def spot_visible_fraction(
     base_pts = np.vstack([np.column_stack([ring, np.zeros(len(ring))]), np.column_stack([ring, np.full(len(ring), h_b)])])
     parts.append(base_pts)
 
-    cam = np.asarray(_RIBBON_C_CM if cam_pos_cm is None else cam_pos_cm, dtype=float).ravel()
+    cam = np.asarray(ribbon_camera_center_cm() if cam_pos_cm is None else cam_pos_cm, dtype=float).ravel()
     projected_parts = []
     for pts in parts:
         dz = np.maximum(cam[2] - pts[:, 2:3], 1.0)

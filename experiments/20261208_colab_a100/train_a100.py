@@ -506,7 +506,7 @@ def score_ood(logits_mat: np.ndarray, Z: np.ndarray, stats: Dict[str, np.ndarray
     dists = []
     for c in range(3):
         d = Z_n - means64[c]
-        dists.append(np.einsum("nd,dd,nd->n", d, inv_cov, d))
+        dists.append(np.einsum("ni,ij,nj->n", d, inv_cov, d))
     maha = -np.min(np.stack(dists, axis=1), axis=1).astype(np.float32)
 
     return {

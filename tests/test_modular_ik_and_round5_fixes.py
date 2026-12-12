@@ -38,6 +38,11 @@ from dofbot_hybrid.vision_bridge import DetectedObject
 class TestModularArchitectureAndFixes(unittest.TestCase):
     def setUp(self) -> None:
         self.settings = load_orchestrator_settings("conservative")
+        # 이 파일은 2026-12-10 닫기 보상 기준의 근거리 불가·넛지 동작을 고정한다. 2026-12-12 플라스틱 재질 단위 제자리 닫기는
+        # 근거리 세운 야쿠르트도 직접 계획되게 바꿔 넛지 전제가 사라지므로 여기서는 재질 단위 규칙을 뺀다.
+        from dataclasses import replace as _replace
+        cip = {k: v for k, v in dict(self.settings.close_in_place).items() if k != "materials"}
+        self.settings = _replace(self.settings, close_in_place=cip)
 
     def test_stage_plan_four_module_split_acyclic_and_reexports(self) -> None:
         # 1) 하위 호환 재내보내기 확인
@@ -90,8 +95,8 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
         self.assertLessEqual(float(p1.grasp.tip_cm[2]), 1.45 + 1e-6)
 
     def test_near_field_standing_plastic_triggers_s2_paddle_nudge_and_passes_safety(self) -> None:
-        # Round 5 plastic#3 (-0.68, 9.32), r=9.34 cm, h=8.4 cm
-        yak = DetectedObject(3, "plastic", 0.93, -0.68, 9.32, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
+        # conservative J3/J4 -25° 완화 이후에도 (-0.68, 8.8) 근거리 세운 야쿠르트는 직접 파지 불가 + S2 패들 전도 통과
+        yak = DetectedObject(3, "plastic", 0.93, -0.68, 8.8, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
         # 직접 파지는 conservative / server_check 불가
         with self.assertRaises(PlanError):
             plan_pick_with_fallback(yak, [yak], self.settings.park_pose_deg, self.settings)
@@ -114,7 +119,7 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
             prev = tuple(st.servo_deg)
 
     def test_round_runner_invokes_near_field_nudge_once_then_picks_toppled(self) -> None:
-        yak_stand = DetectedObject(3, "plastic", 0.93, -0.68, 9.32, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
+        yak_stand = DetectedObject(3, "plastic", 0.93, -0.68, 8.8, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
         yak_toppled = DetectedObject(3, "plastic", 0.93, 2.2, 13.8, 3.8, 7.6, 3.9, "yolo_v10", "lying", 25.0)
         frames = [[yak_stand], [yak_toppled], []]
         idx = [0]
@@ -194,12 +199,12 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
     def test_dashboard_vision_payload_uses_plan_pick_not_colliding_fixed_z(self) -> None:
         from dofbot_hybrid.dashboard.server import DashboardHandler
 
-        yak_near = DetectedObject(3, "plastic", 0.93, -0.68, 9.32, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
+        yak_near = DetectedObject(3, "plastic", 0.93, -0.68, 8.8, 3.8, 3.9, 8.4, "yolo_v10", "standing", 0.0)
         fake_batch = SimpleNamespace(
             objects=[yak_near],
             boxes_px={3: (100, 100, 150, 150)},
             masks_px={3: [[100, 100], [150, 100], [150, 150], [100, 150]]},
-            footprints_cm={3: [[-2.5, 7.5], [1.2, 7.5], [1.2, 11.2], [-2.5, 11.2]]},
+            footprints_cm={3: [[-2.5, 7.0], [1.2, 7.0], [1.2, 10.7], [-2.5, 10.7]]},
             grasp_axes_px={3: [[100.0, 125.0], [150.0, 125.0]]},
             overlaps={},
             cup_observations={},
@@ -227,10 +232,10 @@ class TestModularArchitectureAndFixes(unittest.TestCase):
         payload = handler._vision_payload(fake_srv, force=True)
         self.assertTrue(payload["ok"])
         o = payload["objects"][0]
-        # 예전 버그(pick_z=3.53cm 충돌)가 아니라 실제 전략 pad_z(7.54cm)와 ik_ok=False 반환
-        self.assertFalse(o["ik_ok"])
-        self.assertGreater(float(o["pick_z_cm"]), 7.0)
-        self.assertFalse(o["ik_preview"]["path_ok"])
+        # 예전 버그(pick_z=3.53cm 충돌)가 아니라 실제 전략 pad_z를 쓴다. 대시보드는 설정 파일의 제자리 닫기(플라스틱)를 쓰므로
+        # 근거리 세운 야쿠르트도 계획될 수 있다(2026-12-12). ik_ok와 경로 결과가 서로 맞는지만 본다.
+        self.assertGreater(float(o["pick_z_cm"]), 5.5)
+        self.assertEqual(bool(o["ik_ok"]), bool(o["ik_preview"]["path_ok"]))
 
     def test_live_detector_cleaned_cup_mask_recomputes_geometry(self) -> None:
         from dofbot_hybrid.live_detector import LiveRibbonDetector

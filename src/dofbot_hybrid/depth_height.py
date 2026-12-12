@@ -47,6 +47,21 @@ def fuse_height_cm(
     return round(min(max(blended, 0.5), 16.0), 2)
 
 
+def project_z0_xy_to_height_xy(
+    x0_cm: float,
+    y0_cm: float,
+    z_cm: float,
+    cam_pos_cm: Sequence[float] = (-1.765, 9.436, 40.111),
+) -> Tuple[float, float]:
+    """z=0 평면 투영점을 카메라 중심 광선을 따라 실제 높이 `z_cm` 평면 좌표로 시차 보정한다."""
+    cz = float(cam_pos_cm[2])
+    z_eff = max(0.0, min(cz - 5.0, float(z_cm)))
+    t = 1.0 - (z_eff / max(cz, 1.0))
+    rx = float(cam_pos_cm[0]) + t * (float(x0_cm) - float(cam_pos_cm[0]))
+    ry = float(cam_pos_cm[1]) + t * (float(y0_cm) - float(cam_pos_cm[1]))
+    return round(rx, 2), round(ry, 2)
+
+
 def correct_box_sidewall_width_cm(
     raw_width_cm: float,
     x_cm: float,
@@ -133,8 +148,13 @@ def fuse_cylinder_posture_log_odds(
 
     score = 0.0
     if has_depth:
-        ratio_term = (float(depth_height_cm) - 1.25 * max(0.5, float(w0_cm))) / 1.5
-        score += float(alpha_d) * max(-2.0, min(2.0, ratio_term))
+        assert depth_height_cm is not None
+        # 정립 요플레 컵(넓은 플랜지 w0>=5.7cm, 등방 aspect<=1.25, h>=5.2cm)은 야쿠르트용 1.25*w0 비율식에
+        # 넣으면 h/w≈0.91<1.25로 음수가 되어 lying으로 오판하므로 깊이 항을 중립(0.0)으로 둔다.
+        is_wide_upright_cup = float(w0_cm) >= 5.7 and float(aspect0) <= 1.25 and float(depth_height_cm) >= 5.2
+        if not is_wide_upright_cup:
+            ratio_term = (float(depth_height_cm) - 1.25 * max(0.5, float(w0_cm))) / 1.5
+            score += float(alpha_d) * max(-2.0, min(2.0, ratio_term))
     if has_visual and probs_pos is not None:
         p_stand = float(probs_pos.get("standing_cyl", 0.0)) + float(probs_pos.get("cup_upright_inv", 0.0)) + float(eps)
         p_lying = float(probs_pos.get("lying_cyl", 0.0)) + float(probs_pos.get("cup_lying", 0.0)) + float(eps)
@@ -334,7 +354,8 @@ def _infer_one(req):
         rim_band = raw_mask & (dist_t >= 1.5) & (dist_t <= 12.0) & np.isfinite(height_map)
         if int(rim_band.sum()) < 8:
             rim_band = raw_mask & (dist_t >= 0.5) & np.isfinite(height_map)
-        if int(rim_band.sum()) > 0:
+        # 무효 깊이(valid_depth=False)의 높이 피크는 림 근거가 아니다(D1.5 림 힌트 누수 차단).
+        if valid_depth and int(rim_band.sum()) > 0:
             rvals = height_map[rim_band]
             rth = float(np.nanpercentile(rvals, 85.0))
             rys, rxs = np.where(rim_band & (height_map >= rth))
@@ -342,7 +363,12 @@ def _infer_one(req):
                 bi = int(np.argmax(height_map[rys, rxs]))
                 py, px = int(rys[bi]), int(rxs[bi])
                 if np.isfinite(x_rob_z0[py, px]) and np.isfinite(y_rob_z0[py, px]):
-                    entry["rim_world_xy_cm"] = [round(float(x_rob_z0[py, px]), 2), round(float(y_rob_z0[py, px]), 2)]
+                    cz = float(c_rob[2])
+                    z_rim = max(0.0, min(cz - 5.0, float(height_map[py, px])))
+                    t_rim = 1.0 - (z_rim / max(cz, 1.0))
+                    rx_rim = float(c_rob[0]) + t_rim * (float(x_rob_z0[py, px]) - float(c_rob[0]))
+                    ry_rim = float(c_rob[1]) + t_rim * (float(y_rob_z0[py, px]) - float(c_rob[1]))
+                    entry["rim_world_xy_cm"] = [round(rx_rim, 2), round(ry_rim, 2)]
                     entry["rim_height_cm"] = round(float(height_map[py, px]), 2)
         details[str(tid)] = entry
     return details
@@ -394,6 +420,7 @@ class _MoGePersistentWorker:
     """MoGe-2 상주 stdin/stdout JSON 워커 (모델 콜드 로드 제거)."""
 
     def __init__(self, python_bin: Path, moge_repo: Path, load_timeout_s: float = 45.0) -> None:
+        import collections
         import os
 
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PYTHONUNBUFFERED": "1"}
@@ -409,9 +436,11 @@ class _MoGePersistentWorker:
         )
         self._finalizer = weakref.finalize(self, _stop_moge_proc, self.proc)
         self._lines: queue.Queue[Optional[str]] = queue.Queue()
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=20)
         self._lock = threading.Lock()
         self._next_id = 0
         threading.Thread(target=self._pump, daemon=True).start()
+        threading.Thread(target=self._pump_stderr, daemon=True).start()
         ready = self._read_reply(load_timeout_s)
         if ready.get("event") != "ready":
             self.close()
@@ -422,6 +451,17 @@ class _MoGePersistentWorker:
         for line in self.proc.stdout:
             self._lines.put(line)
         self._lines.put(None)
+
+    def _pump_stderr(self) -> None:
+        if self.proc.stderr is None:
+            return
+        try:
+            for line in self.proc.stderr:
+                s = line.rstrip()
+                if s:
+                    self._stderr_tail.append(s)
+        except (OSError, ValueError):
+            pass
 
     def _read_reply(self, timeout_s: float) -> Dict[str, Any]:
         import time
@@ -516,9 +556,14 @@ def estimate_moge2_scene_details(
     moge_repo: Path = DEFAULT_MOGE_REPO,
     resolution_level: int = 5,
     timeout_s: float = 45.0,
+    deadline_monotonic: Optional[float] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Virtual Nadir 정규화 + 상주 MoGe-2-ViTB 워커로 물체별 깊이 높이 및 림 피크 좌표를 추정한다."""
+    import time
+
     if not Path(python_bin).exists() or not objects:
+        return {}
+    if deadline_monotonic is not None and (float(deadline_monotonic) - time.monotonic()) <= 1.5:
         return {}
     calib = dict(calib_dict) if calib_dict is not None else _default_calib_payload()
     key = (str(python_bin), str(moge_repo))
@@ -529,13 +574,21 @@ def estimate_moge2_scene_details(
         "calib": calib,
     }
     for attempt in range(2):
+        rem = (float(deadline_monotonic) - time.monotonic()) if deadline_monotonic is not None else float(timeout_s)
+        if deadline_monotonic is not None and rem <= (1.5 if attempt == 0 else 2.5):
+            return {}
+        eff_timeout = min(float(timeout_s), max(0.5, rem)) if deadline_monotonic is not None else float(timeout_s)
         try:
             with _MOGE_WORKERS_LOCK:
                 wk = _MOGE_WORKERS.get(key)
                 if wk is None or not wk.alive:
-                    wk = _MoGePersistentWorker(Path(python_bin), Path(moge_repo), load_timeout_s=timeout_s)
+                    wk = _MoGePersistentWorker(Path(python_bin), Path(moge_repo), load_timeout_s=eff_timeout)
                     _MOGE_WORKERS[key] = wk
-            return wk.infer(payload, timeout_s=timeout_s)
+            rem_infer = (float(deadline_monotonic) - time.monotonic()) if deadline_monotonic is not None else float(timeout_s)
+            if deadline_monotonic is not None and rem_infer <= 0.5:
+                return {}
+            eff_infer_timeout = min(float(timeout_s), max(0.5, rem_infer)) if deadline_monotonic is not None else float(timeout_s)
+            return wk.infer(payload, timeout_s=eff_infer_timeout)
         except Exception:
             with _MOGE_WORKERS_LOCK:
                 dead = _MOGE_WORKERS.pop(key, None)

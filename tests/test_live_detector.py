@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import math
 import unittest
+from pathlib import Path
 
+import pytest
+
+from dofbot_hybrid.config import load_task_spec
 from dofbot_hybrid.live_detector import _compute_footprint_overlaps, analyze_cup_observation, estimate_height_and_posture
 from dofbot_hybrid.orchestrator import load_orchestrator_settings, select_candidates
 from dofbot_hybrid.vision_bridge import DetectedObject
+
+
+@pytest.fixture(autouse=True)
+def _nadir_calibration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """기존 정지 사진·합성 마스크는 작성 당시 직하방 보정에서 해석한다."""
+    path = Path(__file__).resolve().parents[1] / "configs/calib/ribbon_pose_nadir_20261207.json"
+    pose = json.loads(path.read_text(encoding="utf-8"))
+    monkeypatch.setattr("dofbot_hybrid.live_detector.load_ribbon_pose", lambda: pose)
 
 
 class TestLiveDetectorGeometry(unittest.TestCase):
@@ -37,7 +50,8 @@ class TestLiveDetectorGeometry(unittest.TestCase):
 
         p_vinyl, h_vinyl = estimate_height_and_posture("vinyl", -3.3, 20.0, 6.6, 14.0, (0.0, 1.0), cam)
         self.assertEqual(p_vinyl, "flat")
-        self.assertTrue(1.5 <= h_vinyl <= 2.6)
+        # 2026-12-10 사용자 실측: 투명 비닐 봉지 중앙 4.5cm(task_spec.json height_rules.vinyl.measured_height_cm)
+        self.assertAlmostEqual(h_vinyl, float(load_task_spec()["height_rules"]["vinyl"]["measured_height_cm"]))
 
     def test_footprint_overlaps_and_clearance(self):
         fps = {
@@ -117,6 +131,9 @@ class TestLiveDetectorGeometry(unittest.TestCase):
         from dofbot_hybrid.orchestrator import HardwareArm, OracleOrchestrator, plan_pick
 
         st = load_orchestrator_settings(profile="conservative")
+        # 보상 닫기 /joints 경로 검사: 재질 단위 제자리 닫기(2026-12-12)를 뺀 설정
+        from dataclasses import replace as _replace
+        st = _replace(st, close_in_place={k: v for k, v in dict(st.close_in_place).items() if k != "materials"})
         paper = DetectedObject(3, "paper", 0.95, 2.9, 14.0, 4.5, 4.8, 3.4, "yolo_v10", "mound", 0.0)
         plan = plan_pick(paper, [paper], st.park_pose_deg, st)
 
@@ -524,7 +541,10 @@ class TestLiveDetectorGeometry(unittest.TestCase):
             allow_rim_pinch=True,
         )
         self.assertIsNotNone(strat)
-        self.assertEqual(strat.grasp_primitive, "taper_body_enclose")
+        # 2026-12-11 사용자 규칙(lying_cup_orientation): 바닥(빨간 원)이 팔 쪽인 누운 컵은 바닥 끝 감싸기부터 시도한다.
+        self.assertIn(strat.grasp_primitive, ("lying_bottom_enclose", "taper_body_enclose"))
+        if obs.approach_delta_deg is not None and obs.approach_delta_deg >= 140.0:
+            self.assertEqual(strat.grasp_primitive, "lying_bottom_enclose")
 
     def test_white_plastic_cup_on_unoccupied_orange_sheet_not_filtered(self) -> None:
         import cv2
