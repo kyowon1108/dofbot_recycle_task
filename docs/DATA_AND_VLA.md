@@ -1,5 +1,7 @@
 # 고속 데이터 수집 & Colab/H100 학습 & M4 Pro MPS 추론 가이드 (`DATA_AND_VLA.md`)
 
+> **상태(2026-12-12)**: 이 문서의 SmolVLA/ACT 경로는 시험 본선에 연결돼 있지 않다. 실기 판은 규칙 기반 Oracle 실행기로 돌고([ARCHITECTURE.md 5절](ARCHITECTURE.md#5-현행-실기-파이프라인-2026-12-12-기준)), 실기 녹화(`datasets/real_raw/*/frames.pkl`, 10Hz 관절·명령·리본/손목 JPEG)는 아래 형식으로 계속 쌓인다. Colab은 2026-12-12에 SAM3 원격 추론 예비 서버(T4)로도 시험했다. 결과는 ARCHITECTURE 5.1에 있다.
+
 ## 1. 데이터셋 규격 (LeRobot v3.0 호환)
 
 기존 `dofbot-team/data/lkw/lerobot/sim_small_v1` (`336` 에피소드, `115,946` 프레임, `10fps`)과 호환되도록 스키마를 통일한다:
