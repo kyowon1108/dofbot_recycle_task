@@ -1439,6 +1439,7 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
         raise SystemExit("오류: 실기 팔 구동을 위해서는 --approved 플래그가 필요합니다.")
 
     st = load_orchestrator_settings(profile=args.profile, n_objects=args.n_objects)
+    st = replace(st, test2_carton_grasp=bool(args.test2))
     if args.proposal_backend == "yolo_clip" and bool(
             (load_json_config("vision.json").get("yolo_clip_detector_judgment_final") or {}).get("enabled", False)):
         # Test2: 재질은 검출기 안의 CLIP 판정이 최종. 선택 단계의 두 번째 CLIP 재판정(중복 호출·덮어쓰기)을 끈다.
@@ -1475,6 +1476,7 @@ def _run_real_round(decisions: RoundDecisionLog) -> int:
         "supports_token_scores": bool(getattr(classifier, "supports_token_scores", False)),
         "vlm_other_policy": args.vlm_other_policy,
         "test2_policy": args.test2_policy,
+        "test2_carton_grasp": st.test2_carton_grasp,
         "active_peek_requested": bool(args.enable_active_peek),
         "allow_reposition": bool(args.allow_reposition),
         "allow_rim_pinch": bool(args.allow_rim_pinch),

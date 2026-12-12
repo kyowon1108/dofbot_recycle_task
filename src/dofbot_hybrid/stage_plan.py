@@ -23,7 +23,9 @@ from dataclasses import replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .grasp_policies import LyingCupPlacePolicy, PaperPackPolicy, TargetApproachGuard, VinylGraspGuardPolicy
-from .grasp_strategy import GraspTargetSpec, is_named_task1_object, select_grasp_strategy, task1_grasp_candidates
+from .grasp_strategy import (
+    GraspTargetSpec, carton_inner_candidates, is_named_task1_object, select_grasp_strategy, task1_grasp_candidates,
+)
 from .ik_pair_solver import (
     soft_ball_pad_cap_cm,
     _close_in_place,
@@ -222,10 +224,19 @@ def plan_pick(
         if min_tilt is not None:
             plan, spec = min_tilt
         else:
-            try:
-                plan = _plan_with_spec(target, others, target_obs, start_servo, settings, spec)
-            except PlanError as exc:
-                tried.append((spec.grasp_primitive, exc))
+            choices = (spec,)
+            if settings.test2_carton_grasp and spec.grasp_primitive == "center_enclose" and PaperPackPolicy.is_lying_pack(target):
+                choices += carton_inner_candidates(target, spec, settings.profile, settings.default_j5_deg)
+            for chosen_spec in choices:
+                try:
+                    plan = _plan_with_spec(target, others, target_obs, start_servo, settings, chosen_spec)
+                except PlanError as exc:
+                    last_failure = exc
+                    continue
+                spec = chosen_spec
+                break
+            else:
+                tried.append((spec.grasp_primitive, last_failure))
                 continue
         guard_why = None if _deep_reproduce_skip_guard(settings, spec) else TargetApproachGuard.violation(
             plan, target, spec, cup_obs)
@@ -441,6 +452,25 @@ def _plan_with_spec(
     _taught_only: bool = False,
 ) -> PickPlan:
     """전략 1개(3-2~3-6)의 계획. 1차 탐욕 피치 실패 시 공동 피치(Co-Solve) 2차 탐색을 수행한다."""
+    if settings.test2_carton_grasp and spec.grasp_primitive == "center_enclose" and PaperPackPolicy.is_lying_pack(target):
+        if spec.cuboid_dims_cm is None:
+            raise PlanError("누운 팩: 옆면 접촉을 검사할 직육면체 사양 없음")
+        lying = OverhaulConfig.section("paper_pack")["test2_lying"]
+        pad_limit = float(target.height_cm) - float(lying["height_overestimate_cm"]) - float(lying["top_inset_cm"])
+        if pad_limit <= 0.0:
+            raise PlanError("누운 팩: 높이 오차를 고려한 옆면 영역 없음")
+        narrow = min(spec.cuboid_dims_cm[:2])
+        close_width = (narrow - float(lying["close_below_narrow_cm"])) / settings.close_width_ratio
+        spec = replace(
+            spec,
+            pad_z_cm=min(spec.pad_z_cm, float(lying["floor_based_pad_z_cm"]), pad_limit),
+            max_contact_pad_z_cm=pad_limit,
+            close_width_cm=max(spec.close_width_cm, close_width),
+            prefer_vertical=True,
+            check_descent_droop=True,
+            keep_conservative_j34=True,
+            reason=f"{spec.reason} | 누운 팩 패드 물림 구간 높이 상한 {pad_limit:.2f}cm",
+        )
     is_lying_rim = spec.grasp_primitive == "rim_pinch" and getattr(spec, "cup_posture", "") == "lying"
     lying_cup_rim = is_lying_rim and not _taught_only
     is_lying_body = spec.grasp_primitive == "taper_body_enclose" and getattr(spec, "cup_posture", "") == "lying"
@@ -598,6 +628,17 @@ def plan_pick_with_fallback(
     try:
         return _plan_with_neighbor_relax(target, scene, start_servo, settings, kw)
     except PlanError as exc:
+        # Test2 누운 팩 낮은 파지(test2_lying)의 높이 오차 검사로 막히면 포기하지 않고 기존 누운 팩 파지로 다시 계획한다.
+        # 2026-12-12 오프라인(BR 163326 재현): close_below 1.0 이상·높이 4cm에서 '접촉 패드 높이 > 낮은 옆면 상한 → 다음 전략
+        # 없음'이 났다. 기존 파지는 같은 판 BR 실기(163326)에서 성공한 경로다(사용자 원칙: 못 집는 물체 없음).
+        if getattr(settings, "test2_carton_grasp", False) and PaperPackPolicy.is_lying_pack(target):
+            try:
+                plan = _plan_with_neighbor_relax(target, scene, start_servo, replace(settings, test2_carton_grasp=False), kw)
+            except PlanError:
+                pass
+            else:
+                why = f"Test2 누운 팩 낮은 파지 불가 → 기존 누운 팩 파지 ({exc})"
+                return replace(plan, plan_note=f"{why}; {plan.plan_note}" if plan.plan_note else why)
         wide = _last_resort_wide_inputs(target, settings)
         if wide is None:
             raise
@@ -716,6 +757,7 @@ def _plan_pick_core(
     *,
     task1_mujoco: Optional[bool] = None,
     task1_confirmed_posture: Optional[str] = None,
+    failed_pack_plan: Optional[PickPlan] = None,
     **kwargs: Any,
 ) -> PickPlan:
     """1판 진행의 계획 함수. Task1 이름 후보 뒤 종류(`kind`)와 자세 파지표로 계획하고,
@@ -734,16 +776,28 @@ def _plan_pick_core(
         # 이름 있는 팩은 종류를 비워 이름 규칙 경로로, 이름 없는 세운 팩(Task2 carton)은 종류를 남겨 강체 팩으로 다룬다.
         named = replace(target, kind="") if target.known_object else target
         others = tuple(ob for o in scene if o.track_id != target.track_id for ob in object_obstacles(o, settings))
+        far_pack = bool(pack_axis_grasp.test2_far_config(named, settings))
+        server_profile = settings.profile_fallback_server_check_profile or settings.profile
+
+        def plan_checked(*args):
+            candidate = _plan_with_spec(*args)
+            _server_equivalent_check(candidate, start_servo, server_profile)
+            return candidate
+
         for profile in dict.fromkeys((settings.profile, *settings.profile_fallbacks)):
             try:
                 plan, _why = pack_axis_grasp.plan_standing_pack_axis(
                     named, others, object_obstacle(named, settings), start_servo,
-                    replace(settings, profile=profile), _plan_with_spec)
-                _server_equivalent_check(plan, start_servo, settings.profile_fallback_server_check_profile or settings.profile)
+                    replace(settings, profile=profile), plan_checked if far_pack else _plan_with_spec,
+                    failed_plan=failed_pack_plan)
+                if not far_pack:
+                    _server_equivalent_check(plan, start_servo, server_profile)
                 return plan
             except PlanError as exc:
                 axis_failure = exc
                 LOG.info("축 관통 감싸기 실패(%s, %s#%s): %s", profile, target.material, target.track_id, str(exc)[:300])
+        if far_pack and failed_pack_plan is not None and axis_failure is not None:
+            raise PlanError(f"세운 팩 새 관측 재시도 해 없음: {axis_failure}") from axis_failure
     if task1_mujoco is None:
         # 명시 인자가 없으면 configs/task1_mujoco_proposed.json의 enabled로 켠다(2026-12-11 사용자 반영 지시).
         from .task1_mujoco_policy import policy_enabled
@@ -774,6 +828,8 @@ def _plan_pick_core(
         plan = _plan_pick_profiles(target, scene, start_servo, settings, **kwargs)
         return note_named_fallback(plan)
     except PlanError as table_exc:
+        if settings is not None and settings.test2_carton_grasp and PaperPackPolicy.is_lying_pack(target):
+            raise
         legacy_target = replace(target, kind="")
         legacy_scene = [legacy_target if obj is target else obj for obj in scene]
         try:

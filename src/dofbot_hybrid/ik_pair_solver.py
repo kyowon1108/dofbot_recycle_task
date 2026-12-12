@@ -306,7 +306,9 @@ def _make_search(
 
     is_soft = (mat in COMPRESSIBLE_MATERIALS) and (not PaperPackPolicy.is_rigid_paper_pack(target))
     soft_j5_groups = [j5_all] if is_soft else j5_groups
-    if spec.level_side_tolerance_cm is not None:
+    if spec.max_contact_pad_z_cm is not None:
+        pad_tiers = ((float(settings.pad_mid_from_tip_cm),),)
+    elif spec.level_side_tolerance_cm is not None:
         # 실제 패드 중심을 풀어야 한다. 손끝을 병 축에 맞추면 패드는 베이스 쪽에 남는다.
         pad_tiers = ((float(settings.pad_mid_from_tip_cm),),)
     elif spec.grasp_primitive == "side_enclose":
@@ -317,7 +319,7 @@ def _make_search(
             if float(settings.pad_mid_from_tip_cm) > 0.0
             else ((0.0,),)
         )
-    min_j34 = CONSERVATIVE_MIN_J34_DEG if profile == "conservative" else 0.0
+    min_j34 = CONSERVATIVE_MIN_J34_DEG if profile == "conservative" or spec.keep_conservative_j34 else 0.0
     min_low_pad = GRASP_MIN_PAD_LOW_SOFT_CM if is_soft else GRASP_MIN_PAD_LOW_LOW_LOAD_CM
     min_high_pad = GRASP_MIN_PAD_LOW_SOFT_HIGH_LOAD_CM if is_soft else GRASP_MIN_PAD_LOW_HIGH_LOAD_CM
     open_pad_cap = pad_mid_offset_cm(open_deg, float(settings.pad_mid_from_tip_cm))
@@ -724,19 +726,20 @@ def _in_place_contact_j6(s: _GraspSearch, open_cand: IKSolution) -> float:
 
     직육면체(팩)는 FK 닫힘선 방향 유효 폭, 그 밖(누운 원기둥 등)은 파지 사양 폭(지름)으로 구한다.
     """
-    if s.spec.cuboid_dims_cm is None or s.spec.cuboid_yaw_deg is None:
-        try:
-            j6 = float(close_angle_for_width(float(s.spec.close_width_cm), 1.0))
-        except (ValueError, TypeError):
-            return float(s.close_deg)
-        return min(max(j6, float(s.open_deg)), float(s.close_deg))
-    narrow, major = float(s.spec.cuboid_dims_cm[0]), float(s.spec.cuboid_dims_cm[1])
-    eff = PaperPackPolicy.fk_side_eff_width_cm(open_cand.real_deg[:5], narrow, major, float(s.spec.cuboid_yaw_deg))
+    return contact_j6(s.spec, open_cand.real_deg[:5], s.open_deg, s.close_deg)
+
+
+def contact_j6(spec: GraspTargetSpec, real_deg5: Sequence[float], open_deg: float, close_deg: float) -> float:
+    """파지 사양과 팔 FK로 제자리 닫기의 첫 접촉 J6를 근사한다."""
+    eff = spec.close_width_cm
+    if spec.cuboid_dims_cm is not None and spec.cuboid_yaw_deg is not None:
+        narrow, major, _ = spec.cuboid_dims_cm
+        eff = PaperPackPolicy.fk_side_eff_width_cm(real_deg5, narrow, major, spec.cuboid_yaw_deg)
     try:
         j6 = float(close_angle_for_width(eff, 1.0))
-    except ValueError:
-        return float(s.close_deg)
-    return min(max(j6, float(s.open_deg)), float(s.close_deg))
+    except (ValueError, TypeError):
+        return float(close_deg)
+    return min(max(j6, float(open_deg)), float(close_deg))
 
 
 def _top_clear_violation(s: _GraspSearch, open_cand: IKSolution, closed_cand: IKSolution) -> Optional[str]:
@@ -837,6 +840,14 @@ def _general_pair(
             fdz = _finger_dz_cm(closed_cand)
             if fdz > float(s.spec.max_finger_dz_cm):
                 return None, f"두 손끝 높이차 {fdz:.2f}cm > {float(s.spec.max_finger_dz_cm):.2f}cm"
+        if (pad_limit := s.spec.max_contact_pad_z_cm) is not None:
+            engagement = float(OverhaulConfig.section("paper_pack")["test2_lying"]["min_pad_engagement_cm"])
+            pads = PaperPackPolicy.contact_pad_centers_cm(
+                open_cand.real_deg[:5], _in_place_contact_j6(s, open_cand), engagement,
+            )
+            pad_high = float(pads[:, 2].max())
+            if pad_high > pad_limit:
+                return None, f"접촉 패드 높이 {pad_high:.2f}cm > 낮은 옆면 상한 {pad_limit:.2f}cm"
         if s.spec.level_side_tolerance_cm is not None:
             pitch_limit = s.spec.level_side_max_pitch_deviation_deg
             if any(abs(q.signed_tilt_deg - 90.0) > pitch_limit for q in (open_cand, closed_cand)):
@@ -895,6 +906,33 @@ def _general_pair(
     def _in_place_closed(open_cand: IKSolution) -> Optional[IKSolution]:
         # 제자리 닫기: 팔은 열린 자세 그대로, 집게(J6)만 닫는다(닫기 보상으로 팔이 뒤로 빠지며 팩을 놓치는 것 방지).
         return solution_with_gripper(open_cand, s.close_deg, min_pad_low_cm=s.min_low_pad)
+
+    dims = s.spec.cuboid_dims_cm
+    if s.spec.max_contact_pad_z_cm is not None and dims is not None and close_in_place:
+        # 누운 팩은 접촉 J6의 실제 패드 오프셋으로 먼저 푼다. 저상 목표를 열린 J6의 더 짧은 TCP로
+        # 먼저 풀면 바닥 검사 때문에 좋은 접촉 자세까지 사라지거나 후보가 패드 대신 손끝으로 올라간다.
+        j6_seed = min(s.close_deg, max(s.open_deg, close_angle_for_width(min(dims[:2]), 1.0)))
+        max_offset = s.settings.pad_mid_from_tip_cm
+        contacts = solve_continuous_pitch_candidates(
+            s.tx, s.ty, pad_z_cand, profile=s.profile, j5_deg=j5_deg, gripper_deg=j6_seed,
+            pad_offset_cm=pad_mid_offset_cm(j6_seed, max_offset), min_pad_low_cm=s.min_low_pad,
+            min_servo_j34_deg=s.min_j34, preferred_tilt_deg=0.0,
+        )
+        last_err = None
+        for _, seed in contacts:
+            j6_contact = _in_place_contact_j6(s, seed)
+            contact = solution_with_gripper(seed, j6_contact, min_pad_low_cm=s.min_low_pad)
+            opened = solution_with_gripper(seed, s.open_deg, min_pad_low_cm=s.min_low_pad)
+            closed = _in_place_closed(seed)
+            if contact is None or opened is None or closed is None:
+                continue
+            pair, err = _eval_pair("auto", opened, closed, ())
+            if pair is not None:
+                return pair
+            last_err = err or last_err
+        if last_err is not None:
+            s.last_err = last_err
+        return None
 
     def _try_mode(pref_mode: str) -> Tuple[Optional[_IKPair], Optional[str]]:
         is_side = s.spec.grasp_primitive == "side_enclose"

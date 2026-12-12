@@ -105,6 +105,7 @@ class OrchestratorSettings:
     profile_fallback_on_reasons: Tuple[str, ...] = ()  # 폴백을 허용하는 실패 사유 문구(부분 일치)
     # 거짓이면 선택 단계(stage_select)가 재질을 다시 묻지 않고 검출기 판정을 최종으로 쓴다(Test2 yolo_clip: 검출기 안에서 CLIP 판정 끝).
     select_material_rejudge: bool = True
+    test2_carton_grasp: bool = False  # 치수가 알려지지 않은 Test2 종이팩 파지 보정
     profile_fallback_any_reason: bool = False  # 참이면 사유와 상관없이 폴백(판 교착 시 라운드 실행기가 켠다)
     profile_fallback_any_reason_after_resets: int = 0  # 제외 기억 초기화가 이 횟수 이상이면 사유 무관 폴백(0 = 안 함)
     profile_fallback_server_check_profile: Optional[str] = None  # 폴백 계획의 실행 구간을 다시 검사할 서버 등가 프로필(None = 안 함)

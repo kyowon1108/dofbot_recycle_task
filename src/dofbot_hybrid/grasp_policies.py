@@ -41,6 +41,7 @@ from .kinematics import (
     fk_frames,
     fk_frames_batch,
     grip_hull_m,
+    pad_mid_offset_cm,
     servo_to_real,
     tcp_of,
 )
@@ -773,6 +774,15 @@ class PaperPackPolicy:
             return cls.is_rigid_paper_pack(obj) and obj.posture == "lying"
         return cls.is_rigid_paper_pack(obj) and not cls.is_standing_pack(obj)
 
+    @staticmethod
+    def contact_pad_centers_cm(real_deg5: Sequence[float], j6_deg: float, max_pad_offset_cm: float) -> np.ndarray:
+        """접촉 J6의 두 패드 중심 FK 좌표(cm). 패드의 접촉 중심을 비교하는 기하 근사."""
+        frame, _ = fk_frames(real_deg5[:5])
+        axial_cm = GripperFingerModel.tcp_cm(j6_deg) - pad_mid_offset_cm(j6_deg, max_pad_offset_cm)
+        mid = frame[:3, 3] * 100.0 + frame[:3, 2] * axial_cm
+        delta = frame[:3, 0] * GripperFingerModel.inner_gap_cm(j6_deg) / 2.0
+        return np.array((mid - delta, mid + delta))
+
     @classmethod
     def build_lying_spec(
         cls,
@@ -1136,7 +1146,10 @@ class EmptyGraspDetectionPolicy:
             OverhaulConfig.section("paper_pack").get("empty_check_rigid", True)
         )
         if rigid_pack:
-            return plan.strategy_primitive in cls.RIGID_PACK_PRIMITIVES and float(plan.close_deg) >= float(min_cmd_deg)
+            low_carton = getattr(getattr(plan, "spec", None), "max_contact_pad_z_cm", None) is not None
+            return plan.strategy_primitive in cls.RIGID_PACK_PRIMITIVES and (
+                low_carton or float(plan.close_deg) >= float(min_cmd_deg)
+            )
         return (
             plan.strategy_primitive in cls.BASE_PRIMITIVES
             and target.material not in tuple(compressible_materials)

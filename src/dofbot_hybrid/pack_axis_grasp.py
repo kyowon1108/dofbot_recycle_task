@@ -16,9 +16,13 @@ import math
 from dataclasses import replace
 from typing import Any, List, Mapping, Sequence, Tuple
 
+import numpy as np
+
 from .grasp_policies import OverhaulConfig, PaperPackPolicy
 from .grasp_strategy import GraspTargetSpec
-from .kinematics import OFFSETS_DEG, base_angle, fk_frames, get_arm_profile
+from .ik_pair_solver import contact_j6
+from .kinematics import OFFSETS_DEG, TIP_CORR_CM, base_angle, fk_frames, get_arm_profile
+from .orch_settings import OrchestratorSettings
 from .plan_types import PickPlan, PlanError
 from .vision_bridge import DetectedObject
 
@@ -35,6 +39,28 @@ def enabled_for(obj: DetectedObject) -> bool:
     if obj.known_object == "paper_pack":
         return True
     return bool(cfg.get("apply_to_unnamed_carton", False)) and not obj.known_object and obj.kind == "carton"
+
+
+def test2_far_config(obj: DetectedObject, settings: OrchestratorSettings) -> Mapping[str, Any]:
+    """Test2 원거리 세운 팩에 한해 추가 파지 탐색을 사용한다."""
+    if not settings.test2_carton_grasp or not enabled_for(obj):
+        return {}
+    cfg = axis_cfg().get("test2_far") or {}
+    return cfg if cfg and math.hypot(obj.x_cm, obj.y_cm) >= float(cfg["min_radius_cm"]) else {}
+
+
+def contact_pads_cm(
+    plan: PickPlan, settings: OrchestratorSettings, *, pad_offset_cm: float | None = None,
+) -> np.ndarray:
+    """계획의 접촉 J6에서 두 패드 중심의 작업 좌표(cm)."""
+    if plan.spec is None:
+        raise PlanError("종이팩 접촉 모델: 파지 사양 없음")
+    real = plan.grasp.real_deg[:5]
+    j6 = contact_j6(plan.spec, real, plan.open_deg, plan.close_deg)
+    offset = settings.pad_mid_from_tip_cm if pad_offset_cm is None else pad_offset_cm
+    pads = PaperPackPolicy.contact_pad_centers_cm(real, j6, offset)
+    pads[:, :2] -= TIP_CORR_CM
+    return pads
 
 
 def _wrap90(a: float) -> float:
@@ -67,8 +93,8 @@ def closing_yaw_from_fk(real_deg5: Sequence[float]) -> float:
 
 
 def plan_standing_pack_axis(
-    target: DetectedObject, others: tuple, target_obs: Any, start_servo: Sequence[float], settings: Any,
-    plan_with_spec,
+    target: DetectedObject, others: tuple, target_obs: Any, start_servo: Sequence[float], settings: OrchestratorSettings,
+    plan_with_spec, *, failed_plan: PickPlan | None = None,
 ) -> Tuple[PickPlan, str]:
     """수직 가능하면 짧은 축 먼저, 비스듬하면 좌우 잡기 면 먼저(기울기 가파른 순 × 깊이 × 당김). 실패하면 PlanError."""
     cfg = axis_cfg()
@@ -96,29 +122,34 @@ def plan_standing_pack_axis(
     inside_lat = float(cfg.get("pad_inside_face_lateral_cm", 0.75))
     vmax = float(cfg.get("vertical_tilt_max_deg", 15.0))
     radial_deg = math.degrees(math.atan2(uy, ux))
+    far = test2_far_config(target, settings)
+    previous_yaw = previous_depth = None
+    if far and failed_plan is not None and failed_plan.spec is not None:
+        previous_yaw = closing_yaw_from_fk(failed_plan.grasp.real_deg)
+        previous_depth = failed_plan.target.height_cm - float(contact_pads_cm(failed_plan, settings)[:, 2].max())
 
     def lateral_dev(jaw: float) -> float:
         """닫힘 선이 접근(방사) 방향에 수직(좌우 잡기)에서 벗어난 각. 0이면 손가락이 팩 좌우 면을 감싼다."""
         return abs(_wrap90(jaw - (radial_deg + 90.0)))
 
-    def radial_half(jaw: float) -> float:
+    def radial_half() -> float:
         """접근 방향으로 본 팩 반 깊이(위에서 본 직육면체를 방사선에 투영)."""
         a = math.radians(radial_deg - narrow_yaw)
         return 0.5 * (w * abs(math.cos(a)) + l * abs(math.sin(a)))
 
-    def try_face(face, tilt: float):
+    def try_face(face, tilt: float, depth_choices, pull_choices, *, check_contact: bool = False):
         label, jaw, width, open_deg = face
-        for depth in depths:
+        for depth in depth_choices:
             pz = round(h - depth, 2)
             axis_past = max(0.0, depth - cross) * math.tan(math.radians(tilt))  # 집게 축이 팩 축을 꼭대기 아래 cross에서 지나는 패드 위치
             # 비스듬할수록 손바닥이 팩 로봇 쪽 윗모서리로 들어가므로, 축 교차 겨냥 다음으로 패드를 팩 중심·로봇 쪽으로 당긴다.
-            shifts = list(dict.fromkeys([round(axis_past, 2)] + [round(-v, 2) for v in extra]))
+            shifts = list(dict.fromkeys([round(axis_past, 2)] + [round(-v, 2) for v in pull_choices]))
             lateral = lateral_dev(jaw) <= 45.0
             for past in shifts:
                 # 패드 중심은 팩 앞뒤 면에서 안쪽에 둔다. 앞뒤 잡기는 당김이 닫힘 방향과 같아 먼 쪽 손가락이 뒷면을 못 넘으므로
                 # 넉넉히(inside), 좌우 잡기는 당김이 닫힘 방향과 수직이라 두 손가락이 좌우 면을 그대로 감싸므로 패드 반폭만(inside_lateral).
                 limit = inside_lat if lateral else inside
-                if abs(past) > radial_half(jaw) - limit + 1e-6:
+                if abs(past) > radial_half() - limit + 1e-6:
                     continue
                 tx, ty = round(cx + ux * past, 2), round(cy + uy * past, 2)
                 j5s = tilt_aware_j5(tx, ty, jaw, tilt, settings.profile)
@@ -132,6 +163,7 @@ def plan_standing_pack_axis(
                     f"세운 팩 축 관통 감싸기 ({label}·{grip}, 기울기 {tilt:.0f}°, 꼭대기 −{depth:.1f}cm, 축 기준 {past:+.1f}cm)",
                     n_aligned_j5=len(j5s), strict_j5=True, task1_pitch_hints_deg=(tilt,),
                     top_clear_xy_cm=(cx, cy), cuboid_dims_cm=(w, l, h), cuboid_yaw_deg=narrow_yaw,
+                    keep_conservative_j34=check_contact or previous_yaw is not None,
                 )
                 st = replace(settings, open_deg=open_deg, grasp_z_raise_steps_cm=(0.0,))
                 try:
@@ -139,17 +171,49 @@ def plan_standing_pack_axis(
                 except PlanError as exc:
                     errors.append(f"{label} {tilt:.0f}°/−{depth:.1f}/{past:+.1f}: {str(exc)[:60]}")
                     continue
-                err = abs(_wrap90(closing_yaw_from_fk(list(plan.grasp.real_deg[:5])) - jaw))
+                actual_yaw = closing_yaw_from_fk(plan.grasp.real_deg)
+                err = abs(_wrap90(actual_yaw - jaw))
                 if err > max_err:
                     errors.append(f"{label} {tilt:.0f}°: FK 닫힘선 오차 {err:.1f}°")
                     continue
-                return replace(plan, plan_note=spec.reason), spec.reason
+                note = spec.reason
+                if check_contact or previous_yaw is not None:
+                    pads = contact_pads_cm(plan, settings)
+                    pad_depth = h - float(pads[:, 2].max())
+                    if pad_depth < float(far["min_high_pad_depth_cm"]):
+                        errors.append(f"{label} {tilt:.0f}°: 높은 패드 물림 {pad_depth:.2f}cm")
+                        continue
+                    a = math.radians(jaw)
+                    tangent = (pads[:, 1] - cy) * math.cos(a) - (pads[:, 0] - cx) * math.sin(a)
+                    along_face_half = (l if label == "얇은 축" else w) / 2.0
+                    if max(abs(tangent)) > along_face_half - limit:
+                        errors.append(f"{label} {tilt:.0f}°: 접촉 패드 옆면 끝 여유 부족")
+                        continue
+                    note += f" · 높은 패드 물림 {pad_depth:.2f}cm"
+                    if previous_yaw is not None and previous_depth is not None:
+                        face_changed = abs(_wrap90(actual_yaw - previous_yaw)) > 45.0
+                        if not face_changed and pad_depth < previous_depth + float(far["retry_depth_gain_cm"]):
+                            errors.append(f"{label} {tilt:.0f}°: 이전 파지와 접촉면·깊이 차이 부족")
+                            continue
+                        note += " · 새 관측 재시도"
+                return replace(plan, plan_note=note), note
         return None
+
+    if far:
+        # 더 깊은 양쪽 접촉부터 찾는다. 앞뒤로 한 손가락만 낮아지는 후보는 이 탐색에서 제외한다.
+        extra_pull = [float(v) for v in far["extra_pull_cm"]] if r <= float(far["max_extra_pull_radius_cm"]) else []
+        lateral_faces = [face for face in faces if lateral_dev(face[1]) <= 45.0]
+        for depth in far["grip_depth_below_top_cm"]:
+            for tilt in far["tilts_deg"]:
+                for face in lateral_faces:
+                    got = try_face(face, float(tilt), (float(depth),), extra + extra_pull, check_contact=True)
+                    if got is not None:
+                        return got
 
     # 1) 가까워 수직(기울기 vmax 이하)으로 갈 수 있으면 짧은 축 먼저(어느 방향이든 위에서 감싼다).
     for tilt in (t for t in tilts if t <= vmax):
         for face in faces:
-            got = try_face(face, tilt)
+            got = try_face(face, tilt, depths, extra)
             if got is not None:
                 return got
     # 2) 비스듬히 가야 하면 좌우 잡기 면(닫힘 선이 접근 방향에 가장 수직)을 모든 기울기에서 먼저 시도한다.
@@ -158,7 +222,7 @@ def plan_standing_pack_axis(
     oblique = [t for t in tilts if t > vmax]
     for face in sorted(faces, key=lambda f: lateral_dev(f[1])):
         for tilt in oblique:
-            got = try_face(face, tilt)
+            got = try_face(face, tilt, depths, extra)
             if got is not None:
                 return got
     raise PlanError("축 관통 감싸기 해 없음 — " + " / ".join(errors[-6:]))

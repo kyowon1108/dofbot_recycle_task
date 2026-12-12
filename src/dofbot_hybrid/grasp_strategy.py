@@ -97,6 +97,8 @@ class GraspTargetSpec:
     max_finger_dz_cm: Optional[float] = None
     check_descent_droop: bool = False
     max_closed_tip_z_cm: Optional[float] = None
+    max_contact_pad_z_cm: Optional[float] = None  # 접촉 순간의 필수 패드 물림 구간 z 상한.
+    keep_conservative_j34: bool = False  # 추가 파지 탐색에도 conservative의 J3·J4 여유 적용.
     task1_pitch_hints_deg: tuple[float, ...] = ()  # 손교시 기반 후보만. 바닥·관절·충돌 기준은 그대로.
     level_side_tolerance_cm: Optional[float] = None  # 패드 중앙의 방사·수평 이동 오차 상한.
     level_side_max_pitch_deviation_deg: Optional[float] = None  # 실제 집게 축의 수평 이탈 상한.
@@ -1101,7 +1103,7 @@ def task1_grasp_candidates(
             candidates.append(spec)
             break
         if PaperPackPolicy.is_lying_pack(named):
-            candidates.extend(_task1_carton_inner_candidates(named, spec, profile, default_j5_deg))
+            candidates.extend(carton_inner_candidates(named, spec, profile, default_j5_deg))
             candidates.append(spec)
             break
         candidates.append(spec)
@@ -1221,7 +1223,7 @@ def task1_taught_carton_spec(
     )
 
 
-def _task1_carton_inner_candidates(
+def carton_inner_candidates(
     obj: DetectedObject, spec: GraspTargetSpec, profile: str, default_j5_deg: float,
 ) -> tuple[GraspTargetSpec, ...]:
     """누운 팩의 안쪽 끝 파지. 경계 C 탐색의 패드 2.5cm·중심 이격 4.32cm를 규격에 비례시킨다."""

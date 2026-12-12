@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from .arm_ports import ArmPort, FramePort
 from .collector import EpisodeRecorder
 from .config import load_json_config
-from .grasp_policies import OverhaulConfig
+from .grasp_policies import OverhaulConfig, PaperPackPolicy
 from .rearrangement import TempBufferPlanner, is_buffer_plan
 from .live_detector import CupObservation
 from .orch_settings import (
@@ -36,6 +36,7 @@ from .pipeline.catalog import DEADLINE, OUTER_PAPER, PROFILE, RECOVERY, REPOSITI
 from .pipeline.stages import PIPELINE, SelectionMemory
 from .stage_execute import PickExecutor, PickResult
 from .stage_plan import PickPlan, PlanError, RepositionRequired, plan_pick_with_fallback, plan_reposition
+from .pack_axis_grasp import test2_far_config
 from .sheet_blocking import ChainMemory, learn_drop_blocker, plan_order as sheet_chain_order
 from .stage_select import _tall_neighbor_radius, select_candidates
 from .vision_bridge import DetectedObject, VisionBridge
@@ -118,6 +119,7 @@ class _RoundMemory:
     placed_drop_spots: List[Tuple[str, float, float]] = field(default_factory=list)  # 성공 배치한 모든 (재질, 놓기 x, y)
     pull_attempts: Dict[_SpotKey, int] = field(default_factory=dict)  # 원거리/대형 끌어오기·근거리 전도 위치별 시도 횟수
     abandoned_spots: Dict[_SpotKey, int] = field(default_factory=dict)  # 위치 키 → 포기 횟수
+    failed_pack_plans: Dict[_SpotKey, Tuple[PickPlan, int]] = field(default_factory=dict)
     profile_fallback_disabled: bool = False  # 서버가 한계 밖으로 폴백 계획을 거부한 뒤 같은 판에서 폴백 끔
     # 같은 물체 재배치 기록: [[(x, y) 관측·끌기 목표 좌표들], 횟수, 재질 그룹]. 격자 키는 끌릴 때마다 바뀌므로(2026-12-09
     # hook_pull 4연속) 같은 재질 그룹이고 반경(`reposition_same_object.same_object_radius_cm`) 안이면 같은 물체로 본다.
@@ -142,6 +144,28 @@ class _RoundMemory:
 
 
 _NEIGHBOR_NAME_RE = re.compile(r"이웃 '([a-z_]+)#(\d+)'")
+
+
+def _failed_pack_match(
+    mem: _RoundMemory, obj: DetectedObject, scene: Sequence[DetectedObject], settings: OrchestratorSettings,
+) -> Optional[_SpotKey]:
+    """재검출이 모호하면 이전 파지 실패를 현재 팩에 넘기지 않는다."""
+    if not mem.failed_pack_plans or not (cfg := test2_far_config(obj, settings)):
+        return None
+    radius = float(cfg["retry_match_radius_cm"])
+    matches = []
+    for key, (plan, _) in mem.failed_pack_plans.items():
+        old = plan.target
+        if math.hypot(obj.x_cm - old.x_cm, obj.y_cm - old.y_cm) > radius:
+            continue
+        nearby = sum(
+            PaperPackPolicy.is_standing_pack(candidate)
+            and math.hypot(candidate.x_cm - old.x_cm, candidate.y_cm - old.y_cm) <= radius
+            for candidate in scene
+        )
+        if nearby == 1:
+            matches.append(key)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _blocker_first_enabled() -> bool:
@@ -580,6 +604,13 @@ class OracleOrchestrator(PickExecutor):
                     break
                 evict_failed.add(int(c.track_id))
             try:
+                retry_key = _failed_pack_match(mem, c, scene, self.settings) if ov is None else None
+                failed_pack_plan = None
+                if retry_key is not None:
+                    failed_pack_plan, attempts = mem.failed_pack_plans[retry_key]
+                    if attempts >= MAX_OBJECT_ATTEMPTS:
+                        mem.missed_spots.add(spot)
+                        continue
                 plan_settings = (
                     replace(self.settings, profile_fallbacks=())
                     if mem.profile_fallback_disabled
@@ -600,6 +631,7 @@ class OracleOrchestrator(PickExecutor):
                     rim_hint_xy_cm=rh,
                     cup_obs=co,
                     strategy_override=ov,
+                    **({"failed_pack_plan": failed_pack_plan} if failed_pack_plan is not None else {}),
                 )
                 if self._defer_side_drop(plan, c, scene, order, idx, mem, side_plans):
                     plan = None
@@ -841,6 +873,9 @@ class OracleOrchestrator(PickExecutor):
                 if mem.pull_attempts[spot] >= int(pull_cfg.get("max_attempts_per_spot", 2)):
                     mem.missed_spots.add(spot)
         elif res.success:
+            retry_key = _failed_pack_match(mem, plan.target, (plan.target,), self.settings)
+            if retry_key is not None:
+                mem.failed_pack_plans.pop(retry_key)
             # 놓은 뒤 치워져서 성공한 경우(도착 검증 last_verify_cleared)는 색종이가 비어 있으므로 배치 완료 기억에 넣지 않는다.
             cleared = bool(getattr(getattr(self.success_fn, "__self__", None), "last_verify_cleared", False))
             if not cleared:
@@ -885,6 +920,14 @@ class OracleOrchestrator(PickExecutor):
         elif res.motion_ok:
             mem.unplannable.clear()  # 장면이 바뀌었으니 막혔던 대상도 다시 시도
             if plan.strategy_primitive != "reposition" and not res.success:
+                if (plan.spec is not None and plan.spec.reason.startswith("세운 팩 축 관통")
+                        and test2_far_config(plan.target, self.settings)):
+                    retry_key = _failed_pack_match(mem, plan.target, (plan.target,), self.settings)
+                    if retry_key is None:
+                        mem.failed_pack_plans[spot] = (plan, 1)
+                    else:
+                        _, attempts = mem.failed_pack_plans.pop(retry_key)
+                        mem.failed_pack_plans[spot] = (plan, attempts + 1)
                 mem.abandoned_spots[spot] = mem.abandoned_spots.get(spot, 0) + 1
                 if mem.abandoned_spots[spot] >= MAX_OBJECT_ATTEMPTS:
                     mem.missed_spots.add(spot)
