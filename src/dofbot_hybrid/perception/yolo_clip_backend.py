@@ -93,6 +93,8 @@ class YoloClipConfig:
     dedup_iou_max: float = 0.50
     sam3_fallback_min_giant_area_px: int = 12000
     # 잔여 제안기: "yoloe"(기존) 또는 "sam3"(원본 프레임 SAM3 텍스트 분할, 실패·마감 부족 시 YOLOE로 폴백).
+    occupied_sheet_overlap_max: float = 0.35
+    sam3_sheet_overlap_max: float = 0.5
     residual_proposer: str = "yoloe"
     sam3: Dict[str, Any] = field(default_factory=dict)
     material_judge: MaterialJudgeConfig = field(default_factory=MaterialJudgeConfig)
@@ -164,6 +166,8 @@ def load_yolo_clip_config(vision_cfg: Optional[Mapping[str, Any]] = None) -> Yol
         unocc_sheet_iou_max=float(raw.get("unocc_sheet_iou_max", 0.62)),
         dedup_iou_max=float(raw.get("dedup_iou_max", 0.50)),
         sam3_fallback_min_giant_area_px=int(raw.get("sam3_fallback_min_giant_area_px", 12000)),
+        occupied_sheet_overlap_max=float(raw.get("occupied_sheet_overlap_max", 0.35)),
+        sam3_sheet_overlap_max=float(raw.get("sam3_sheet_overlap_max", 0.5)),
         residual_proposer=str(raw.get("residual_proposer", "yoloe")),
         sam3={k: v for k, v in dict(raw.get("sam3") or {}).items() if not str(k).startswith("_")},
         material_judge=judge_cfg,
@@ -379,6 +383,16 @@ class YoloClipSceneDetector(SceneDetector):
             best_ov = max(best_ov, float(inter) / float(area))
         return best_iou, best_ov
 
+    def _max_occupied_sheet_overlap(self, mask: np.ndarray, occupied_sheets: Optional[Set[str]]) -> float:
+        """점유 색종이와의 겹침 비율(마스크 면적 대비) 최댓값."""
+        occ = set(occupied_sheets or ())
+        area = max(1, int(mask.sum()))
+        best = 0.0
+        for mat, smask in self.projector.sheet_masks.items():
+            if mat in occ:
+                best = max(best, float(int((mask & smask).sum())) / float(area))
+        return best
+
     def _build_yolo_nadir_masks(
         self,
         yolo_batch: DetectionBatch,
@@ -482,6 +496,19 @@ class YoloClipSceneDetector(SceneDetector):
                 if unocc_iou > self.config.unocc_sheet_iou_max or unocc_ov > 0.65:
                     sheet_notes.append(f"yolo_clip 빈 색종이 제외({ry.cls_name}, iou={unocc_iou:.2f}, ov={unocc_ov:.2f})")
                     continue
+
+                # 1-b) 점유 색종이(이미 놓은 물체가 있는 색종이) 위 잔여 제안 차단: 놓은 물체·색종이 자체를 새 물체로 다시 잡지 않는다.
+                # 2026-12-12 SAM3 실기(19:04): 파랑·주황 색종이 위(놓은 피크닉·컵)가 '비닐 둔덕'으로 다시 검출됐다.
+                occ_ov = self._max_occupied_sheet_overlap(m, occupied_sheets)
+                if occ_ov > self.config.occupied_sheet_overlap_max:
+                    sheet_notes.append(f"yolo_clip 점유 색종이 위 제외({ry.cls_name}, ov={occ_ov:.2f})")
+                    continue
+                # 1-c) SAM3는 색종이 자체·색종이+물체를 '물체'로 낸다(YOLOE는 드묾). 어느 색종이든 마스크 절반 넘게 걸치면 제외.
+                if cue_name == "sam3":
+                    any_ov = self._max_occupied_sheet_overlap(m, set(self.projector.sheet_masks))
+                    if any_ov > self.config.sam3_sheet_overlap_max:
+                        sheet_notes.append(f"yolo_clip SAM3 색종이 겹침 제외(ov={any_ov:.2f})")
+                        continue
 
                 # 2) Pre-dedup: 1차 고신뢰 YOLO 물체와 겹치는 제안은 latent 추론 전에 즉시 폐기!
                 overlaps_yolo = False
