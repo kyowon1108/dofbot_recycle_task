@@ -130,6 +130,7 @@ class HardwareClient:
             payload["max_corrections"] = int(max_corrections)
         if settle is not None:
             payload["settle"] = bool(settle)
+        _add_hold_extra(payload)
         return self._post_json(
             f"{self.robot_base_url}/joints",
             payload,
@@ -138,6 +139,7 @@ class HardwareClient:
 
     def move_gripper(self, target_deg: float, ms: int, **kwargs: Any) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"target_deg": float(target_deg), "ms": int(ms), **kwargs}
+        _add_hold_extra(payload)
         return self._post_json(
             f"{self.robot_base_url}/gripper",
             payload,
@@ -146,6 +148,7 @@ class HardwareClient:
 
     def move_stream(self, points: Sequence[Sequence[float]], ms_list: Sequence[int], **kwargs: Any) -> Dict[str, Any]:
         payload = {"waypoints": [list(map(float, p)) for p in points], "ms": [int(m) for m in ms_list], **kwargs}
+        _add_hold_extra(payload)
         return self._post_json(
             f"{self.robot_base_url}/stream",
             payload,
@@ -201,3 +204,12 @@ class HardwareClient:
             if exc.code != 404:
                 raise
             raise RobotHTTPError(404, url, "Pi 서버가 한계 복귀를 지원하지 않습니다(새 서버로 재시작 필요).", exc.body) from exc
+
+
+def _add_hold_extra(payload: Dict[str, Any]) -> None:
+    """2026-12-14 사용자 승인: 팔 이동·집게 요청마다 쥠 유지 여유(J6_HOLD_EXTRA_DEG)를 서버에 알린다.
+    서버는 쥔 뒤 J6 명령을 멈춤각 + 이 값까지만 받는다(기본 3°). 맥 유지 명령도 같은 값을 쓰므로 둘이 어긋나면
+    유지·복구 명령이 거부된다(04:20 실기: 종이팩이 눌려 멈춤각 +6°까지 닫히자 거부 → 쥔 팩을 놓침)."""
+    from .orch_settings import J6_HOLD_EXTRA_DEG  # 지연 import(순환 방지)
+
+    payload.setdefault("hold_extra_deg", float(J6_HOLD_EXTRA_DEG))

@@ -1359,7 +1359,10 @@ class Servos:
                 if via and abs(goal[4] - comp_from[4]) > 1e-6:
                     raise ValueError("손목 고정(lock_wrist) 경유점 연쇄는 마지막 두 점의 J5 가 같아야 합니다.")
                 goal[4] = comp_from[4]
-            if gripper and hold_extra is not None:
+            # 2026-12-14 사용자 승인: 맥의 닫기는 팔 보상 때문에 대부분 /joints(close_comp)로 온다. 예전엔 /gripper 만 여유를
+            # 바꿔 /joints 닫기 뒤 쥠 상한이 기본 3°에 묶였고, 종이팩이 눌려 J6 가 멈춤각 +6° 까지 닫히자 유지·복구 명령이
+            # 거부되어 쥔 팩을 놓쳤다(04:20 실기). /joints 도 hold_extra_deg 를 받는다(범위 0~HOLD_EXTRA_MAX 검사는 위와 같다).
+            if hold_extra is not None:
                 self.hold_extra = float(hold_extra)   # 닫기·쥠 유지 요청이 정한 여유(쥔 동안 유지, 끝까지 열면 기본값)
             if self.held_deg is not None and goal[5] > self.held_deg + self.hold_extra + 1e-6:
                 raise ValueError("쥠 유지 명령이 멈춤각 +%.1f°를 넘습니다." % self.hold_extra)

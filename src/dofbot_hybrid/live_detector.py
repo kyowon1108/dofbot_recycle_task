@@ -2432,7 +2432,10 @@ class LiveRibbonDetector:
                         # 2026-12-12 19:47 Test2 실기: 같은 뒤집힌 컵이 cup_standing(0.97)과 bottle_standing(0.58)으로 따로 잡혀
                         # 병 쪽이 야쿠르트 규칙으로 4회 빈손, 컵 쪽은 '이웃(자기 자신) 충돌'로 계획 불가. 컵·병은 서로 다른 종류여도 겹치면 한 물체.
                         cross = {cls.kind, prior_cls.kind} <= _CUP_BOTTLE_KINDS and cls.kind != prior_cls.kind
-                        if (cls.kind != prior_cls.kind and not cross) or cls.id == prior_cls.id or j >= len(masks_xy) or len(masks_xy[j]) < 3:
+                        # 2026-12-14 04:03 Test2 실기: 세운 분홍 팩 하나가 carton_standing과 snack_bag_back으로 따로 잡혀
+                        # 자기 자신이 이웃 장애물이 되어 2회 실패. 종류가 달라도 마스크 IoU가 문턱 이상이면 한 물체로 본다
+                        # (컵·병만 포함 비율까지 허용, 나머지 종류는 IoU만).
+                        if cls.id == prior_cls.id or j >= len(masks_xy) or len(masks_xy[j]) < 3:
                             continue
                         overlap = _pose_mask_iou(item["pts_src"], prior["pts_src"])
                         if cross:
