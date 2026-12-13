@@ -1,0 +1,84 @@
+== w1_papercup: 3재질 290/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 77/78 | nine_9 9/9 | novel_3mat 73/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.019, 'vinyl': 0.908, 'plastic': 0.072} none=0.0 {'foil_wrapper': 0.896, 'plastic_cup': 0.041, 'rigid_container': 0.021}
+    plastic_canister       plastic  {'paper': 0.014, 'vinyl': 0.0, 'plastic': 0.986} none=0.03 {'plastic_cup': 0.559, 'rigid_container': 0.415, 'paper_carton': 0.013}
+    tissue_green_sheet     vinyl    {'paper': 0.235, 'vinyl': 0.701, 'plastic': 0.064} none=0.004 {'plastic_bag': 0.528, 'paper_sheet': 0.231, 'foil_wrapper': 0.174}
+    tissue_mat_a           paper    {'paper': 0.552, 'vinyl': 0.443, 'plastic': 0.005} none=0.003 {'paper_sheet': 0.552, 'plastic_bag': 0.259, 'foil_wrapper': 0.184}
+    tissue_mat_b           paper    {'paper': 0.921, 'vinyl': 0.063, 'plastic': 0.015} none=0.002 {'paper_sheet': 0.921, 'foil_wrapper': 0.043, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.002, 'vinyl': 0.001, 'plastic': 0.996} none=0.015 {'pet_bottle': 0.391, 'rigid_container': 0.327, 'plastic_cup': 0.278}
+== w2_rollcore: 3재질 289/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 71/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.023, 'vinyl': 0.905, 'plastic': 0.072} none=0.0 {'foil_wrapper': 0.893, 'plastic_cup': 0.041, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.03 {'plastic_cup': 0.563, 'rigid_container': 0.418, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.236, 'vinyl': 0.7, 'plastic': 0.064} none=0.004 {'plastic_bag': 0.527, 'paper_sheet': 0.231, 'foil_wrapper': 0.173}
+    tissue_mat_a           paper    {'paper': 0.552, 'vinyl': 0.442, 'plastic': 0.005} none=0.002 {'paper_sheet': 0.551, 'plastic_bag': 0.259, 'foil_wrapper': 0.184}
+    tissue_mat_b           paper    {'paper': 0.922, 'vinyl': 0.063, 'plastic': 0.015} none=0.002 {'paper_sheet': 0.92, 'foil_wrapper': 0.043, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.392, 'rigid_container': 0.327, 'plastic_cup': 0.279}
+== w3_kraftbag: 3재질 289/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 71/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.022, 'vinyl': 0.906, 'plastic': 0.072} none=0.0 {'foil_wrapper': 0.894, 'plastic_cup': 0.041, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.03 {'plastic_cup': 0.563, 'rigid_container': 0.419, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.236, 'vinyl': 0.7, 'plastic': 0.064} none=0.004 {'plastic_bag': 0.527, 'paper_sheet': 0.231, 'foil_wrapper': 0.173}
+    tissue_mat_a           paper    {'paper': 0.552, 'vinyl': 0.442, 'plastic': 0.005} none=0.002 {'paper_sheet': 0.551, 'plastic_bag': 0.259, 'foil_wrapper': 0.184}
+    tissue_mat_b           paper    {'paper': 0.921, 'vinyl': 0.063, 'plastic': 0.015} none=0.002 {'paper_sheet': 0.921, 'foil_wrapper': 0.043, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.392, 'rigid_container': 0.327, 'plastic_cup': 0.279}
+== w4_ramen: 3재질 289/301 | other 277/314 | diag 4/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 71/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.016, 'vinyl': 0.934, 'plastic': 0.05} none=0.0 {'foil_wrapper': 0.926, 'plastic_cup': 0.029, 'paper_carton': 0.015}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.03 {'plastic_cup': 0.563, 'rigid_container': 0.418, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.213, 'vinyl': 0.728, 'plastic': 0.058} none=0.003 {'plastic_bag': 0.479, 'foil_wrapper': 0.249, 'paper_sheet': 0.21}
+    tissue_mat_a           vinyl    {'paper': 0.463, 'vinyl': 0.532, 'plastic': 0.005} none=0.002 {'paper_sheet': 0.463, 'foil_wrapper': 0.315, 'plastic_bag': 0.217}
+    tissue_mat_b           paper    {'paper': 0.879, 'vinyl': 0.106, 'plastic': 0.015} none=0.002 {'paper_sheet': 0.879, 'foil_wrapper': 0.087, 'plastic_bag': 0.019}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.392, 'rigid_container': 0.327, 'plastic_cup': 0.279}
+== w5_twisted: 3재질 290/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 72/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.018, 'vinyl': 0.925, 'plastic': 0.057} none=0.0 {'foil_wrapper': 0.915, 'plastic_cup': 0.033, 'paper_carton': 0.017}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.03 {'plastic_cup': 0.563, 'rigid_container': 0.419, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.233, 'vinyl': 0.704, 'plastic': 0.064} none=0.004 {'plastic_bag': 0.523, 'paper_sheet': 0.229, 'foil_wrapper': 0.181}
+    tissue_mat_a           paper    {'paper': 0.562, 'vinyl': 0.432, 'plastic': 0.006} none=0.003 {'paper_sheet': 0.562, 'plastic_bag': 0.264, 'foil_wrapper': 0.169}
+    tissue_mat_b           paper    {'paper': 0.933, 'vinyl': 0.052, 'plastic': 0.016} none=0.002 {'paper_sheet': 0.932, 'foil_wrapper': 0.032, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.392, 'rigid_container': 0.327, 'plastic_cup': 0.279}
+== w6_clearcup: 3재질 289/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 71/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.023, 'vinyl': 0.916, 'plastic': 0.062} none=0.0 {'foil_wrapper': 0.904, 'plastic_cup': 0.03, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.032 {'plastic_cup': 0.538, 'rigid_container': 0.442, 'pet_bottle': 0.013}
+    tissue_green_sheet     vinyl    {'paper': 0.235, 'vinyl': 0.702, 'plastic': 0.062} none=0.004 {'plastic_bag': 0.529, 'paper_sheet': 0.232, 'foil_wrapper': 0.174}
+    tissue_mat_a           paper    {'paper': 0.552, 'vinyl': 0.443, 'plastic': 0.005} none=0.003 {'paper_sheet': 0.552, 'plastic_bag': 0.259, 'foil_wrapper': 0.184}
+    tissue_mat_b           paper    {'paper': 0.921, 'vinyl': 0.063, 'plastic': 0.016} none=0.002 {'paper_sheet': 0.92, 'foil_wrapper': 0.043, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.395, 'rigid_container': 0.329, 'plastic_cup': 0.274}
+== w7_cutlery: 3재질 289/301 | other 276/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 71/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.022, 'vinyl': 0.896, 'plastic': 0.082} none=0.0 {'foil_wrapper': 0.884, 'plastic_cup': 0.041, 'rigid_container': 0.031}
+    plastic_canister       plastic  {'paper': 0.005, 'vinyl': 0.0, 'plastic': 0.994} none=0.028 {'plastic_cup': 0.518, 'rigid_container': 0.465, 'pet_bottle': 0.011}
+    tissue_green_sheet     vinyl    {'paper': 0.234, 'vinyl': 0.7, 'plastic': 0.066} none=0.004 {'plastic_bag': 0.527, 'paper_sheet': 0.231, 'foil_wrapper': 0.173}
+    tissue_mat_a           paper    {'paper': 0.551, 'vinyl': 0.442, 'plastic': 0.007} none=0.002 {'paper_sheet': 0.551, 'plastic_bag': 0.258, 'foil_wrapper': 0.184}
+    tissue_mat_b           paper    {'paper': 0.919, 'vinyl': 0.063, 'plastic': 0.018} none=0.002 {'paper_sheet': 0.919, 'foil_wrapper': 0.043, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.998} none=0.013 {'rigid_container': 0.385, 'pet_bottle': 0.358, 'plastic_cup': 0.255}
+== w8_clamshell: 3재질 289/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 71/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.023, 'vinyl': 0.914, 'plastic': 0.063} none=0.0 {'foil_wrapper': 0.902, 'plastic_cup': 0.042, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.007, 'vinyl': 0.0, 'plastic': 0.993} none=0.034 {'plastic_cup': 0.643, 'rigid_container': 0.336, 'pet_bottle': 0.014}
+    tissue_green_sheet     vinyl    {'paper': 0.238, 'vinyl': 0.711, 'plastic': 0.051} none=0.004 {'plastic_bag': 0.535, 'paper_sheet': 0.234, 'foil_wrapper': 0.176}
+    tissue_mat_a           paper    {'paper': 0.553, 'vinyl': 0.443, 'plastic': 0.004} none=0.003 {'paper_sheet': 0.552, 'plastic_bag': 0.259, 'foil_wrapper': 0.184}
+    tissue_mat_b           paper    {'paper': 0.922, 'vinyl': 0.063, 'plastic': 0.015} none=0.002 {'paper_sheet': 0.921, 'foil_wrapper': 0.043, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.411, 'rigid_container': 0.294, 'plastic_cup': 0.292}
+== w10_zip: 3재질 288/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 70/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.022, 'vinyl': 0.906, 'plastic': 0.072} none=0.0 {'foil_wrapper': 0.887, 'plastic_cup': 0.041, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.03 {'plastic_cup': 0.563, 'rigid_container': 0.419, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.292, 'vinyl': 0.628, 'plastic': 0.08} none=0.005 {'plastic_bag': 0.413, 'paper_sheet': 0.287, 'foil_wrapper': 0.216}
+    tissue_mat_a           paper    {'paper': 0.604, 'vinyl': 0.39, 'plastic': 0.006} none=0.003 {'paper_sheet': 0.603, 'foil_wrapper': 0.201, 'plastic_bag': 0.189}
+    tissue_mat_b           paper    {'paper': 0.928, 'vinyl': 0.057, 'plastic': 0.016} none=0.002 {'paper_sheet': 0.927, 'foil_wrapper': 0.043, 'plastic_bag': 0.013}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.002, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.392, 'rigid_container': 0.327, 'plastic_cup': 0.278}
+== w11_bubble: 3재질 288/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 70/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.023, 'vinyl': 0.905, 'plastic': 0.072} none=0.0 {'foil_wrapper': 0.896, 'plastic_cup': 0.041, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.03 {'plastic_cup': 0.563, 'rigid_container': 0.418, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.216, 'vinyl': 0.725, 'plastic': 0.059} none=0.004 {'plastic_bag': 0.565, 'paper_sheet': 0.213, 'foil_wrapper': 0.16}
+    tissue_mat_a           paper    {'paper': 0.548, 'vinyl': 0.447, 'plastic': 0.005} none=0.002 {'paper_sheet': 0.548, 'plastic_bag': 0.264, 'foil_wrapper': 0.182}
+    tissue_mat_b           paper    {'paper': 0.913, 'vinyl': 0.072, 'plastic': 0.015} none=0.002 {'paper_sheet': 0.912, 'foil_wrapper': 0.043, 'plastic_bag': 0.029}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.003, 'plastic': 0.996} none=0.015 {'pet_bottle': 0.391, 'rigid_container': 0.327, 'plastic_cup': 0.278}
+== w12_glove: 3재질 285/301 | other 277/314 | diag 4/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 8/9 | novel_3mat 70/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 30/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.022, 'vinyl': 0.906, 'plastic': 0.071} none=0.0 {'foil_wrapper': 0.887, 'plastic_cup': 0.041, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.03 {'plastic_cup': 0.563, 'rigid_container': 0.419, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.132, 'vinyl': 0.832, 'plastic': 0.036} none=0.002 {'plastic_bag': 0.735, 'paper_sheet': 0.13, 'foil_wrapper': 0.097}
+    tissue_mat_a           vinyl    {'paper': 0.382, 'vinyl': 0.614, 'plastic': 0.004} none=0.002 {'plastic_bag': 0.487, 'paper_sheet': 0.382, 'foil_wrapper': 0.127}
+    tissue_mat_b           paper    {'paper': 0.878, 'vinyl': 0.107, 'plastic': 0.015} none=0.002 {'paper_sheet': 0.877, 'plastic_bag': 0.066, 'foil_wrapper': 0.041}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.392, 'rigid_container': 0.327, 'plastic_cup': 0.279}
+== w13_pudding: 3재질 289/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 78/78 | nine_9 9/9 | novel_3mat 71/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.023, 'vinyl': 0.912, 'plastic': 0.065} none=0.0 {'foil_wrapper': 0.9, 'plastic_cup': 0.034, 'paper_carton': 0.021}
+    plastic_canister       plastic  {'paper': 0.006, 'vinyl': 0.0, 'plastic': 0.994} none=0.029 {'plastic_cup': 0.574, 'rigid_container': 0.408, 'pet_bottle': 0.012}
+    tissue_green_sheet     vinyl    {'paper': 0.235, 'vinyl': 0.702, 'plastic': 0.062} none=0.004 {'plastic_bag': 0.529, 'paper_sheet': 0.232, 'foil_wrapper': 0.174}
+    tissue_mat_a           paper    {'paper': 0.552, 'vinyl': 0.443, 'plastic': 0.005} none=0.003 {'paper_sheet': 0.552, 'plastic_bag': 0.259, 'foil_wrapper': 0.184}
+    tissue_mat_b           paper    {'paper': 0.923, 'vinyl': 0.063, 'plastic': 0.014} none=0.002 {'paper_sheet': 0.923, 'foil_wrapper': 0.043, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.001, 'plastic': 0.997} none=0.015 {'pet_bottle': 0.403, 'rigid_container': 0.336, 'plastic_cup': 0.258}

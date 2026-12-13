@@ -1,0 +1,14 @@
+== final6: 3재질 287/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 75/78 | nine_9 9/9 | novel_3mat 73/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 31/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.018, 'vinyl': 0.944, 'plastic': 0.038} none=0.0 {'foil_wrapper': 0.934, 'plastic_cup': 0.021, 'paper_carton': 0.017}
+    plastic_canister       plastic  {'paper': 0.007, 'vinyl': 0.0, 'plastic': 0.992} none=0.036 {'plastic_cup': 0.622, 'rigid_container': 0.355, 'pet_bottle': 0.015}
+    tissue_green_sheet     vinyl    {'paper': 0.239, 'vinyl': 0.714, 'plastic': 0.047} none=0.004 {'plastic_bag': 0.531, 'paper_sheet': 0.233, 'foil_wrapper': 0.183}
+    tissue_mat_a           paper    {'paper': 0.564, 'vinyl': 0.433, 'plastic': 0.004} none=0.003 {'paper_sheet': 0.562, 'plastic_bag': 0.264, 'foil_wrapper': 0.169}
+    tissue_mat_b           paper    {'paper': 0.934, 'vinyl': 0.052, 'plastic': 0.014} none=0.002 {'paper_sheet': 0.932, 'foil_wrapper': 0.032, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.001, 'vinyl': 0.002, 'plastic': 0.997} none=0.016 {'pet_bottle': 0.429, 'rigid_container': 0.307, 'plastic_cup': 0.261}
+== final6_cup: 3재질 286/301 | other 277/314 | diag 5/6 | folded_choco 35/35 | live 4/8 | lying_cup_78 72/78 | nine_9 9/9 | novel_3mat 74/82 | novel_other 0/37 | other11_paper 5/5 | outer_paper 22/22 | real_33 32/33 | sheet_fp 0/267 | tools 0/6 | unfolded_choco 33/33
+    chipbag_mat            vinyl    {'paper': 0.016, 'vinyl': 0.946, 'plastic': 0.038} none=0.0 {'foil_wrapper': 0.937, 'plastic_cup': 0.021, 'paper_carton': 0.014}
+    plastic_canister       plastic  {'paper': 0.017, 'vinyl': 0.0, 'plastic': 0.983} none=0.036 {'plastic_cup': 0.616, 'rigid_container': 0.352, 'paper_carton': 0.016}
+    tissue_green_sheet     vinyl    {'paper': 0.239, 'vinyl': 0.714, 'plastic': 0.047} none=0.004 {'plastic_bag': 0.531, 'paper_sheet': 0.233, 'foil_wrapper': 0.183}
+    tissue_mat_a           paper    {'paper': 0.564, 'vinyl': 0.432, 'plastic': 0.004} none=0.003 {'paper_sheet': 0.562, 'plastic_bag': 0.264, 'foil_wrapper': 0.169}
+    tissue_mat_b           paper    {'paper': 0.934, 'vinyl': 0.052, 'plastic': 0.014} none=0.002 {'paper_sheet': 0.932, 'foil_wrapper': 0.032, 'plastic_bag': 0.02}
+    yogurt_cup_inverted    plastic  {'paper': 0.003, 'vinyl': 0.002, 'plastic': 0.996} none=0.016 {'pet_bottle': 0.429, 'rigid_container': 0.306, 'plastic_cup': 0.261}

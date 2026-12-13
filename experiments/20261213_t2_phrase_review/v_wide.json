@@ -1,0 +1,147 @@
+{
+ "n_bag": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_cup": [
+    "a small empty disposable rigid plastic yogurt cup",
+    "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+    "an empty rigid plastic food cup turned upside down showing its flat bottom",
+    "a small empty rigid plastic yogurt cup lying on its side",
+    "a hard molded plastic beverage cup, lid, or food tub",
+    "a smooth uncrumpled cylindrical white plastic cup wall with no wrinkles"
+   ],
+   "plastic_bag": [
+    "a thin plastic grocery bag tied or folded into a small knotted bundle",
+    "a knotted plastic shopping bag with twisted handles and glossy folds",
+    "a crumpled translucent plastic film bag tied in a knot, shiny with glossy reflections",
+    "a bunched flexible vinyl bag knotted in the middle",
+    "a folded or tied thin flexible plastic wrap bundle"
+   ]
+  }
+ },
+ "n_wide": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_cup": [
+    "a small empty disposable rigid plastic yogurt cup",
+    "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+    "an empty rigid plastic food cup turned upside down showing its flat bottom",
+    "a small empty rigid plastic yogurt cup lying on its side",
+    "a hard molded plastic beverage cup, lid, or food tub",
+    "a smooth uncrumpled cylindrical white plastic cup wall with no wrinkles",
+    "an empty clear transparent plastic takeout coffee cup or jelly cup"
+   ],
+   "paper_carton": [
+    "a small empty rectangular paper juice box",
+    "a small empty paper milk carton or beverage carton",
+    "an empty tetra pak drink carton lying flat on its broad printed side",
+    "a small empty brick-shaped paperboard drink box with straight edges",
+    "a printed cardboard beverage carton with folded corners and straw hole",
+    "an empty disposable paper coffee cup with matte paper wall, upright or on its side"
+   ],
+   "cardboard": [
+    "discarded cardboard or folding paper box",
+    "corrugated cardboard box or brown paper box",
+    "folded paperboard packaging box",
+    "a printed paperboard snack or cookie box with straight edges and sharp corners",
+    "a long rectangular folding carton box of biscuits with printed food pictures",
+    "a rigid flat-sided printed paper box of chocolate snacks",
+    "a brown cardboard toilet paper roll tube or paper egg carton",
+    "a folded brown kraft paper bag"
+   ],
+   "foil_wrapper": [
+    "a small empty sealed flexible plastic snack bag",
+    "an empty flattened foil cookie or pie wrapper with crimped ends",
+    "a shiny metallized plastic snack pouch with crinkled wrinkles",
+    "a small empty crinkly chip bag or candy wrapper",
+    "an empty printed instant noodle or ramen wrapper bag",
+    "a twisted or folded colorful printed snack bag with silver inside"
+   ],
+   "rigid_container": [
+    "other rigid molded plastic waste container or packaging",
+    "hard molded plastic food container, lid, or bottle cap",
+    "smooth glossy white rigid plastic surface",
+    "a disposable plastic spoon, fork, or drinking straw",
+    "a clear plastic egg tray or transparent clamshell food container"
+   ]
+  }
+ },
+ "n_wide_bag": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_cup": [
+    "a small empty disposable rigid plastic yogurt cup",
+    "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+    "an empty rigid plastic food cup turned upside down showing its flat bottom",
+    "a small empty rigid plastic yogurt cup lying on its side",
+    "a hard molded plastic beverage cup, lid, or food tub",
+    "a smooth uncrumpled cylindrical white plastic cup wall with no wrinkles",
+    "an empty clear transparent plastic takeout coffee cup or jelly cup"
+   ],
+   "plastic_bag": [
+    "a thin plastic grocery bag tied or folded into a small knotted bundle",
+    "a knotted plastic shopping bag with twisted handles and glossy folds",
+    "a crumpled translucent plastic film bag tied in a knot, shiny with glossy reflections",
+    "a bunched flexible vinyl bag knotted in the middle",
+    "a folded or tied thin flexible plastic wrap bundle"
+   ],
+   "paper_carton": [
+    "a small empty rectangular paper juice box",
+    "a small empty paper milk carton or beverage carton",
+    "an empty tetra pak drink carton lying flat on its broad printed side",
+    "a small empty brick-shaped paperboard drink box with straight edges",
+    "a printed cardboard beverage carton with folded corners and straw hole",
+    "an empty disposable paper coffee cup with matte paper wall, upright or on its side"
+   ],
+   "cardboard": [
+    "discarded cardboard or folding paper box",
+    "corrugated cardboard box or brown paper box",
+    "folded paperboard packaging box",
+    "a printed paperboard snack or cookie box with straight edges and sharp corners",
+    "a long rectangular folding carton box of biscuits with printed food pictures",
+    "a rigid flat-sided printed paper box of chocolate snacks",
+    "a brown cardboard toilet paper roll tube or paper egg carton",
+    "a folded brown kraft paper bag"
+   ],
+   "foil_wrapper": [
+    "a small empty sealed flexible plastic snack bag",
+    "an empty flattened foil cookie or pie wrapper with crimped ends",
+    "a shiny metallized plastic snack pouch with crinkled wrinkles",
+    "a small empty crinkly chip bag or candy wrapper",
+    "an empty printed instant noodle or ramen wrapper bag",
+    "a twisted or folded colorful printed snack bag with silver inside"
+   ],
+   "rigid_container": [
+    "other rigid molded plastic waste container or packaging",
+    "hard molded plastic food container, lid, or bottle cap",
+    "smooth glossy white rigid plastic surface",
+    "a disposable plastic spoon, fork, or drinking straw",
+    "a clear plastic egg tray or transparent clamshell food container"
+   ]
+  }
+ }
+}

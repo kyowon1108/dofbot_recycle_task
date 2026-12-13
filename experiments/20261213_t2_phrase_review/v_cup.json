@@ -1,0 +1,86 @@
+{
+ "m_c1": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_cup": [
+    "a small empty disposable rigid plastic yogurt cup",
+    "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+    "an empty rigid plastic food cup turned upside down showing its flat bottom",
+    "a small empty rigid plastic yogurt cup lying on its side",
+    "a hard molded plastic beverage cup, lid, or food tub",
+    "a close-up of a smooth white plastic cup body with a straight rim edge, lying sideways"
+   ]
+  }
+ },
+ "m_c2": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_cup": [
+    "a small empty disposable rigid plastic yogurt cup",
+    "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+    "an empty rigid plastic food cup turned upside down showing its flat bottom",
+    "a small empty rigid plastic yogurt cup lying on its side",
+    "a hard molded plastic beverage cup, lid, or food tub",
+    "a smooth uncrumpled cylindrical white plastic cup wall with no wrinkles"
+   ]
+  }
+ },
+ "m_c12": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_cup": [
+    "a small empty disposable rigid plastic yogurt cup",
+    "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+    "an empty rigid plastic food cup turned upside down showing its flat bottom",
+    "a small empty rigid plastic yogurt cup lying on its side",
+    "a hard molded plastic beverage cup, lid, or food tub",
+    "a close-up of a smooth white plastic cup body with a straight rim edge, lying sideways",
+    "a smooth uncrumpled cylindrical white plastic cup wall with no wrinkles"
+   ]
+  }
+ },
+ "m6_c12": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_cup": [
+    "a small empty disposable rigid plastic yogurt cup",
+    "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+    "an empty rigid plastic food cup turned upside down showing its flat bottom",
+    "a small empty rigid plastic yogurt cup lying on its side",
+    "a hard molded plastic beverage cup, lid, or food tub",
+    "a close-up of a smooth white plastic cup body with a straight rim edge, lying sideways",
+    "a smooth uncrumpled cylindrical white plastic cup wall with no wrinkles"
+   ]
+  }
+ }
+}

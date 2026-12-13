@@ -1,0 +1,95 @@
+{
+  "_note": "2026-12-13 다른 조가 가져올 만한 물체(한국 분리배출 기준)를 떠올려 짠 문구 후보. A=종이(휴지류) 보강, B=A+비닐 문구를 광택·투명 단서로 좁힘, C=B+종이컵·휴지심·종이봉투·라면봉지·지퍼백·투명 카페컵·숟가락/빨대 등 넓은 범위 추가.",
+  "base": {},
+  "A_tissue": {
+    "id": {
+      "paper_sheet": [
+        "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+        "a crumpled white or beige paper towel or kitchen towel",
+        "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+        "a small 3 to 4 cm crumpled ball of A4 waste paper",
+        "a wad of scrunched printer or notebook paper with matte texture",
+        "a crumpled sheet of newspaper, receipt, or flyer paper"
+      ]
+    }
+  },
+  "B_tissue_glossyvinyl": {
+    "id": {
+      "paper_sheet": [
+        "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+        "a crumpled white or beige paper towel or kitchen towel",
+        "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+        "a small 3 to 4 cm crumpled ball of A4 waste paper",
+        "a wad of scrunched printer or notebook paper with matte texture",
+        "a crumpled sheet of newspaper, receipt, or flyer paper"
+      ],
+      "plastic_bag": [
+        "a thin plastic grocery bag tied or folded into a small knotted bundle",
+        "a knotted plastic shopping bag with twisted handles and glossy folds",
+        "a crumpled transparent plastic film bag with shiny reflective highlights",
+        "a bunched flexible vinyl bag knotted in the middle",
+        "a clear see-through plastic wrap or zip bag with glossy creases"
+      ]
+    }
+  },
+  "C_wide": {
+    "id": {
+      "paper_sheet": [
+        "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+        "a crumpled white or beige paper towel or kitchen towel",
+        "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+        "a small 3 to 4 cm crumpled ball of A4 waste paper",
+        "a wad of scrunched printer or notebook paper with matte texture",
+        "a crumpled sheet of newspaper, receipt, or flyer paper"
+      ],
+      "paper_carton": [
+        "a small empty rectangular paper juice box",
+        "a small empty paper milk carton or beverage carton",
+        "an empty tetra pak drink carton lying flat on its broad printed side",
+        "a small empty brick-shaped paperboard drink box with straight edges",
+        "a printed cardboard beverage carton with folded corners and straw hole",
+        "an empty disposable paper coffee cup with matte paper wall, upright or on its side"
+      ],
+      "cardboard": [
+        "discarded cardboard or folding paper box",
+        "corrugated cardboard box or brown paper box",
+        "folded paperboard packaging box",
+        "a printed paperboard snack or cookie box with straight edges and sharp corners",
+        "a long rectangular folding carton box of biscuits with printed food pictures",
+        "a rigid flat-sided printed paper box of chocolate snacks",
+        "a brown cardboard toilet paper roll tube or paper egg carton",
+        "a folded brown kraft paper bag"
+      ],
+      "plastic_bag": [
+        "a thin plastic grocery bag tied or folded into a small knotted bundle",
+        "a knotted plastic shopping bag with twisted handles and glossy folds",
+        "a crumpled transparent plastic film bag with shiny reflective highlights",
+        "a bunched flexible vinyl bag knotted in the middle",
+        "a clear see-through plastic wrap or zip bag with glossy creases"
+      ],
+      "foil_wrapper": [
+        "a small empty sealed flexible plastic snack bag",
+        "an empty flattened foil cookie or pie wrapper with crimped ends",
+        "a shiny metallized plastic snack pouch with crinkled wrinkles",
+        "a small empty crinkly chip bag or candy wrapper",
+        "an empty printed instant noodle or ramen wrapper bag",
+        "a twisted or folded colorful printed snack bag with silver inside"
+      ],
+      "plastic_cup": [
+        "a small empty disposable rigid plastic yogurt cup",
+        "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
+        "an empty rigid plastic food cup turned upside down showing its flat bottom",
+        "a small empty rigid plastic yogurt cup lying on its side",
+        "a hard molded plastic beverage cup, lid, or food tub",
+        "an empty clear transparent plastic takeout coffee cup or jelly cup"
+      ],
+      "rigid_container": [
+        "other rigid molded plastic waste container or packaging",
+        "hard molded plastic food container, lid, or bottle cap",
+        "smooth glossy white rigid plastic surface",
+        "a disposable plastic spoon, fork, or drinking straw",
+        "a clear plastic egg tray or transparent clamshell food container"
+      ]
+    }
+  }
+}

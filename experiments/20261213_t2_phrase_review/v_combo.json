@@ -1,0 +1,70 @@
+{
+ "k_136": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ]
+  }
+ },
+ "k_1356": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a soft wrinkled sheet of thin tissue paper, not plastic",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ]
+  }
+ },
+ "k_136_gb": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_bag": [
+    "a thin plastic grocery bag tied or folded into a small knotted bundle",
+    "a knotted plastic shopping bag with twisted handles and glossy folds",
+    "a crumpled transparent plastic film bag with shiny reflective highlights",
+    "a bunched flexible vinyl bag knotted in the middle",
+    "a clear see-through plastic wrap or zip bag with glossy creases"
+   ]
+  }
+ },
+ "k_1356_gb": {
+  "id": {
+   "paper_sheet": [
+    "a small 3 to 4 cm crumpled ball of A4 waste paper",
+    "a wad of scrunched printer or notebook paper with matte texture",
+    "a crushed sheet of paper rolled into a small ball with sharp creases",
+    "a matte folded scrap paper lump or paper napkin wad",
+    "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+    "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+    "a soft wrinkled sheet of thin tissue paper, not plastic",
+    "a limp crumpled tissue that looks like soft cloth with fibrous edges"
+   ],
+   "plastic_bag": [
+    "a thin plastic grocery bag tied or folded into a small knotted bundle",
+    "a knotted plastic shopping bag with twisted handles and glossy folds",
+    "a crumpled transparent plastic film bag with shiny reflective highlights",
+    "a bunched flexible vinyl bag knotted in the middle",
+    "a clear see-through plastic wrap or zip bag with glossy creases"
+   ]
+  }
+ }
+}

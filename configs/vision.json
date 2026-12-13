@@ -162,12 +162,16 @@
           "a close-up photo of {}."
         ],
         "_cardboard_snackbox_basis": "2026-12-12 21:35 Task2: 과자 사진 면이 위인 빨간 종이 과자상자를 CLIP이 호일 과자 포장(비닐 0.84)으로 판정(글씨 면은 종이 0.99). 종이 문구가 음료 팩·갈색 골판지만 설명해서다. 인쇄된 과자 종이상자 문구 3개 추가(experiments/20261212_paperbox_clip). 운영 판정기 615크롭 회귀: 3재질 282/301 그대로, 초코파이 접음 35/35·펼침 33/33·누운 컵 78/78·real_33 27/33 그대로, 비닐 정답 117개 판정 변화 0. 바뀐 것은 정답 other 2건(원래 오답, plastic→paper)과 과자상자 앞면 비닐 0.84→종이 0.72. 문구 선택에 진단용 상자 크롭 1장을 봤다(과적합 주의, 우리 세트 회귀 없음으로만 채택).",
+        "_tissue_phrase_basis": "2026-12-13 Test2 실기: 다른 조의 구긴 휴지를 YOLO는 paper_ball로 맞게 봤으나 CLIP이 비닐(plastic_bag)로 덮어씀. 원인: 이 프리셋의 paper_sheet 패치가 공통 문구의 'tissue'를 빼고 A4·인쇄용지만 설명. 다른 조 예상 물체(휴지·냅킨·키친타월·종이컵·휴지심·종이봉투·라면봉지·꼬인 과자봉지·투명 카페컵·푸딩컵·숟가락·투명 계란판·지퍼백·뽁뽁이·비닐장갑) 문구 후보를 615크롭에서 하나씩·누적 평가(experiments/20261213_t2_phrase_review). 채택: paper_sheet 휴지 3, plastic_cup '구김 없는 흰 컵 벽'(휴지 문구가 누운 컵을 끌어당기는 것 상쇄)·투명 카페컵, foil_wrapper 꼬인 과자봉지, plastic_bag '꼬아 매듭지은 흰 비닐봉지'(휴지 문구가 흰 비닐 묶음을 종이로 끄는 것 완화). 결과 3재질 282→290/301, 기준선 대비 개선 8·악화 0, Test2 23장면 전과정 재질 81→82/83·종류 80→82/83(고친 2: 종이공→비닐·종이팩→플라스틱 오답, 새 오답 1: 052721 흰 비닐 묶음을 YOLO가 매듭 끝 46×56px만 잡은 조각이 종이로 — 기존에도 비닐 0.53 경계), 전체 pytest 기존 golden 5 실패 외 신규 실패 없음, 누운 컵 78/78·초코파이 35/35·33/33 유지, 우리 종이공(real_33) 27→32/33, 기존 휴지 크롭 shot_tissue 비닐→종이. 탈락: 'white or beige paper towel'(누운 컵 78→63), 종이컵(누운 컵 1↓, 2026-12-13 사용자 결정 '종이컵 빼고 유지'), 비닐장갑(종이공 3↓), 라면봉지·지퍼백·뽁뽁이·숟가락(각 1↓), 휴지심·종이봉투·푸딩컵·투명 계란판(합치면 누운 컵 최대 4↓). 진단 크롭(다른 조 휴지 3장)은 2/3만 종이(초록 색종이 위 1장은 여전히 비닐 0.71) — 선택 기준으로 쓰지 않음.",
         "id_bucket_phrases_patch": {
           "paper_sheet": [
             "a small 3 to 4 cm crumpled ball of A4 waste paper",
             "a wad of scrunched printer or notebook paper with matte texture",
             "a crushed sheet of paper rolled into a small ball with sharp creases",
-            "a matte folded scrap paper lump or paper napkin wad"
+            "a matte folded scrap paper lump or paper napkin wad",
+            "a crumpled facial tissue or toilet paper wad with soft matte fibrous texture",
+            "a crumpled paper napkin or tissue paper lump with soft rounded folds",
+            "a limp crumpled tissue that looks like soft cloth with fibrous edges"
           ],
           "paper_carton": [
             "a small empty rectangular paper juice box",
@@ -190,13 +194,15 @@
             "a knotted plastic shopping bag with twisted handles and glossy folds",
             "a crumpled translucent or opaque plastic film bag tied in a knot",
             "a bunched flexible vinyl bag knotted in the middle",
-            "a folded or tied thin flexible plastic wrap bundle"
+            "a folded or tied thin flexible plastic wrap bundle",
+            "a white plastic bag twisted into a rope and tied in a knot"
           ],
           "foil_wrapper": [
             "a small empty sealed flexible plastic snack bag",
             "an empty flattened foil cookie or pie wrapper with crimped ends",
             "a shiny metallized plastic snack pouch with crinkled wrinkles",
-            "a small empty crinkly chip bag or candy wrapper"
+            "a small empty crinkly chip bag or candy wrapper",
+            "a twisted or folded colorful printed snack bag with silver inside"
           ],
           "pet_bottle": [
             "a small empty 65ml rigid plastic yogurt drink bottle",
@@ -210,7 +216,9 @@
             "an empty smooth glossy white rigid molded plastic cup or yogurt tub",
             "an empty rigid plastic food cup turned upside down showing its flat bottom",
             "a small empty rigid plastic yogurt cup lying on its side",
-            "a hard molded plastic beverage cup, lid, or food tub"
+            "a hard molded plastic beverage cup, lid, or food tub",
+            "a smooth uncrumpled cylindrical white plastic cup wall with no wrinkles",
+            "an empty clear transparent plastic takeout coffee cup or jelly cup"
           ],
           "rigid_container": [
             "other rigid molded plastic waste container or packaging",
